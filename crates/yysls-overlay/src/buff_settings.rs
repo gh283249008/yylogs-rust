@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LB_SETITEMHEIGHT, MSG, PM_REMOVE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE,
     WM_COMMAND,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use yysls_domain::buff_monitor::MonitorSelectionItem;
@@ -672,7 +672,23 @@ unsafe extern "system" fn settings_wndproc(
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
+        WM_PRINTCLIENT => {
+            let hdc = HDC(wparam.0 as _);
+            if !hdc.0.is_null() {
+                ACTIVE_STATE.with(|cell| {
+                    if let Ok(g) = cell.try_borrow() {
+                        if let Some(st) = g.as_ref() {
+                            paint_settings_window(hwnd, hdc, st);
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
         WM_MEASUREITEM => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
             let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
             let scale = window_dpi_scale(hwnd);
             let h = if mis.CtlID as i32 == ID_CHOICES { 34 } else { 28 };
@@ -680,7 +696,13 @@ unsafe extern "system" fn settings_wndproc(
             return LRESULT(1);
         }
         WM_DRAWITEM => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if dis.hDC.0.is_null() {
+                return LRESULT(0);
+            }
             let handled = ACTIVE_STATE.with(|cell| {
                 cell.try_borrow()
                     .ok()
@@ -1382,5 +1404,14 @@ mod tests {
         assert_eq!(norm[1].target, "self");
         assert_eq!(norm[2].key, "group:增伤");
         assert_eq!(norm[2].target, "boss");
+    }
+
+    #[test]
+    fn headless_dark_buff_settings_preview_renders_png() {
+        let tmp = std::env::temp_dir().join(format!("yysls-buff-settings-prev-{}.png", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        render_buff_settings_preview_png(&tmp).expect("render dark buff settings preview");
+        assert!(std::fs::metadata(&tmp).unwrap().len() > 2000);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

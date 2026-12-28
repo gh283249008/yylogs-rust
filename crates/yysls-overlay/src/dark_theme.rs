@@ -323,6 +323,9 @@ pub fn draw_text_line(
     text: &str,
     align: u32,
 ) {
+    if text.is_empty() || hdc.0.is_null() {
+        return;
+    }
     unsafe {
         let old_f = SelectObject(hdc, font);
         SetBkMode(hdc, TRANSPARENT);
@@ -343,6 +346,9 @@ pub fn draw_text_line(
 
 /// Measures single-line text pixel width.
 pub fn measure_text_width(hdc: HDC, font: HFONT, text: &str) -> i32 {
+    if text.is_empty() || hdc.0.is_null() {
+        return 0;
+    }
     unsafe {
         let old_f = SelectObject(hdc, font);
         let mut w: Vec<u16> = text.encode_utf16().collect();
@@ -625,13 +631,14 @@ pub fn capture_hwnd_to_png(hwnd: HWND, out_path: &Path) -> Result<()> {
         let bmp = CreateCompatibleBitmap(screen_dc, w, h);
         let old_bmp = SelectObject(mem_dc, bmp);
 
-        // Call user32::PrintWindow(hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT = 0x3)
+        // Call user32::PrintWindow(hwnd, mem_dc, PW_CLIENTONLY = 0x1) so pure GDI + WM_PRINTCLIENT
+        // works reliably even on headless Windows CI runners without DWM GPU composition.
         let u32_dll = to_wide("user32.dll");
         let mut printed = false;
         if let Ok(hmod) = LoadLibraryW(PCWSTR(u32_dll.as_ptr())) {
             if let Some(p) = GetProcAddress(hmod, PCSTR(b"PrintWindow\0".as_ptr())) {
                 let print_win: extern "system" fn(HWND, HDC, u32) -> i32 = std::mem::transmute(p);
-                printed = print_win(hwnd, mem_dc, 0x0000_0003) != 0;
+                printed = print_win(hwnd, mem_dc, 0x0000_0001) != 0;
             }
         }
         if !printed {

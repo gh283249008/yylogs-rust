@@ -333,9 +333,12 @@ pub fn run_verify_ui(out_dir: &Path) -> Result<()> {
     surf.save_png(&out_dir.join("boss-hp-split.png"))?;
 
     // 5. Modern dark Buff Settings dialog & Uploader Workbench previews
+    eprintln!("verify-ui: rendering buff-settings.png...");
     render_buff_settings_preview_png(&out_dir.join("buff-settings.png"))?;
+    eprintln!("verify-ui: rendering uploader-workbench.png...");
     let res_root = resolve_resources_root();
     render_uploader_preview_png(&res_root, &out_dir.join("uploader-workbench.png"))?;
+    eprintln!("verify-ui: all previews rendered.");
 
     let report = json!({
         "passed": true,

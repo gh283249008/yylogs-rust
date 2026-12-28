@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETITEMHEIGHT, LB_SETSEL, MSG, PM_REMOVE,
     SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
     WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -1552,7 +1552,23 @@ unsafe extern "system" fn uploader_wndproc(
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
+        WM_PRINTCLIENT => {
+            let hdc = HDC(wparam.0 as _);
+            if !hdc.0.is_null() {
+                UP_APP.with(|cell| {
+                    if let Ok(g) = cell.try_borrow() {
+                        if let Some(app) = g.as_ref() {
+                            paint_uploader_window(hwnd, hdc, app);
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
         WM_MEASUREITEM => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
             let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
             let scale = window_dpi_scale(hwnd);
             let h = match mis.CtlID as i32 {
@@ -1563,7 +1579,13 @@ unsafe extern "system" fn uploader_wndproc(
             return LRESULT(1);
         }
         WM_DRAWITEM => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if dis.hDC.0.is_null() {
+                return LRESULT(0);
+            }
             let handled = UP_APP.with(|cell| {
                 cell.try_borrow()
                     .ok()
