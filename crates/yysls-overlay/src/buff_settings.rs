@@ -17,7 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage,
     BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT,
     EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, LBS_HASSTRINGS,
-    LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL,
     LB_SETITEMHEIGHT, MSG, PM_REMOVE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE,
     WM_COMMAND,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
@@ -403,7 +404,7 @@ fn paint_settings_window(hwnd: HWND, hdc: HDC, st: &DialogState) {
     draw_round_box(
         hdc,
         RECT {
-            left: sx(196),
+            left: sx(208),
             top: sx(171),
             right: sx(470),
             bottom: sx(201),
@@ -1103,7 +1104,7 @@ fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HW
             ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
             110,
             172,
-            80,
+            92,
             28,
             ID_SCOPE_BOSS,
         );
@@ -1111,9 +1112,9 @@ fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HW
             "EDIT",
             "",
             ws_base | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0,
-            204,
+            216,
             177,
-            258,
+            246,
             19,
             ID_SEARCH,
         );
@@ -1137,6 +1138,7 @@ fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HW
             ws_base
                 | WS_VSCROLL.0
                 | LBS_NOTIFY as u32
+                | LBS_NOINTEGRALHEIGHT as u32
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
             32,
@@ -1155,6 +1157,7 @@ fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HW
             ws_base
                 | WS_VSCROLL.0
                 | LBS_NOTIFY as u32
+                | LBS_NOINTEGRALHEIGHT as u32
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
             32,

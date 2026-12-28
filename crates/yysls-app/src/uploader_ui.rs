@@ -21,7 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, BS_OWNERDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
     ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, HMENU, IDC_ARROW, LBS_EXTENDEDSEL,
-    LBS_HASSTRINGS, LBS_MULTIPLESEL, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT,
+    LBS_HASSTRINGS, LBS_MULTIPLESEL, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
+    LB_ADDSTRING, LB_GETCOUNT,
     LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETITEMHEIGHT, LB_SETSEL, MSG, PM_REMOVE,
     SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
@@ -780,7 +781,7 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
     draw_pill(
         hdc,
         app.gdi.font_badge,
-        sx(828),
+        sx(862),
         sx(16),
         sx(24),
         sx(10),
@@ -1091,7 +1092,7 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         RECT {
             left: rx + sx(26),
             top: sx(154),
-            right: rx + sx(206),
+            right: rx + sx(214),
             bottom: sx(182),
         },
         sx(6),
@@ -1105,7 +1106,7 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
     draw_round_box(
         hdc,
         RECT {
-            left: rx + sx(214),
+            left: rx + sx(222),
             top: sx(154),
             right: rr - sx(26),
             bottom: sx(182),
@@ -2121,7 +2122,7 @@ fn create_uploader_hwnd(
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1068,
+            1100,
             758,
             HWND::default(),
             None,
@@ -2139,7 +2140,7 @@ fn create_uploader_hwnd(
                 HWND::default(),
                 0,
                 0,
-                sx(1068),
+                sx(1100),
                 sx(758),
                 SWP_NOMOVE | SWP_NOZORDER,
             );
@@ -2181,7 +2182,7 @@ fn create_uploader_hwnd(
         let btn = base | BS_OWNERDRAW as u32 | WS_TABSTOP.0;
 
         // Top header update button
-        let hwnd_update_btn = ctrl("BUTTON", "检查更新", btn, 938, 14, 96, 28, ID_CHECK_UPDATE, true);
+        let hwnd_update_btn = ctrl("BUTTON", "检查更新", btn, 968, 14, 96, 28, ID_CHECK_UPDATE, true);
 
         // Card 01: Sessions & Fights
         ctrl("BUTTON", "刷新列表", btn, 434, 76, 76, 26, ID_REFRESH_SESSIONS, true);
@@ -2189,11 +2190,16 @@ fn create_uploader_hwnd(
         let hwnd_sessions = ctrl(
             "LISTBOX",
             "",
-            base | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32,
+            base
+                | WS_VSCROLL.0
+                | LBS_NOTIFY as u32
+                | LBS_NOINTEGRALHEIGHT as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32,
             34,
             144,
             562,
-            128,
+            129,
             ID_SESSIONS_LIST,
             false,
         );
@@ -2209,12 +2215,13 @@ fn create_uploader_hwnd(
                 | WS_VSCROLL.0
                 | LBS_MULTIPLESEL as u32
                 | LBS_EXTENDEDSEL as u32
+                | LBS_NOINTEGRALHEIGHT as u32
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
             34,
             312,
             562,
-            118,
+            119,
             ID_FIGHTS_LIST,
             false,
         );
@@ -2239,16 +2246,16 @@ fn create_uploader_hwnd(
         );
         apply_dark_control_theme(hwnd_status_log, "DarkMode_Explorer");
 
-        // Card 03: Right column Sync & Upload
+        // Card 03: Right column Sync & Upload (client width 1084 => Card 03 is x=628..1066, inner x=642..1052)
         let rx = 628;
-        let hwnd_logout_btn = ctrl("BUTTON", "退出", btn, rx + 332, 118, 60, 24, ID_LOGOUT, true);
+        let hwnd_logout_btn = ctrl("BUTTON", "退出", btn, rx + 350, 118, 62, 24, ID_LOGOUT, true);
         let hwnd_username = ctrl(
             "EDIT",
             "",
             base | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0,
             rx + 34,
             160,
-            164,
+            172,
             18,
             ID_USERNAME,
             false,
@@ -2260,9 +2267,9 @@ fn create_uploader_hwnd(
             "EDIT",
             "",
             base | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32 | WS_TABSTOP.0,
-            rx + 222,
+            rx + 230,
             160,
-            162,
+            174,
             18,
             ID_PASSWORD,
             false,
@@ -2270,10 +2277,10 @@ fn create_uploader_hwnd(
         apply_dark_control_theme(hwnd_password, "DarkMode_Explorer");
         set_edit_placeholder(hwnd_password, "登录密码");
 
-        let hwnd_login_btn = ctrl("BUTTON", "登录账号", btn, rx + 26, 188, 366, 26, ID_LOGIN, false);
+        let hwnd_login_btn = ctrl("BUTTON", "登录账号", btn, rx + 26, 188, 386, 26, ID_LOGIN, false);
 
-        ctrl("BUTTON", "选择已有包 +", btn, rx + 236, 229, 98, 24, ID_SELECT_PACKAGES, true);
-        ctrl("BUTTON", "移除", btn, rx + 340, 229, 64, 24, ID_REMOVE_PACKAGE, true);
+        ctrl("BUTTON", "选择已有包 +", btn, rx + 254, 229, 98, 24, ID_SELECT_PACKAGES, true);
+        ctrl("BUTTON", "移除", btn, rx + 358, 229, 64, 24, ID_REMOVE_PACKAGE, true);
         let hwnd_packages = ctrl(
             "LISTBOX",
             "",
@@ -2281,25 +2288,26 @@ fn create_uploader_hwnd(
                 | WS_VSCROLL.0
                 | LBS_MULTIPLESEL as u32
                 | LBS_EXTENDEDSEL as u32
+                | LBS_NOINTEGRALHEIGHT as u32
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
             rx + 16,
             260,
-            386,
-            90,
+            406,
+            91,
             ID_PACKAGES_LIST,
             false,
         );
         apply_dark_control_theme(hwnd_packages, "DarkMode_Explorer");
         SendMessageW(hwnd_packages, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(26) as isize));
 
-        let hwnd_chk_up_pre = ctrl("BUTTON", "", btn, rx + 24, 368, 372, 22, ID_CHK_UPLOAD_PREPARSE, true);
-        let hwnd_chk_clean_pkg = ctrl("BUTTON", "", btn, rx + 24, 392, 372, 22, ID_CHK_CLEAN_PKG, true);
-        let hwnd_chk_clean_sess = ctrl("BUTTON", "", btn, rx + 40, 416, 356, 22, ID_CHK_CLEAN_SESS, true);
+        let hwnd_chk_up_pre = ctrl("BUTTON", "", btn, rx + 24, 368, 386, 22, ID_CHK_UPLOAD_PREPARSE, true);
+        let hwnd_chk_clean_pkg = ctrl("BUTTON", "", btn, rx + 24, 392, 386, 22, ID_CHK_CLEAN_PKG, true);
+        let hwnd_chk_clean_sess = ctrl("BUTTON", "", btn, rx + 40, 416, 370, 22, ID_CHK_CLEAN_SESS, true);
 
-        let hwnd_upload_btn = ctrl("BUTTON", "上传所选包 ↑", btn, rx + 14, 452, 136, 32, ID_UPLOAD, false);
-        let hwnd_stop_btn = ctrl("BUTTON", "停止上传", btn, rx + 158, 452, 102, 32, ID_STOP_UPLOAD, false);
-        let hwnd_open_report_btn = ctrl("BUTTON", "打开报告网页 ↗", btn, rx + 268, 452, 136, 32, ID_OPEN_REPORT, false);
+        let hwnd_upload_btn = ctrl("BUTTON", "上传所选包 ↑", btn, rx + 14, 452, 138, 32, ID_UPLOAD, false);
+        let hwnd_stop_btn = ctrl("BUTTON", "停止上传", btn, rx + 160, 452, 108, 32, ID_STOP_UPLOAD, false);
+        let hwnd_open_report_btn = ctrl("BUTTON", "打开报告网页 ↗", btn, rx + 276, 452, 146, 32, ID_OPEN_REPORT, false);
 
         let hwnd_upload_status = ctrl(
             "EDIT",
@@ -2307,23 +2315,28 @@ fn create_uploader_hwnd(
             base | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32,
             rx + 18,
             497,
-            380,
+            402,
             74,
             0,
             true,
         );
         apply_dark_control_theme(hwnd_upload_status, "DarkMode_Explorer");
 
-        ctrl("BUTTON", "刷新", btn, rx + 266, 581, 56, 24, ID_REFRESH_TASKS, true);
-        ctrl("BUTTON", "取消任务", btn, rx + 328, 581, 76, 24, ID_CANCEL_TASK, true);
+        ctrl("BUTTON", "刷新", btn, rx + 284, 581, 56, 24, ID_REFRESH_TASKS, true);
+        ctrl("BUTTON", "取消任务", btn, rx + 346, 581, 76, 24, ID_CANCEL_TASK, true);
         let hwnd_tasks = ctrl(
             "LISTBOX",
             "",
-            base | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32,
+            base
+                | WS_VSCROLL.0
+                | LBS_NOTIFY as u32
+                | LBS_NOINTEGRALHEIGHT as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32,
             rx + 16,
             612,
-            386,
-            76,
+            406,
+            77,
             ID_TASKS_LIST,
             true,
         );
