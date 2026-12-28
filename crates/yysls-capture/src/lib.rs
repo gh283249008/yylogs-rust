@@ -2,6 +2,7 @@ pub mod align_late;
 pub mod block_stream;
 pub mod candidates;
 pub mod kcp_stream;
+pub mod late_attach;
 pub mod npcap;
 pub mod ordered_cipher;
 pub mod rc4;
@@ -318,5 +319,262 @@ mod tests {
         let norm = normalize_rpc_blocks(&raw, 1024, false).unwrap();
         assert_eq!(norm.records.len(), 1);
         assert_eq!(norm.records[0].method_index, 8);
+    }
+
+    #[test]
+    fn midgame_tcp_late_attach_and_live_handoff() {
+        use crate::late_attach::align_tcp_midstream;
+        use crate::npcap::ParsedTcpPacket;
+
+        // Simulate an already-running in-game connection where 52,341 bytes were consumed
+        // before the user opens the collector mid-game!
+        let mut server_rc4 = Rc4State::from_key(b"midgame-tcp-session-key").unwrap();
+        server_rc4.advance(52_341);
+
+        // Start capture mid-RPC-frame with 37 bytes of trailing garbage from a prior frame,
+        // followed by 8 valid RPC records across 5 TCP packets, then 2 live post-init packets.
+        let mut plain_stream = vec![0xeeu8; 37];
+        for idx in 0u16..10 {
+            let body = vec![(idx % 6) as u8, 0, 0x08, (idx + 1) as u8, 0x10, 0x2a];
+            plain_stream.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_stream.extend_from_slice(&body);
+        }
+
+        let mut packets = Vec::new();
+        let mut seq = 0xffff_ff80u32; // also exercises 32-bit TCP sequence wraparound!
+        let mut offset = 0usize;
+        let mut snapshot_rc4 = None;
+        let snapshot_time = 1700000105.0f64;
+
+        for (i, chunk) in plain_stream.chunks(16).enumerate() {
+            let enc = server_rc4.crypt(chunk);
+            if i == 3 {
+                // Take midstream RC4 memory snapshot right in the middle of buffered packets!
+                snapshot_rc4 = Some(server_rc4.clone());
+            }
+            packets.push(ParsedTcpPacket {
+                frame: (i + 1) as u64,
+                time_secs: 1700000102.0 + (i as f64) * 0.9,
+                observed_at: format!("2026-12-28T00:00:{:02}.000Z", i),
+                iface: 0,
+                src: "42.186.10.20".into(),
+                sport: 29000,
+                dst: "192.168.1.50".into(),
+                dport: 54321,
+                seq,
+                syn: false,
+                fin: false,
+                rst: false,
+                data: enc,
+            });
+            seq = seq.wrapping_add(chunk.len() as u32);
+            offset += chunk.len();
+        }
+        assert!(offset == plain_stream.len());
+        let snap = snapshot_rc4.unwrap();
+
+        // Split into init buffer (first 8 packets) + live continuation (remaining packets)
+        let split_at = 8;
+        let init_pkts = &packets[..split_at];
+        let live_pkts = &packets[split_at..];
+
+        let aligned = align_tcp_midstream(init_pkts, &snap, snapshot_time, |bodies, min_rec| {
+            bodies.len() >= min_rec
+                && bodies
+                    .iter()
+                    .all(|b| b.len() == 6 && b[1] == 0 && b[2] == 0x08 && b[4] == 0x10 && b[5] == 0x2a)
+        })
+        .unwrap()
+        .expect("unique midgame TCP alignment");
+
+        assert_eq!(aligned.anchor.discarded_prefix_bytes, 37);
+        assert!(aligned.anchor.round_trip);
+
+        // Seamless zero-loss handoff: replay init_pkts then push live_pkts through OrderedCipher + BlockStream
+        let mut oc = OrderedCipher::new(
+            aligned.anchor.state_at_start,
+            aligned.origin,
+            OrderedCipherOptions::default(),
+        )
+        .unwrap();
+        let mut blocks = BlockStream::new();
+        let mut decoded_methods = Vec::new();
+
+        for p in init_pkts {
+            oc.push(
+                CipherPacket {
+                    seq: p.seq as u64,
+                    data: p.data.clone(),
+                    frame: p.frame,
+                    observed_at: p.observed_at.clone(),
+                },
+                1000,
+            )
+            .unwrap();
+        }
+        for ev in oc.start(1000).unwrap() {
+            if let OrderedEvent::Bytes(b, m) = ev {
+                let (emitted, _) = blocks.push(&b, m).unwrap();
+                decoded_methods.extend(emitted.into_iter().map(|e| e.body[0]));
+            }
+        }
+        for p in live_pkts {
+            oc.push(
+                CipherPacket {
+                    seq: p.seq as u64,
+                    data: p.data.clone(),
+                    frame: p.frame,
+                    observed_at: p.observed_at.clone(),
+                },
+                2000,
+            )
+            .unwrap();
+            for ev in oc.drain(2000).unwrap() {
+                if let OrderedEvent::Bytes(b, m) = ev {
+                    let (emitted, _) = blocks.push(&b, m).unwrap();
+                    decoded_methods.extend(emitted.into_iter().map(|e| e.body[0]));
+                }
+            }
+        }
+        assert_eq!(decoded_methods, vec![0, 1, 2, 3, 4, 5, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn midgame_kcp_uu_late_attach_and_live_handoff() {
+        use crate::candidates::KcpRelay;
+        use crate::late_attach::align_kcp_midstream;
+        use crate::npcap::ParsedRawUdpPacket;
+
+        // Simulate an already-running mid-game UU KCP session (41,234 pre-consumed RC4 bytes)
+        let mut server_rc4 = Rc4State::from_key(b"midgame-kcp-uu-session-key").unwrap();
+        server_rc4.advance(41_234);
+
+        let mut plain_stream = vec![0x99u8; 29];
+        for idx in 0u16..10 {
+            let body = vec![(idx % 5) as u8, 0, 0x08, (idx + 10) as u8, 0x10, 0x7f];
+            plain_stream.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            plain_stream.extend_from_slice(&body);
+        }
+
+        let remote = KcpEndpoint {
+            address: "42.186.10.20".into(),
+            port: 29000,
+        };
+        let cand = ConnectionCandidate::Kcp {
+            interface: r"\Device\NPF_Loopback".into(),
+            endpoint: UdpEndpoint {
+                client_address: "127.0.0.1".into(),
+                client_port: 61000,
+            },
+            remote: remote.clone(),
+            envelope: KcpEnvelope::UuIpv4,
+            relay: Some(KcpRelay {
+                address: "127.0.0.1".into(),
+                port: 12345,
+                client_address: "127.0.0.1".into(),
+            }),
+            pppoe: false,
+        };
+
+        let conv = 777u32;
+        let first_sn = 500u32;
+        let mut raw_udp = Vec::new();
+        let mut snapshot_rc4 = None;
+        let snapshot_time = 1700000204.5f64;
+
+        for (i, chunk) in plain_stream.chunks(18).enumerate() {
+            let enc = server_rc4.crypt(chunk);
+            if i == 3 {
+                snapshot_rc4 = Some(server_rc4.clone());
+            }
+            // Build UU-IPv4 10-byte envelope + 24-byte KCP header + encrypted payload
+            let mut datagram = Vec::with_capacity(10 + 24 + enc.len());
+            datagram.extend_from_slice(&[0, 0, 0, 0, 42, 186, 10, 20]);
+            datagram.extend_from_slice(&29000u16.to_be_bytes());
+            let mut kcp_hdr = vec![0u8; 24];
+            kcp_hdr[0..4].copy_from_slice(&conv.to_le_bytes());
+            kcp_hdr[4] = 81; // IKCP_CMD_PUSH
+            kcp_hdr[12..16].copy_from_slice(&(first_sn + i as u32).to_le_bytes());
+            kcp_hdr[20..24].copy_from_slice(&(enc.len() as u32).to_le_bytes());
+            datagram.extend_from_slice(&kcp_hdr);
+            datagram.extend_from_slice(&enc);
+
+            raw_udp.push(ParsedRawUdpPacket {
+                frame: (i + 1) as u64,
+                time_secs: 1700000202.0 + (i as f64) * 0.8,
+                observed_at: format!("2026-12-28T00:01:{:02}.000Z", i),
+                iface: 0,
+                src: "127.0.0.1".into(),
+                sport: 12345,
+                dst: "127.0.0.1".into(),
+                dport: 61000,
+                data: datagram,
+            });
+        }
+
+        let snap = snapshot_rc4.unwrap();
+        let split_at = 7;
+        let aligned = align_kcp_midstream(
+            &raw_udp[..split_at],
+            &cand,
+            &snap,
+            snapshot_time,
+            |bodies, min_rec| {
+                bodies.len() >= min_rec
+                    && bodies.iter().all(|b| {
+                        b.len() == 6 && b[1] == 0 && b[2] == 0x08 && b[4] == 0x10 && b[5] == 0x7f
+                    })
+            },
+        )
+        .unwrap()
+        .expect("unique midgame KCP alignment");
+
+        assert_eq!(aligned.conversation, conv);
+        assert_eq!(aligned.first_sequence, first_sn);
+        assert_eq!(aligned.anchor.discarded_prefix_bytes, 29);
+
+        // Seamless KCP -> OrderedCipher -> BlockStream handoff across init + live packets
+        let mut ks = KcpStream::new(aligned.conversation, aligned.first_sequence, 3000);
+        let mut oc = OrderedCipher::new(
+            aligned.anchor.state_at_start,
+            0,
+            OrderedCipherOptions {
+                gap_recovery: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut blocks = BlockStream::new();
+        let mut decoded_methods = Vec::new();
+
+        for raw in &raw_udp {
+            let un = unwrap_datagram(&raw.data, Some(&remote), Some(KcpEnvelope::UuIpv4)).unwrap();
+            for seg in parse_segments(un.body).unwrap() {
+                for ch in ks.push(&seg, raw.frame, raw.observed_at.clone(), 1000).unwrap() {
+                    oc.push(
+                        CipherPacket {
+                            seq: ch.seq,
+                            data: ch.data,
+                            frame: ch.frame,
+                            observed_at: ch.observed_at,
+                        },
+                        1000,
+                    )
+                    .unwrap();
+                    let evts = if oc.next.is_none() {
+                        oc.start(1000).unwrap()
+                    } else {
+                        oc.drain(1000).unwrap()
+                    };
+                    for ev in evts {
+                        if let OrderedEvent::Bytes(b, m) = ev {
+                            let (emitted, _) = blocks.push(&b, m).unwrap();
+                            decoded_methods.extend(emitted.into_iter().map(|e| e.body[0]));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(decoded_methods, vec![0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
     }
 }

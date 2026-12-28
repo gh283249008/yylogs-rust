@@ -120,14 +120,12 @@ impl OrderedCipher {
 
     pub fn push(&mut self, mut packet: CipherPacket, now_ms: u64) -> Result<Vec<OrderedEvent>> {
         let mut seq = packet.seq as i128;
-        if let Some(next) = self.next {
-            let next_i = next as i128;
-            while seq < next_i - 0x8000_0000i128 {
-                seq += 0x1_0000_0000i128;
-            }
-            while seq > next_i + 0x8000_0000i128 {
-                seq -= 0x1_0000_0000i128;
-            }
+        let ref_i = self.next.unwrap_or(self.origin) as i128;
+        while seq < ref_i - 0x8000_0000i128 {
+            seq += 0x1_0000_0000i128;
+        }
+        while seq > ref_i + 0x8000_0000i128 {
+            seq -= 0x1_0000_0000i128;
         }
         if seq < self.origin as i128 {
             bail!("Sequence precedes session cipher origin");

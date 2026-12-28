@@ -11,16 +11,22 @@ use crossbeam_channel::Sender;
 use serde_json::{json, Value};
 
 use yysls_capture::block_stream::BlockStream;
-use yysls_capture::candidates::{build_candidates, CandidateSelector, ConnectionCandidate};
+use yysls_capture::candidates::{
+    build_candidates, still_bound, CandidateSelector, ConnectionCandidate,
+};
 use yysls_capture::kcp_stream::{
-    parse_segments, unwrap_datagram, KcpEndpoint, KcpEnvelope, KcpStream,
+    parse_segments, unwrap_datagram, KcpEndpoint, KcpStream,
+};
+use yysls_capture::late_attach::{
+    align_kcp_midstream, align_tcp_midstream, AlignedKcpStream, AlignedTcpStream,
 };
 use yysls_capture::npcap::{
     extract_npcap_installer_url, npcap_dll_path, parse_tcp_tsv_row, verify_authenticode_trust,
-    NpcapLibrary, ParsedTransportPacket, NPCAP_OFFICIAL_PAGE,
+    CapturedPacket, NpcapLibrary, ParsedRawUdpPacket, ParsedTcpPacket, ParsedTransportPacket,
+    NPCAP_OFFICIAL_PAGE,
 };
 use yysls_capture::ordered_cipher::{
-    CipherPacket, DecryptedChunkMeta, OrderedCipher, OrderedCipherOptions, OrderedEvent,
+    CipherPacket, OrderedCipher, OrderedCipherOptions, OrderedEvent,
 };
 use yysls_capture::rc4::Rc4State;
 use yysls_config::crypto::sha256_hex;
@@ -54,8 +60,11 @@ use yysls_proto::msgpack_dec::{
     names_from_match_wrapper, DecodedStatistic, BATCH_SYNC_METHOD, MATCH_ROSTER_METHOD,
     SINGLE_SYNC_METHOD,
 };
+use yysls_proto::wire::verify_rpc_bodies_offline;
 use yysls_storage::http_win::WinHttpClient;
-use yysls_storage::{now_iso, CaptureLocationConfig, IdentityCache, ServiceStatus, SessionLedger};
+use yysls_storage::{
+    atomic_write_json, now_iso, CaptureLocationConfig, IdentityCache, ServiceStatus, SessionLedger,
+};
 
 pub fn now_ms() -> f64 {
     SystemTime::now()
@@ -699,7 +708,47 @@ impl LivePipelineState {
     }
 }
 
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionRoutingHint {
+    client_build_sha256: String,
+    candidate_key: String,
+}
+
+impl ConnectionRoutingHint {
+    fn load(path: &Path) -> Option<Self> {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    fn save(&self, path: &Path) {
+        let _ = atomic_write_json(path, self, false);
+    }
+}
+
+enum AlignedInit {
+    Tcp(AlignedTcpStream),
+    Kcp(AlignedKcpStream),
+}
+
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let deadline = std::time::Instant::now() + total;
+    while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Passive single-connection live capture service thread (runs directly in-process!).
+/// Supports both pre-game launch AND mid-game late-attach (TCP direct / UU TCP / KCP direct / UU KCP)
+/// via continuous Npcap buffering + live RC4 memory snapshot + unique midstream Protobuf2 alignment.
 pub fn run_live_capture_service(
     stop: Arc<AtomicBool>,
     tx: Sender<CollectorUiEvent>,
@@ -760,42 +809,63 @@ pub fn run_live_capture_service(
     let mut id_cache = IdentityCache::load(&data_root.join("identity-cache.json"));
     let mut remote_resolver =
         RemoteProfileResolver::new(&data_root, bundle.decoder_channel.clone());
+    let mut selector = CandidateSelector::new();
+    let hint_path = data_root.join("validated-connection.json");
+    let mut routing_hint = ConnectionRoutingHint::load(&hint_path);
+    let mut cached_exe_hash: Option<(PathBuf, u64, String, Option<yysls_memory::pe64::PeSectionLayout>)> =
+        None;
 
     while !stop.load(Ordering::Relaxed) {
-        send_status(
-            "waiting-game",
-            "等待燕云十六声运行",
-            "检测到游戏进程与服务器连接后将自动开始被动采集。",
-            false,
-        );
-
-        let game = match discover_game(None, None, None) {
+        let mut game = match discover_game(None, None, None) {
             DiscoveryStatus::Running(g) => g,
             DiscoveryStatus::AccessError(e) => {
                 send_status("waiting-elevation", "采集需要管理员权限", &e, false);
-                std::thread::sleep(Duration::from_secs(2));
+                sleep_interruptible(&stop, Duration::from_secs(2));
                 continue;
             }
             DiscoveryStatus::WaitingGame => {
-                for _ in 0..10 {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+                send_status(
+                    "waiting-game",
+                    "等待燕云十六声运行",
+                    "检测到游戏进程与服务器连接后将自动开始被动采集（游戏中随时打开均可自动对齐）。",
+                    false,
+                );
+                sleep_interruptible(&stop, Duration::from_secs(2));
                 continue;
             }
         };
 
+        if game.flows.is_empty() && game.udp_endpoints.is_empty() {
+            let detail = if game.connection_counts.ipv6 > 0 {
+                "当前仅发现 IPv6 连接，尚不支持该传输路径。"
+            } else {
+                "尚无角色连接，进入角色或副本后将自动开始采集。"
+            };
+            send_status("waiting-connection", "等待进入角色", detail, false);
+            sleep_interruptible(&stop, Duration::from_secs(2));
+            continue;
+        }
+
         let gd_profile = read_game_data_profile(&game.module_path);
         let gd_sha = gd_profile.manifest_sha256.clone();
-        let Ok(exe_bytes) = fs::read(&game.module_path) else {
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
+
+        // Cache SHA-256 + PE64 layout per (module_path, file_size) to avoid re-reading 80MB EXE on every candidate attempt!
+        let file_len = fs::metadata(&game.module_path).map(|m| m.len()).unwrap_or(0);
+        let (image_sha256, pe_layout) = match cached_exe_hash.as_ref() {
+            Some((p, len, sha, layout)) if *p == game.module_path && *len == file_len => {
+                (sha.clone(), layout.clone())
+            }
+            _ => {
+                let Ok(exe_bytes) = fs::read(&game.module_path) else {
+                    sleep_interruptible(&stop, Duration::from_secs(2));
+                    continue;
+                };
+                let sha = sha256_hex(&exe_bytes);
+                let layout = parse_pe_section_layout(&exe_bytes).ok();
+                cached_exe_hash = Some((game.module_path.clone(), file_len, sha.clone(), layout.clone()));
+                (sha, layout)
+            }
         };
-        let image_sha256 = sha256_hex(&exe_bytes);
-        let pe_layout = parse_pe_section_layout(&exe_bytes).ok();
-        drop(exe_bytes);
 
         let Ok(mem) = ReadOnlyProcessMemory::open(game.pid) else {
             send_status(
@@ -804,7 +874,7 @@ pub fn run_live_capture_service(
                 "无法以只读方式读取游戏进程内存，请以管理员权限启动。",
                 false,
             );
-            std::thread::sleep(Duration::from_secs(2));
+            sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
         };
 
@@ -838,70 +908,317 @@ pub fn run_live_capture_service(
                     "请先登录并进入游戏角色，采集器将自动完成本机内存适配。",
                     false,
                 );
-                std::thread::sleep(Duration::from_secs(2));
+                sleep_interruptible(&stop, Duration::from_secs(2));
                 continue;
             }
             ClientResolveResult::NotReady { reason } => {
                 send_status("waiting-adapt", "等待客户端初始化就绪", &reason, false);
-                std::thread::sleep(Duration::from_secs(2));
+                sleep_interruptible(&stop, Duration::from_secs(2));
                 continue;
             }
             ClientResolveResult::Failed { reason } => {
                 send_status("waiting-adapt", "等待客户端版本适配", &reason, false);
-                std::thread::sleep(Duration::from_secs(3));
+                sleep_interruptible(&stop, Duration::from_secs(4));
                 continue;
             }
         };
 
+        // 1. Readiness probe (`check_connection = true`): confirm player session & detect TCP vs KCP
         let mut sr = StateReader::new(&mem, game.image_base, &profile);
-        let recovery = match sr.recover(true) {
+        let readiness = match sr.recover(true) {
             Ok(r) => r,
-            Err(_) => {
+            Err(e) => {
                 send_status(
                     "waiting-session",
                     "已找到游戏，等待进入角色会话",
-                    "进入角色或副本后将自动开始被动采集。",
+                    &format!("进入角色或副本后将自动开始采集（{e}）。"),
                     false,
                 );
-                std::thread::sleep(Duration::from_secs(2));
+                sleep_interruptible(&stop, Duration::from_secs(2));
                 continue;
             }
         };
-        let Some(rc4_obj) = recovery.rc4_object else {
-            std::thread::sleep(Duration::from_secs(1));
-            continue;
-        };
-        let Ok(rc4_state) = Rc4State::from_native_object(&rc4_obj, recovery.expected_vtable) else {
-            std::thread::sleep(Duration::from_secs(1));
-            continue;
-        };
 
-        let proto = recovery.transport_protocol.as_deref().unwrap_or("TCP");
-        let kcp_ep = recovery.remote_endpoint.as_ref().map(|e| KcpEndpoint {
+        let proto = readiness.transport_protocol.as_deref().unwrap_or("TCP").to_string();
+        let kcp_ep = readiness.remote_endpoint.as_ref().map(|e| KcpEndpoint {
             address: e.address.clone(),
             port: e.port,
         });
-        let Ok(candidates) = build_candidates(&game, proto, kcp_ep.as_ref()) else {
-            std::thread::sleep(Duration::from_secs(2));
+
+        // For KCP, re-discover with exact remote IP/port so direct UDP NIC routes are populated (0.5.12 parity!)
+        if proto.eq_ignore_ascii_case("KCP") {
+            if let Some(ref ep) = kcp_ep {
+                match discover_game(
+                    Some(game.pid),
+                    Some(game.process_start_filetime),
+                    Some((ep.address.as_str(), ep.port)),
+                ) {
+                    DiscoveryStatus::Running(next) => game = next,
+                    _ => {
+                        sleep_interruptible(&stop, Duration::from_secs(2));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let Ok(candidates) = build_candidates(&game, &proto, kcp_ep.as_ref()) else {
+            sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
         };
-        let mut selector = CandidateSelector::new();
-        let ctx_key = format!("{}:{}", game.pid, proto);
-        let Some(selected) = selector.next(&candidates, &ctx_key, None) else {
+        if candidates.is_empty() {
             send_status(
                 "waiting-connection",
-                "已找到游戏，等待连接服务器",
-                "进入游戏大厅或副本后将自动开始采集。",
+                "已找到游戏，等待选定可用连接",
+                "已检测到游戏进程，但尚未匹配到唯一网卡连接，正在重试。",
                 false,
             );
-            std::thread::sleep(Duration::from_secs(2));
+            sleep_interruptible(&stop, Duration::from_secs(2));
+            continue;
+        }
+
+        let ctx_key = format!(
+            "{}:{}:{}:{}:{:?}",
+            game.pid, game.process_start_utc, image_sha256, proto, kcp_ep
+        );
+        let preferred_key = routing_hint
+            .as_ref()
+            .filter(|h| h.client_build_sha256 == image_sha256)
+            .map(|h| h.candidate_key.as_str());
+        let Some(selected) = selector.next(&candidates, &ctx_key, preferred_key) else {
+            sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
         };
         let cand = selected.candidate;
         let Ok(bpf) = cand.capture_filter() else {
-            std::thread::sleep(Duration::from_secs(2));
+            sleep_interruptible(&stop, Duration::from_millis(400));
             continue;
         };
+
+        send_status(
+            "aligning",
+            "正在同步游戏会话",
+            &format!(
+                "发现 {} 条候选连接（{}，第 {} 次校验），正在自动对齐当前加密流…",
+                candidates.len(),
+                if proto.eq_ignore_ascii_case("KCP") { "KCP" } else { "TCP" },
+                selected.attempts
+            ),
+            false,
+        );
+
+        // 2. Open single passive Npcap session FIRST and keep it open continuously through
+        //    pre-snapshot buffering -> live RC4 memory snapshot -> midstream alignment -> live handoff!
+        let Ok(cap_sess) = npcap.open_live_filtered(cand.interface(), &bpf) else {
+            sleep_interruptible(&stop, Duration::from_millis(500));
+            continue;
+        };
+
+        let cap_stop = Arc::new(AtomicBool::new(false));
+        let (pkt_tx, pkt_rx) = crossbeam_channel::bounded::<CapturedPacket>(32768);
+        let cap_stop_bg = Arc::clone(&cap_stop);
+        let cap_thread = std::thread::spawn(move || {
+            let mut sess = cap_sess;
+            while !cap_stop_bg.load(Ordering::Relaxed) {
+                match sess.next_packet() {
+                    Ok(Some(pkt)) => {
+                        if pkt_tx.send(pkt).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let stop_capture_thread = |cap_stop: &Arc<AtomicBool>,
+                                   rx: crossbeam_channel::Receiver<CapturedPacket>,
+                                   handle: std::thread::JoinHandle<()>| {
+            cap_stop.store(true, Ordering::SeqCst);
+            drop(rx);
+            let _ = handle.join();
+        };
+
+        // 3. Continuous Mid-Game Initialization Window (TCP or KCP):
+        //    Phase A: Buffer pre-snapshot packets (fast idle timeout on unvalidated candidate)
+        let is_kcp = matches!(cand, ConnectionCandidate::Kcp { .. });
+        let idle_timeout = if selected.preferred || selected.attempts > 1 {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(5)
+        };
+        let pre_snapshot_max = Duration::from_secs(4);
+        let pre_snapshot_min = Duration::from_millis(1200);
+        let init_started = std::time::Instant::now();
+
+        let mut init_tcp: Vec<ParsedTcpPacket> = Vec::new();
+        let mut init_udp: Vec<ParsedRawUdpPacket> = Vec::new();
+        let mut init_payload_bytes = 0usize;
+        let mut boundary_hit = false;
+
+        let drain_into_init = |pkt_rx: &crossbeam_channel::Receiver<CapturedPacket>,
+                               init_tcp: &mut Vec<ParsedTcpPacket>,
+                               init_udp: &mut Vec<ParsedRawUdpPacket>,
+                               payload_bytes: &mut usize,
+                               boundary_hit: &mut bool| {
+            while let Ok(pkt) = pkt_rx.try_recv() {
+                match pkt.payload {
+                    ParsedTransportPacket::Tcp(t) => {
+                        if t.is_connection_boundary() {
+                            *boundary_hit = true;
+                        }
+                        if !t.data.is_empty() {
+                            *payload_bytes += t.data.len();
+                            init_tcp.push(t);
+                        }
+                    }
+                    ParsedTransportPacket::Udp(u) => {
+                        if !u.data.is_empty() {
+                            *payload_bytes += u.data.len();
+                            init_udp.push(u);
+                        }
+                    }
+                }
+            }
+        };
+
+        while !stop.load(Ordering::Relaxed) {
+            drain_into_init(
+                &pkt_rx,
+                &mut init_tcp,
+                &mut init_udp,
+                &mut init_payload_bytes,
+                &mut boundary_hit,
+            );
+            let elapsed = init_started.elapsed();
+            if boundary_hit {
+                break;
+            }
+            if init_payload_bytes == 0 && elapsed >= idle_timeout {
+                break;
+            }
+            if init_payload_bytes >= 512 && elapsed >= pre_snapshot_min {
+                break;
+            }
+            if init_payload_bytes > 0 && elapsed >= pre_snapshot_max {
+                break;
+            }
+            if init_payload_bytes > 16 * 1024 * 1024 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        if stop.load(Ordering::Relaxed) || boundary_hit || init_payload_bytes == 0 {
+            stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+            if !stop.load(Ordering::Relaxed) {
+                sleep_interruptible(&stop, Duration::from_millis(250));
+            }
+            continue;
+        }
+
+        // Phase B: Take live RC4 0x410 snapshot (`check_connection = false`!) WHILE Npcap keeps capturing!
+        let snapshot_time_secs = now_unix_secs();
+        let recovery = match sr.recover(false) {
+            Ok(r) => r,
+            Err(_) => {
+                stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+                sleep_interruptible(&stop, Duration::from_secs(1));
+                continue;
+            }
+        };
+        let Some(rc4_obj) = recovery.rc4_object else {
+            stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+            sleep_interruptible(&stop, Duration::from_secs(1));
+            continue;
+        };
+        if recovery.transport_protocol.as_deref().unwrap_or("TCP") != proto
+            || recovery.remote_endpoint != readiness.remote_endpoint
+        {
+            stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+            sleep_interruptible(&stop, Duration::from_millis(300));
+            continue;
+        }
+        let Ok(rc4_snapshot) = Rc4State::from_native_object(&rc4_obj, recovery.expected_vtable) else {
+            stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+            sleep_interruptible(&stop, Duration::from_secs(1));
+            continue;
+        };
+
+        // Phase C: Collect post-snapshot packets and run incremental unique Protobuf2 midstream alignment!
+        let post_started = std::time::Instant::now();
+        let post_max = Duration::from_secs(12);
+        let mut last_align_try = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut last_tried_bytes = 0usize;
+        let mut aligned_init: Option<AlignedInit> = None;
+
+        while !stop.load(Ordering::Relaxed) && post_started.elapsed() < post_max {
+            drain_into_init(
+                &pkt_rx,
+                &mut init_tcp,
+                &mut init_udp,
+                &mut init_payload_bytes,
+                &mut boundary_hit,
+            );
+            if boundary_hit || init_payload_bytes > 24 * 1024 * 1024 {
+                break;
+            }
+            let elapsed_post = post_started.elapsed();
+            let enough_data = init_payload_bytes >= 160 && init_payload_bytes > last_tried_bytes;
+            if elapsed_post >= Duration::from_millis(1200)
+                && last_align_try.elapsed() >= Duration::from_millis(1500)
+                && enough_data
+            {
+                last_align_try = std::time::Instant::now();
+                last_tried_bytes = init_payload_bytes;
+                let res = if is_kcp {
+                    align_kcp_midstream(
+                        &init_udp,
+                        &cand,
+                        &rc4_snapshot,
+                        snapshot_time_secs,
+                        |bodies, min_rec| verify_rpc_bodies_offline(bodies, min_rec).valid,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(AlignedInit::Kcp)
+                } else {
+                    align_tcp_midstream(
+                        &init_tcp,
+                        &rc4_snapshot,
+                        snapshot_time_secs,
+                        |bodies, min_rec| verify_rpc_bodies_offline(bodies, min_rec).valid,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(AlignedInit::Tcp)
+                };
+                if res.is_some() {
+                    aligned_init = res;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        let Some(aligned) = aligned_init else {
+            stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+            if !stop.load(Ordering::Relaxed) {
+                sleep_interruptible(&stop, Duration::from_millis(300));
+            }
+            continue;
+        };
+
+        // Alignment succeeded! Remember this validated candidate for instant priority next time!
+        let next_hint = ConnectionRoutingHint {
+            client_build_sha256: image_sha256.clone(),
+            candidate_key: cand.key(),
+        };
+        next_hint.save(&hint_path);
+        routing_hint = Some(next_hint);
 
         let session_id = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
             .format("%Y-%m-%dT%H-%M-%S-000Z")
@@ -914,7 +1231,7 @@ pub fn run_live_capture_service(
             "gameData": { "manifestSha256": gd_sha },
         });
         let ledger = SessionLedger::open(&session_dir, source).ok();
-        let sel_snapshot = selection.lock().unwrap().clone();
+        let mut last_sel_snapshot = selection.lock().unwrap().clone();
         let Ok(mut pipe) = LivePipelineState::new(
             Arc::clone(&bundle),
             &resources_root,
@@ -922,10 +1239,11 @@ pub fn run_live_capture_service(
             "live".to_string(),
             Some(&image_sha256),
             gd_sha.clone(),
-            &sel_snapshot,
+            &last_sel_snapshot,
             ledger,
         ) else {
-            std::thread::sleep(Duration::from_secs(2));
+            stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+            sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
         };
         for (k, v) in &id_cache.names {
@@ -974,109 +1292,111 @@ pub fn run_live_capture_service(
         let _ = tx.send(CollectorUiEvent::Status {
             status: "capturing".to_string(),
             message: "实时采集中".to_string(),
-            detail: format!("被动单连接采集 ({})", cand.key()),
+            detail: format!("已对齐会话 · 被动单连接采集 ({})", proto),
             capture_active: true,
         });
 
-        let Ok(mut cap_sess) = npcap.open_live_filtered(cand.interface(), &bpf) else {
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
-        };
-
-        let mut cipher: Option<OrderedCipher> = None;
-        let mut kcp_stream: Option<KcpStream> = None;
-        let mut kcp_seq_cursor = 0u64;
+        // 4. Seamless Zero-Loss Handoff: replay buffered init packets then drain SAME live Npcap channel!
         let mut blocks = BlockStream::new();
-        let mut last_tick = std::time::Instant::now();
+        let mut feed_ordered_events =
+            |evts: Vec<OrderedEvent>, blocks: &mut BlockStream, pipe: &mut LivePipelineState| {
+                for ev in evts {
+                    match ev {
+                        OrderedEvent::Bytes(bytes, meta) => {
+                            if let Ok((emitted, _)) = blocks.push(&bytes, meta) {
+                                for blk in emitted {
+                                    let _ = pipe.process_rpc_body(&blk.body, &blk.observed_at);
+                                }
+                            }
+                        }
+                        OrderedEvent::Gap(g) => {
+                            blocks.resync(g.index, g.from_seq, g.to_seq);
+                            pipe.handle_transport_gap();
+                        }
+                    }
+                }
+            };
 
-        while !stop.load(Ordering::Relaxed) {
-            match cap_sess.next_packet() {
-                Ok(Some(captured)) => match captured.payload {
-                    ParsedTransportPacket::Tcp(tcp) => {
-                        if tcp.data.is_empty() {
+        let mut tcp_state: Option<(AlignedTcpStream, OrderedCipher)> = None;
+        let mut kcp_state: Option<(AlignedKcpStream, KcpStream, OrderedCipher)> = None;
+
+        match aligned {
+            AlignedInit::Tcp(a) => {
+                if let Ok(mut oc) = OrderedCipher::new(
+                    a.anchor.state_at_start.clone(),
+                    a.origin,
+                    OrderedCipherOptions::default(),
+                ) {
+                    let now_u64 = now_ms() as u64;
+                    for t in init_tcp {
+                        if t.src == a.flow.src
+                            && t.sport == a.flow.sport
+                            && t.dst == a.flow.dst
+                            && t.dport == a.flow.dport
+                        {
+                            let _ = oc.push(
+                                CipherPacket {
+                                    seq: t.seq as u64,
+                                    data: t.data,
+                                    frame: t.frame,
+                                    observed_at: t.observed_at,
+                                },
+                                now_u64,
+                            );
+                        }
+                    }
+                    if let Ok(evts) = oc.start(now_u64) {
+                        feed_ordered_events(evts, &mut blocks, &mut pipe);
+                    }
+                    tcp_state = Some((a, oc));
+                }
+            }
+            AlignedInit::Kcp(a) => {
+                let mut ks = KcpStream::new(a.conversation, a.first_sequence, 3000);
+                if let Ok(mut oc) = OrderedCipher::new(
+                    a.anchor.state_at_start.clone(),
+                    0,
+                    OrderedCipherOptions {
+                        gap_recovery: false,
+                        ..Default::default()
+                    },
+                ) {
+                    let now_u64 = now_ms() as u64;
+                    for u in init_udp {
+                        if u.src != a.src
+                            || u.sport != a.sport
+                            || u.dst != a.dst
+                            || u.dport != a.dport
+                        {
                             continue;
                         }
-                        if cipher.is_none() {
-                            cipher = OrderedCipher::new(
-                                rc4_state.clone(),
-                                tcp.seq as u64,
-                                OrderedCipherOptions::default(),
-                            )
-                            .ok();
-                        }
-                        if let Some(ref mut oc) = cipher {
-                            if let Ok(evts) = oc.push(
-                                CipherPacket {
-                                    seq: tcp.seq as u64,
-                                    data: tcp.data,
-                                    frame: tcp.frame,
-                                    observed_at: tcp.observed_at,
-                                },
-                                now_ms() as u64,
-                            ) {
-                                for ev in evts {
-                                    match ev {
-                                        OrderedEvent::Bytes(bytes, meta) => {
-                                            if let Ok((emitted, _)) = blocks.push(&bytes, meta) {
-                                                for blk in emitted {
-                                                    let _ = pipe.process_rpc_body(
-                                                        &blk.body,
-                                                        &blk.observed_at,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        OrderedEvent::Gap(g) => {
-                                            blocks.resync(g.index, g.from_seq, g.to_seq);
-                                            pipe.handle_transport_gap();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ParsedTransportPacket::Udp(udp) => {
-                        let (env, kcp_target) = match &cand {
-                            ConnectionCandidate::Kcp {
-                                envelope, remote, ..
-                            } => (*envelope, Some(remote)),
-                            _ => (KcpEnvelope::Direct, None),
-                        };
-                        if let Ok(unwrapped) = unwrap_datagram(&udp.data, kcp_target, Some(env)) {
-                            if let Ok(segs) = parse_segments(unwrapped.body) {
+                        if let Ok(un) = unwrap_datagram(&u.data, kcp_ep.as_ref(), Some(a.envelope))
+                        {
+                            if let Ok(segs) = parse_segments(un.body) {
                                 for seg in segs {
-                                    if kcp_stream.is_none() {
-                                        kcp_stream = Some(KcpStream::new(
-                                            seg.conversation,
-                                            seg.sequence,
-                                            3000,
-                                        ));
+                                    if seg.conversation != a.conversation {
+                                        continue;
                                     }
-                                    if let Some(ref mut ks) = kcp_stream {
-                                        if let Ok(chunks) = ks.push(
-                                            &seg,
-                                            udp.frame,
-                                            udp.observed_at.clone(),
-                                            now_ms() as u64,
-                                        ) {
-                                            for ch in chunks {
-                                                let plain = rc4_state.clone().crypt(&ch.data);
-                                                let meta = DecryptedChunkMeta {
-                                                    seq: kcp_seq_cursor,
-                                                    end_seq: kcp_seq_cursor + plain.len() as u64,
-                                                    observed_at: ch.observed_at.clone(),
+                                    if let Ok(chunks) =
+                                        ks.push(&seg, u.frame, u.observed_at.clone(), now_u64)
+                                    {
+                                        for ch in chunks {
+                                            let _ = oc.push(
+                                                CipherPacket {
+                                                    seq: ch.seq,
+                                                    data: ch.data,
                                                     frame: ch.frame,
-                                                };
-                                                kcp_seq_cursor = meta.end_seq;
-                                                if let Ok((emitted, _)) = blocks.push(&plain, meta)
-                                                {
-                                                    for blk in emitted {
-                                                        let _ = pipe.process_rpc_body(
-                                                            &blk.body,
-                                                            &blk.observed_at,
-                                                        );
-                                                    }
-                                                }
+                                                    observed_at: ch.observed_at,
+                                                },
+                                                now_u64,
+                                            );
+                                            let evts = if oc.next.is_none() {
+                                                oc.start(now_u64)
+                                            } else {
+                                                oc.drain(now_u64)
+                                            };
+                                            if let Ok(evts) = evts {
+                                                feed_ordered_events(evts, &mut blocks, &mut pipe);
                                             }
                                         }
                                     }
@@ -1084,13 +1404,173 @@ pub fn run_live_capture_service(
                             }
                         }
                     }
-                },
-                Ok(None) => {}
-                Err(_) => break,
+                    kcp_state = Some((a, ks, oc));
+                }
+            }
+        }
+
+        // 5. Continuous live decode + UI publish + gap tick + process/connection liveness watch
+        let mut last_ui_tick = std::time::Instant::now();
+        let mut last_gap_tick = std::time::Instant::now();
+        let mut last_bind_check = std::time::Instant::now();
+
+        while !stop.load(Ordering::Relaxed) {
+            match pkt_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(captured) => {
+                    let now_u64 = now_ms() as u64;
+                    match captured.payload {
+                        ParsedTransportPacket::Tcp(tcp) => {
+                            let Some((ref a, ref mut oc)) = tcp_state else {
+                                continue;
+                            };
+                            if tcp.src != a.flow.src
+                                || tcp.sport != a.flow.sport
+                                || tcp.dst != a.flow.dst
+                                || tcp.dport != a.flow.dport
+                            {
+                                continue;
+                            }
+                            if tcp.is_connection_boundary() {
+                                break;
+                            }
+                            if tcp.data.is_empty() {
+                                continue;
+                            }
+                            if oc
+                                .push(
+                                    CipherPacket {
+                                        seq: tcp.seq as u64,
+                                        data: tcp.data,
+                                        frame: tcp.frame,
+                                        observed_at: tcp.observed_at,
+                                    },
+                                    now_u64,
+                                )
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let evts = if oc.next.is_none() {
+                                oc.start(now_u64)
+                            } else {
+                                oc.drain(now_u64)
+                            };
+                            match evts {
+                                Ok(evts) => feed_ordered_events(evts, &mut blocks, &mut pipe),
+                                Err(_) => break,
+                            }
+                        }
+                        ParsedTransportPacket::Udp(udp) => {
+                            let Some((ref a, ref mut ks, ref mut oc)) = kcp_state else {
+                                continue;
+                            };
+                            if udp.src != a.src
+                                || udp.sport != a.sport
+                                || udp.dst != a.dst
+                                || udp.dport != a.dport
+                            {
+                                continue;
+                            }
+                            let Ok(unwrapped) =
+                                unwrap_datagram(&udp.data, kcp_ep.as_ref(), Some(a.envelope))
+                            else {
+                                continue;
+                            };
+                            let Ok(segs) = parse_segments(unwrapped.body) else {
+                                continue;
+                            };
+                            let mut kcp_err = false;
+                            for seg in segs {
+                                if seg.conversation != a.conversation {
+                                    kcp_err = true;
+                                    break;
+                                }
+                                match ks.push(&seg, udp.frame, udp.observed_at.clone(), now_u64) {
+                                    Ok(chunks) => {
+                                        for ch in chunks {
+                                            if oc
+                                                .push(
+                                                    CipherPacket {
+                                                        seq: ch.seq,
+                                                        data: ch.data,
+                                                        frame: ch.frame,
+                                                        observed_at: ch.observed_at,
+                                                    },
+                                                    now_u64,
+                                                )
+                                                .is_err()
+                                            {
+                                                kcp_err = true;
+                                                break;
+                                            }
+                                            let evts = if oc.next.is_none() {
+                                                oc.start(now_u64)
+                                            } else {
+                                                oc.drain(now_u64)
+                                            };
+                                            match evts {
+                                                Ok(evts) => {
+                                                    feed_ordered_events(evts, &mut blocks, &mut pipe)
+                                                }
+                                                Err(_) => {
+                                                    kcp_err = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        kcp_err = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if kcp_err {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             }
 
-            if last_tick.elapsed() >= Duration::from_millis(120) {
-                last_tick = std::time::Instant::now();
+            if last_gap_tick.elapsed() >= Duration::from_millis(250) {
+                last_gap_tick = std::time::Instant::now();
+                let now_u64 = now_ms() as u64;
+                if let Some((_, ref mut oc)) = tcp_state {
+                    match oc.tick(now_u64) {
+                        Ok(evts) if !evts.is_empty() => {
+                            feed_ordered_events(evts, &mut blocks, &mut pipe);
+                        }
+                        Err(_) => break,
+                        _ => {}
+                    }
+                }
+                if let Some((_, ref ks, _)) = kcp_state {
+                    if ks.tick(now_u64).is_err() {
+                        break;
+                    }
+                }
+            }
+
+            // Dynamically apply Buff monitor selection updates without restarting capture!
+            if last_ui_tick.elapsed() >= Duration::from_millis(120) {
+                last_ui_tick = std::time::Instant::now();
+                if let Ok(guard) = selection.try_lock() {
+                    if *guard != last_sel_snapshot {
+                        last_sel_snapshot = guard.clone();
+                        if let Ok(defs) = build_monitor_definitions(
+                            &last_sel_snapshot,
+                            &bundle.overlay_buffs,
+                            &bundle.monitor_buff_names,
+                            Some(&bundle.rdps_v49_display),
+                            pipe.is_current_v49,
+                        ) {
+                            pipe.buff_feed.set_definitions(defs, pipe.is_current_v49);
+                        }
+                    }
+                }
                 let view = pipe.current_main_view(true);
                 let _ = tx.send(CollectorUiEvent::MainView(view));
                 let _ = tx.send(CollectorUiEvent::BuffSnapshot(pipe.poll_buffs(false)));
@@ -1105,7 +1585,27 @@ pub fn run_live_capture_service(
                     let _ = tx.send(CollectorUiEvent::SubjectsUpdated(subs));
                 }
             }
+
+            // Periodically verify game process & bound connection are still alive (auto re-attach on reconnect!)
+            if last_bind_check.elapsed() >= Duration::from_secs(2) {
+                last_bind_check = std::time::Instant::now();
+                let kcp_pair = kcp_ep.as_ref().map(|e| (e.address.as_str(), e.port));
+                match discover_game(Some(game.pid), Some(game.process_start_filetime), kcp_pair) {
+                    DiscoveryStatus::Running(cur) if still_bound(&cur, &cand) => {}
+                    _ => {
+                        send_status(
+                            "reconnecting",
+                            "游戏连接已切换，正在重新同步",
+                            "已保留历史记录，等待新连接对齐。",
+                            false,
+                        );
+                        break;
+                    }
+                }
+            }
         }
+
+        stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
 
         for (k, v) in &pipe.identities {
             id_cache.record(k, v, Some("live"));
@@ -1121,6 +1621,7 @@ pub fn run_live_capture_service(
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        sleep_interruptible(&stop, Duration::from_secs(1));
     }
 
     send_status("stopped", "采集服务已停止", "", false);
@@ -1172,15 +1673,22 @@ pub fn replay_saved_tsv_with_rc4(
             )?);
         }
         if let Some(ref mut oc) = cipher {
-            for ev in oc.push(
+            let now_u64 = frame_no * 10;
+            let _ = oc.push(
                 CipherPacket {
                     seq: row.seq as u64,
                     data: row.data,
                     frame: frame_no,
                     observed_at: row.observed_at.clone(),
                 },
-                frame_no * 10,
-            )? {
+                now_u64,
+            )?;
+            let evts = if oc.next.is_none() {
+                oc.start(now_u64)?
+            } else {
+                oc.drain(now_u64)?
+            };
+            for ev in evts {
                 match ev {
                     OrderedEvent::Bytes(bytes, meta) => {
                         let (emitted, _) = blocks.push(&bytes, meta)?;
@@ -1192,6 +1700,22 @@ pub fn replay_saved_tsv_with_rc4(
                         blocks.resync(g.index, g.from_seq, g.to_seq);
                         pipe.handle_transport_gap();
                     }
+                }
+            }
+        }
+    }
+    if let Some(ref mut oc) = cipher {
+        for ev in oc.finish((frame_no + 1) * 10)? {
+            match ev {
+                OrderedEvent::Bytes(bytes, meta) => {
+                    let (emitted, _) = blocks.push(&bytes, meta)?;
+                    for blk in emitted {
+                        let _ = pipe.process_rpc_body(&blk.body, &blk.observed_at);
+                    }
+                }
+                OrderedEvent::Gap(g) => {
+                    blocks.resync(g.index, g.from_seq, g.to_seq);
+                    pipe.handle_transport_gap();
                 }
             }
         }

@@ -101,14 +101,28 @@ jobs:
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $stage "build-manifest.json") -Encoding UTF8
 
           # Self-contained config and Direct2D headless UI verification
+          # Note: binary uses windows_subsystem="windows", so use Start-Process -Wait -PassThru
+          # to reliably wait and read the real exit code!
           $exe = Join-Path $stage "燕云 Logs.exe"
-          $cfgOut = (& $exe --verify-configs 2>&1) | Out-String
-          if ($LASTEXITCODE -ne 0) { Write-Error $cfgOut; exit 1 }
-          Write-Host $cfgOut
+          $cfgStdout = Join-Path $outDir "verify-configs.stdout.txt"
+          $cfgStderr = Join-Path $outDir "verify-configs.stderr.txt"
+          $pCfg = Start-Process -FilePath $exe -ArgumentList "--verify-configs" -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $cfgStdout -RedirectStandardError $cfgStderr
+          if (Test-Path $cfgStdout) { Get-Content $cfgStdout -Raw | Write-Host }
+          if ($pCfg.ExitCode -ne 0) {
+            if (Test-Path $cfgStderr) { Get-Content $cfgStderr -Raw | Write-Error }
+            throw "--verify-configs exited with code $($pCfg.ExitCode)"
+          }
 
-          $uiOut = (& $exe --verify-ui --out $uiDir 2>&1) | Out-String
-          if ($LASTEXITCODE -ne 0) { Write-Error $uiOut; exit 1 }
-          Write-Host $uiOut
+          $uiStdout = Join-Path $outDir "verify-ui.stdout.txt"
+          $uiStderr = Join-Path $outDir "verify-ui.stderr.txt"
+          $pUi = Start-Process -FilePath $exe -ArgumentList @("--verify-ui", "--out", $uiDir) -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $uiStdout -RedirectStandardError $uiStderr
+          if (Test-Path $uiStdout) { Get-Content $uiStdout -Raw | Write-Host }
+          if ($pUi.ExitCode -ne 0) {
+            if (Test-Path $uiStderr) { Get-Content $uiStderr -Raw | Write-Error }
+            throw "--verify-ui exited with code $($pUi.ExitCode)"
+          }
 
           # Pack portable ZIP and SHA-256 checksum
           $zipName = "YyslsLogs-$version-win-x64.zip"
