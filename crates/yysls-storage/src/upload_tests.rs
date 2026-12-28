@@ -1,0 +1,216 @@
+use super::*;
+use crate::yylogs_pkg::{assemble_yylogs_file, GzipMemberWriter, PackageManifest};
+use std::collections::VecDeque;
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Self {
+        static INDEX: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "yylogs-upload-test-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos(),
+            INDEX.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn package(&self) -> PathBuf {
+        let file = self.0.join("data.yylogs");
+        let payload = self.0.join("payload");
+        let mut writer = GzipMemberWriter::create(&self.0, "battles/index.jsonl").unwrap();
+        writer.write_chunk(b"{\"path\":\"one\"}\n").unwrap();
+        let member = writer.finish_append_to(&mut File::create(&payload).unwrap()).unwrap();
+        let manifest = PackageManifest {
+            format: "yysls-upload".into(),
+            version: 1,
+            mode: None,
+            parser_version: None,
+            files: vec![member],
+        };
+        assemble_yylogs_file(&self.0, &payload, &manifest, &Default::default(), &file).unwrap();
+        file
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Execute the real upload and resume paths against a deterministic, in-memory
+// transport. No socket, Windows credentials, user settings or existing data.
+type Reply = (&'static str, &'static str, u16, Value);
+
+struct Script {
+    replies: Mutex<VecDeque<Reply>>,
+    bytes: Mutex<Vec<u8>>,
+}
+
+impl UploadHttp for Script {
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<HttpResponse> {
+        assert!(!cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)));
+        let (verb, route, status, value) = self.replies.lock().unwrap().pop_front()
+            .expect("unexpected request");
+        assert_eq!(verb, method);
+        assert_eq!(url, format!("https://offline.invalid/api/imports{route}"));
+        assert!(headers.contains(&("x-csrf-token", "test")));
+        if method == "PUT" {
+            self.bytes.lock().unwrap().extend_from_slice(body.unwrap());
+        }
+        if method == "POST" && route.is_empty() {
+            let data: Value = serde_json::from_slice(body.unwrap())?;
+            assert_eq!(data["transport"], "chunks-v1");
+            assert_eq!(data["files"][0]["path"], "battles/index.jsonl");
+        }
+        if method == "DELETE" {
+            assert!(cancel.is_none());
+        }
+        Ok(HttpResponse {
+            status,
+            headers: HashMap::new(),
+            set_cookies: Vec::new(),
+            body: serde_json::to_vec(&value)?,
+        })
+    }
+
+    fn clear_cookies(&self) {}
+}
+
+fn client(dir: &Sandbox, replies: Vec<Reply>) -> (UploadClient, Arc<Script>) {
+    let script = Arc::new(Script {
+        replies: Mutex::new(replies.into()),
+        bytes: Mutex::new(Vec::new()),
+    });
+    let mut c = UploadClient::new(
+        UploadClientConfig {
+            origin: "https://offline.invalid".into(),
+            concurrency: 1,
+            ..Default::default()
+        },
+        Default::default(),
+        dir.0.join("state.json"),
+    );
+    c.http = script.clone();
+    *c.user.lock().unwrap() = Some(serde_json::from_value(json!({"id": 7})).unwrap());
+    *c.csrf.lock().unwrap() = "test".to_owned();
+    (c, script)
+}
+
+fn create_job() -> Reply {
+    ("POST", "", 201, json!({"id":"abc","chunkBytes":24,"chunks":[],"files":1}))
+}
+
+#[test]
+fn new_task_without_status_uploads_exact_payload_and_commits() {
+    let dir = Sandbox::new();
+    let file = dir.package();
+    let (c, script) = client(&dir, vec![
+        create_job(),
+        ("PUT", "/abc/chunks/0", 200, json!({"chunks":[0]})),
+        ("PUT", "/abc/chunks/1", 200, json!({"chunks":[0,1]})),
+        ("POST", "/abc/commit", 202, json!({"id":"abc","status":"committing"})),
+        ("GET", "/abc", 200, json!({"id":"abc","status":"complete","code":"abc"})),
+    ]);
+    let done = c.upload_file(&file, |_| {}).unwrap();
+    assert_eq!(done.url, "https://offline.invalid/?report=abc");
+    assert_eq!(fs::read(dir.0.join("payload")).unwrap(), *script.bytes.lock().unwrap());
+    assert!(script.replies.lock().unwrap().is_empty());
+    assert!(c.load_state().unwrap().is_empty());
+}
+
+#[test]
+fn resume_retains_state_on_transient_errors_and_skips_acknowledged_chunks() {
+    let dir = Sandbox::new();
+    let file = dir.package();
+    let (c, script) = client(&dir, vec![
+        ("GET", "/abc", 503, json!({"error":"temporary"})),
+        ("GET", "/abc", 200, json!({"id":"abc","status":"uploading","chunkBytes":24,"chunks":[0,0]})),
+        ("PUT", "/abc/chunks/1", 200, json!({"chunks":[0,1]})),
+        ("POST", "/abc/commit", 202, json!({"id":"abc","status":"committing"})),
+        ("GET", "/abc", 200, json!({"id":"original","status":"complete","deduplicated":true})),
+    ]);
+    let pack = inspect_package(&file, &c.limits).unwrap();
+    let state = HashMap::from([(format!("7:{}", pack.fingerprint), "abc".to_owned())]);
+    c.save_state(&state).unwrap();
+    let err = c.upload_file(&file, |_| {}).unwrap_err();
+    assert_eq!(status_code(&err), Some(503));
+    assert_eq!(c.load_state().unwrap(), state);
+    let done = c.upload_file(&file, |p| assert!(p.done <= p.total)).unwrap();
+    assert_eq!(done.id, "original");
+    assert_eq!(fs::read(dir.0.join("payload")).unwrap()[24..], script.bytes.lock().unwrap()[..]);
+    assert!(script.replies.lock().unwrap().is_empty());
+    assert!(c.load_state().unwrap().is_empty());
+}
+
+#[test]
+fn duplicate_has_full_progress_and_missing_resume_can_be_replaced() {
+    let dir = Sandbox::new();
+    let file = dir.package();
+    let (c, script) = client(&dir, vec![
+        ("GET", "/old", 404, json!({"error":"missing"})),
+        ("POST", "", 201, json!({"id":"original","status":"complete","deduplicated":true,"chunks":[]})),
+    ]);
+    let hash = inspect_package(&file, &c.limits).unwrap().fingerprint;
+    c.save_state(&HashMap::from([(format!("7:{hash}"), "old".into())])).unwrap();
+    let count = AtomicUsize::new(0);
+    c.upload_file(&file, |p| {
+        assert_eq!(p.stage, "complete");
+        assert!(p.total > 0 && p.done == p.total && p.speed_bps == 0.0);
+        count.fetch_add(1, Ordering::Relaxed);
+    }).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert!(script.replies.lock().unwrap().is_empty());
+    assert!(c.load_state().unwrap().is_empty());
+}
+
+#[test]
+fn stopping_cancels_server_job_and_keeps_unconfirmed_state() {
+    for (code, reply, kept) in [
+        (200, json!({"cancelled":true}), false),
+        (409, json!({"error":"busy"}), true),
+        (200, json!({}), true),
+    ] {
+        let dir = Sandbox::new();
+        let file = dir.package();
+        let (c, script) = client(&dir, vec![create_job(), ("DELETE", "/abc", code, reply)]);
+        let result = c.upload_file(&file, |_| c.stop());
+        assert!(result.is_err() && !c.is_active());
+        assert_eq!(!c.load_state().unwrap().is_empty(), kept);
+        assert!(script.replies.lock().unwrap().is_empty());
+        assert!(script.bytes.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn rejects_unknown_resume_status_and_invalid_chunk_geometry() {
+    for value in [
+        json!({"id":"a"}),
+        json!({"id":"a","status":"other"}),
+        json!({"id":"b","status":"uploading"}),
+        json!({"id":"b","status":"complete"}),
+        json!({"id":"../x","status":"complete"}),
+    ] {
+        assert!(ServerImportTask::decode(value, Some("a")).is_err());
+    }
+    for value in [
+        json!({"id":"a"}),
+        json!({"id":"a","chunkBytes":0}),
+        json!({"id":"a","chunkBytes":8388609}),
+        json!({"id":"a","chunkBytes":5,"chunks":[2]}),
+        json!({"id":"a","chunkBytes":10,"chunks":[u64::MAX]}),
+    ] {
+        let job = ServerImportTask::decode(value, None).unwrap();
+        assert!(job.chunk_size(10).is_err());
+    }
+}
