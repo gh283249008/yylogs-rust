@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::client_build::GameDataProfilesConfig;
@@ -347,7 +347,7 @@ pub struct RdpsSimplePolicy {
     #[serde(default)]
     pub fixed_encounter_school: Option<FixedEncounterSchoolPolicy>,
     #[serde(default)]
-    pub mechanic_providers: HashMap<String, MechanicProviderSpec>,
+    pub mechanic_providers: BTreeMap<String, MechanicProviderSpec>,
     #[serde(default)]
     pub recorded_damage: Option<RecordedDamagePolicy>,
     #[serde(default)]
@@ -696,5 +696,33 @@ impl RdpsRuleBundle {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_providers_have_stable_order_after_a_policy_reload() {
+        // Both the live snapshot and historical rebuild enumerate this map.
+        // A changing order alters the compressed chunks of an interrupted job.
+        let read = |providers: &str| -> RdpsSimplePolicy {
+            let mut policy = serde_json::json!({
+                "id":"test", "enabled":true, "label":"test", "resource":"HP",
+                "defenseModel":"test", "defenseDamageGainPerPoint":0.0,
+                "allocationPolicy":"test", "rules":{}
+            });
+            policy["mechanicProviders"] = serde_json::from_str(providers).unwrap();
+            serde_json::from_value(policy).unwrap()
+        };
+        let a = read(r#"{"z":{"name":"Z","ruleIds":["1"]},"a":{"name":"A","ruleIds":["2"]}}"#);
+        let b = read(r#"{"a":{"name":"A","ruleIds":["2"]},"z":{"name":"Z","ruleIds":["1"]}}"#);
+        for policy in [a, b] {
+            let ids: Vec<_> = policy.mechanic_providers.keys().map(String::as_str).collect();
+            assert_eq!(ids, ["a", "z"]);
+            assert_eq!(policy.mechanic_providers["z"].rule_ids, ["1"]);
+        }
+        assert!(read("{}").mechanic_providers.is_empty());
     }
 }
