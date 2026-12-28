@@ -211,6 +211,12 @@ mod tests {
 
         // Rejected Electron / arbitrary executables / secrets / path traversal
         assert!(is_allowed_update_path("resources/app/package.json"));
+        assert!(is_allowed_update_path("resources/package-generator/upload-client.json"));
+        assert!(is_allowed_update_path("resources/app/assets/logo.ico"));
+        assert!(!is_allowed_update_path("resources/package-generator/another.json"));
+        assert!(!is_allowed_update_path("resources/config/Runtime/name.bin"));
+        assert!(!is_allowed_update_path("resources/config/temp./settings.json"));
+        assert!(!is_allowed_update_path("resources/config/invalid?.json"));
         assert!(!is_allowed_update_path("evil.exe"));
         assert!(!is_allowed_update_path("resources/app/main.cjs"));
         assert!(!is_allowed_update_path("resources/tools/p2-runtime.cjs"));
@@ -296,6 +302,14 @@ mod tests {
         let wrong_channel_env = sign_manifest(UPDATE_DOMAIN, &wrong_channel_manifest);
         assert!(verify_update_envelope(&wrong_channel_env, &pub_pem).is_err());
 
+        wrong_channel_manifest.channel = None;
+        assert!(verify_update_envelope(&sign_manifest(UPDATE_DOMAIN, &wrong_channel_manifest), &pub_pem).is_err());
+        let mut overlap = base_manifest.clone();
+        overlap.removed_paths = vec!["resources/config/TEST.json".into()];
+        assert!(verify_update_envelope(&sign_manifest(UPDATE_DOMAIN, &overlap), &pub_pem).is_err());
+        overlap.removed_paths = vec!["resources/config/rust-update-channel.json".into()];
+        assert!(verify_update_envelope(&sign_manifest(UPDATE_DOMAIN, &overlap), &pub_pem).is_err());
+
         // 3. Valid Rust standard-line manifest passes verification & applies cleanly via .old-<pid> swap!
         let env = sign_manifest(UPDATE_DOMAIN, &base_manifest);
         assert!(verify_update_envelope(&env, &pub_pem).is_ok());
@@ -319,9 +333,41 @@ mod tests {
         };
         atomic_write_json(&ctx.updates_root.join("pending-ready.json"), &pending, true).unwrap();
 
+        // A local pending record may name only the stage for this installation.
+        let mut misplaced = pending.clone();
+        misplaced.stage_dir = tmp.join("elsewhere").to_string_lossy().into_owned();
+        atomic_write_json(&ctx.updates_root.join("pending-ready.json"), &misplaced, true).unwrap();
+        let err = apply_verified_stage(&ctx, "0.6.0", &pub_pem).unwrap_err();
+        assert!(err.to_string().contains("暂存目录"));
+        atomic_write_json(&ctx.updates_root.join("pending-ready.json"), &pending, true).unwrap();
+
+        let mut incomplete = base_manifest.clone();
+        incomplete.required_runtime_files.push(crate::updater::RequiredRuntimeFile {
+            path: "resources/config/required.json".into(), min_bytes: 5,
+        });
+        atomic_write_json(&stage_dir.join("envelope.json"), &sign_manifest(UPDATE_DOMAIN, &incomplete), false).unwrap();
+        assert!(apply_verified_stage(&ctx, "0.6.0", &pub_pem).unwrap_err().to_string().contains("依赖缺失"));
+        atomic_write_json(&stage_dir.join("envelope.json"), &env, false).unwrap();
+
+        // Simulate a locked obsolete file after both an EXE and config are installed.
+        // Rollback must restore both originals and leave the verified stage retryable.
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1)
+            .open(prod.join("resources/config/obsolete.json")).unwrap();
+        let failure = apply_verified_stage(&ctx, "0.6.0", &pub_pem).unwrap_err();
+        assert!(!failure.to_string().contains("未能还原"), "{failure}");
+        assert_eq!(std::fs::read(prod.join("燕云 Logs.exe")).unwrap(), b"OLD_RUST_EXE_V060");
+        assert_eq!(std::fs::read(prod.join("resources/config/test.json")).unwrap(), br#"{"v":1}"#);
+        assert!(prod.join("resources/config/obsolete.json").exists());
+        assert!(ctx.updates_root.join("pending-ready.json").exists());
+        drop(lock);
+        std::fs::write(stage_dir.join("unrelated.txt"), b"keep").unwrap();
+
         let applied = apply_verified_stage(&ctx, "0.6.0", &pub_pem)
             .unwrap()
             .expect("applied update");
+        assert_eq!(std::fs::read(stage_dir.join("unrelated.txt")).unwrap(), b"keep");
+        assert!(!stage_dir.join("files").exists());
         assert_eq!(applied.version, "0.6.1");
         assert!(applied.binaries_updated);
         assert_eq!(applied.changed_files, 2);
@@ -337,7 +383,10 @@ mod tests {
         let old_exe = prod.join(format!("燕云 Logs.exe.old-{}", std::process::id()));
         assert!(old_exe.is_file());
         assert_eq!(std::fs::read(&old_exe).unwrap(), b"OLD_RUST_EXE_V060");
+        let unrelated = prod.join("燕云 Logs.exe.old-notes");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
         assert_eq!(cleanup_stale_old_binaries(&prod), 1);
+        assert!(unrelated.is_file());
         assert!(!old_exe.exists());
 
         // 4. Tampered staged binary MUST fail before touching product files!

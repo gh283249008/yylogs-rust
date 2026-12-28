@@ -5,7 +5,7 @@
 .DESCRIPTION
     Compresses every allowed Rust file (燕云 Logs.exe, yylogs上传器.exe, VERSION.txt, build-manifest.json,
     and resources/config|evidence|sample|logo.ico) into `<gz_sha256>.gz` blobs and writes
-    `manifest-payload.json`. If `-PrivateKeyPem` is supplied (and `node` or `openssl` is available),
+    `manifest-payload.json`. If `-PrivateKeyPem` is supplied (and `node` is available),
     also produces the Ed25519-signed `manifest.json` envelope ready for `/api/rust-updates/`.
 #>
 param(
@@ -28,8 +28,16 @@ $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path -LiteralPath $ProductDir).Path
 & (Join-Path $PSScriptRoot 'assert-standard.ps1') -Root $root -Product
-if ($Version -notmatch '^\d+\.\d+\.\d+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$') {
-    throw 'Expected a semantic version or a named local build'
+# Portable archive labels can carry a suffix. The client accepts three
+# numeric components for an update target and compares them to the binary.
+$marker = Get-Content -LiteralPath (Join-Path $root 'resources/app/package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$label = (Get-Content -LiteralPath (Join-Path $root 'VERSION.txt') -Raw -Encoding UTF8).Trim()
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or $Version -cne $marker.version -or
+    ($label -split '-', 2)[0] -cne $Version) {
+    throw 'Use the exact numeric product version for updates, without the archive label suffix'
+}
+if ($PrivateKeyPem -and -not (Test-Path -LiteralPath $PrivateKeyPem -PathType Leaf)) {
+    throw 'The selected signing key does not exist'
 }
 if (-not $OutDir) {
     $OutDir = Join-Path (Split-Path -Parent $root) "rust-update-$Version"
@@ -47,14 +55,19 @@ $allowedResDirs = @('config', 'evidence', 'sample')
 $forbiddenResExt = @('.exe', '.dll', '.sys', '.ps1', '.bat', '.cmd', '.vbs', '.js', '.cjs', '.mjs', '.py', '.sqlite', '.pcap', '.pcapng', '.yylogs', '.key', '.pem')
 
 function Test-AllowedRustRelPath([string]$rel) {
-    if ([string]::IsNullOrWhiteSpace($rel) -or $rel.Contains('..') -or $rel.Contains('.private.')) {
+    if ([string]::IsNullOrWhiteSpace($rel) -or $rel.Length -gt 240 -or $rel -match '[\\:\x00-\x1F<>"|?*]|\.private\.') {
         return $false
     }
     $parts = $rel.Split('/')
-    if ($parts.Count -eq 1) {
-        return $allowedTop -contains $parts[0]
+    foreach ($segment in $parts) {
+        if (-not $segment -or $segment -match '[ .]$|^(node_modules|runtime|__pycache__|commander(\.|$)|tide-forecast\.json$)|-callouts\.json$') {
+            return $false
+        }
     }
-    if ($parts[0] -ne 'resources') { return $false }
+    if ($parts.Count -eq 1) {
+        return $allowedTop -ccontains $parts[0]
+    }
+    if ($parts[0] -cne 'resources') { return $false }
     $base = $parts[$parts.Count - 1].ToLowerInvariant()
     foreach ($ext in $forbiddenResExt) {
         if ($base.EndsWith($ext)) { return $false }
@@ -62,18 +75,19 @@ function Test-AllowedRustRelPath([string]$rel) {
     if ($parts.Count -eq 2) {
         return $base -eq 'logo.ico'
     }
-    if ($rel -eq 'resources/app/package.json') {
+    if ($rel -cin @('resources/app/package.json','resources/app/assets/logo.ico',
+            'resources/app/assets/logo.png','resources/package-generator/upload-client.json')) {
         return $true
     }
-    return $allowedResDirs -contains $parts[1]
+    return $allowedResDirs -ccontains $parts[1]
 }
 
-$files = Get-ChildItem -Path $root -Recurse -File | Sort-Object FullName
+$files = Get-ChildItem -LiteralPath $root -Recurse -File -Force | Sort-Object FullName
 $specs = @()
 foreach ($f in $files) {
     $rel = $f.FullName.Substring($root.Length + 1).Replace('\', '/')
     if (-not (Test-AllowedRustRelPath $rel)) {
-        continue
+        throw "Unsupported file in the Rust product: $rel"
     }
     $rawBytes = [System.IO.File]::ReadAllBytes($f.FullName)
     $rawHash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -100,6 +114,17 @@ foreach ($f in $files) {
         gzBytes  = $gzBytes.Length
         gzSha256 = $gzHash
     }
+}
+
+$names = @{}
+foreach ($spec in $specs) { $names[$spec.path] = $true }
+foreach ($path in $RemovedPaths) {
+    if (-not (Test-AllowedRustRelPath $path) -or $names.ContainsKey($path) -or
+        $allowedTop -contains $path -or $path -in @('resources/app/package.json',
+            'resources/config/rust-update-channel.json','resources/package-generator/upload-client.json')) {
+        throw "Invalid or conflicting removal: $path"
+    }
+    $names[$path] = $true
 }
 
 $manifest = [ordered]@{

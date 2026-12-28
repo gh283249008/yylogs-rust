@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use yysls_config::channels::UpdateChannelConfig;
 use yysls_config::crypto::{sha256_hex, verify_ed25519_spki_pem};
 
 use crate::http_win::WinHttpClient;
-use crate::ledger::{atomic_write_json, now_iso, read_json_value};
+use crate::ledger::{atomic_write_bytes, atomic_write_json, now_iso, read_json_value};
 use crate::upload_client::is_pid_alive;
 
 pub const UPDATE_DOMAIN: &str = "yysls-rust-update-v1";
@@ -116,7 +116,8 @@ pub struct UpdateState {
 }
 
 pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = v.trim().split('.');
+    if v.bytes().any(|b| !(b.is_ascii_digit() || b == b'.')) { return None; }
+    let mut parts = v.split('.');
     let a = parts.next()?.parse::<u64>().ok()?;
     let b = parts.next()?.parse::<u64>().ok()?;
     let c = parts.next()?.parse::<u64>().ok()?;
@@ -138,8 +139,8 @@ pub fn is_rust_binary_path(rel_path: &str) -> bool {
 
 /// Strict Rust-edition incremental update path allowlist:
 /// - Product root: ONLY `燕云 Logs.exe`, `yylogs上传器.exe`, `VERSION.txt`, `build-manifest.json`.
-/// - `resources/`: ONLY `resources/logo.ico` and non-executable config/evidence/sample data files.
-/// - Explicitly rejects Electron `resources/app`, `resources/tools`, `resources/modules`, scripts, DLLs, and secrets.
+/// - Only config/evidence/sample data, upload settings, static icons and the app identity marker.
+/// - No scripts, native libraries or legacy application code.
 pub fn is_allowed_update_path(rel_path: &str) -> bool {
     if rel_path.is_empty()
         || rel_path.len() > 240
@@ -155,6 +156,8 @@ pub fn is_allowed_update_path(rel_path: &str) -> bool {
         let lower = p.to_ascii_lowercase();
         p.is_empty() || *p == "." || *p == ".." || p.contains(':')
             || p.ends_with([' ', '.']) || lower.contains(".private.")
+            || matches!(lower.as_str(), "node_modules" | "runtime" | "__pycache__")
+            || p.chars().any(|c| c.is_control() || r#"<>"|?*"#.contains(c))
             || lower == "commander" || lower.starts_with("commander.")
             || lower.ends_with("-callouts.json") || lower == "tide-forecast.json"
     }) {
@@ -181,20 +184,13 @@ pub fn is_allowed_update_path(rel_path: &str) -> bool {
     if parts.len() == 2 {
         return ALLOWED_RESOURCE_ROOT_FILES.contains(&lower_base.as_str());
     }
-    // Allow ONLY the static 44-byte identity marker `resources/app/package.json` used by YyslsCommander 0.2.3
-    if parts.len() == 3 && parts[1] == "app" && lower_base == "package.json" {
+    if matches!(rel_path,
+        "resources/app/package.json" | "resources/app/assets/logo.ico"
+        | "resources/app/assets/logo.png" | "resources/package-generator/upload-client.json"
+    ) {
         return true;
     }
-    if !ALLOWED_RESOURCE_DIRS.contains(&parts[1]) {
-        return false;
-    }
-    if parts
-        .iter()
-        .any(|p| matches!(*p, "node_modules" | "runtime" | "__pycache__"))
-    {
-        return false;
-    }
-    true
+    ALLOWED_RESOURCE_DIRS.contains(&parts[1])
 }
 
 /// Removes stale `<binary>.old-*` files left behind after a previous live Windows `.exe` self-swap.
@@ -207,21 +203,57 @@ pub fn cleanup_stale_old_binaries(product_dir: &Path) -> usize {
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_old_bin = ALLOWED_TOP_LEVEL_BINARIES
             .iter()
-            .any(|b| name.starts_with(&format!("{b}.old-")));
-        if is_old_bin && entry.path().is_file() && fs::remove_file(entry.path()).is_ok() {
+            .filter_map(|b| name.strip_prefix(&format!("{b}.old-")))
+            .any(|suffix| suffix.bytes().all(|b| b.is_ascii_digit())
+                && suffix.parse::<u32>().is_ok_and(|pid| pid > 0));
+        if is_old_bin && fs::symlink_metadata(entry.path()).is_ok_and(|m|
+            m.is_file() && !crate::yylogs_pkg::is_link(&m)) && fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
 }
 
+fn reject_link(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(!crate::yylogs_pkg::is_link(&meta), "更新路径包含重解析点: {}", path.display()),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
+    Ok(())
+}
+
+// Collector, uploader and a restarting process share a single staging area.
+// The OS releases the exclusive handle even when a prior process was interrupted.
+fn update_lease(ctx: &InstallContext) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    reject_link(&ctx.data_root.join("updates"))?;
+    reject_link(&ctx.updates_root)?;
+    fs::create_dir_all(&ctx.updates_root)?;
+    let lock = ctx.updates_root.join("rust-update.lock");
+    reject_link(&lock)?;
+    fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0)
+        .open(lock).map_err(|e| anyhow!("更新目录暂不可用，请稍后再试: {e}"))
+}
+
+fn stage_root(ctx: &InstallContext, version: &str) -> Result<PathBuf> {
+    ensure!(parse_semver(version).is_some(), "更新版本号无效");
+    let stage = ctx.updates_root.join(format!("stage-{version}"));
+    reject_link(&stage)?;
+    reject_link(&stage.join("files"))?;
+    reject_link(&stage.join("envelope.json"))?;
+    Ok(stage)
+}
+
 pub fn safe_resolve_inside(root_dir: &Path, rel_posix: &str) -> Result<PathBuf> {
     if !is_allowed_update_path(rel_posix) {
         bail!("不允许的更新路径: {rel_posix}");
     }
+    reject_link(root_dir)?;
     let mut target = root_dir.to_path_buf();
     for seg in rel_posix.split('/') {
         target.push(seg);
+        reject_link(&target)?;
     }
     Ok(target)
 }
@@ -255,11 +287,8 @@ pub fn verify_update_envelope(
     if manifest.schema_version != 1 {
         bail!("更新清单版本不支持");
     }
-    if let Some(ref ch) = manifest.channel {
-        if ch != ALLOWED_RUST_CHANNEL {
-            bail!("更新通道不匹配（期望 {ALLOWED_RUST_CHANNEL}，实际 {ch}）");
-        }
-    }
+    ensure!(manifest.channel.as_deref() == Some(ALLOWED_RUST_CHANNEL),
+        "更新清单缺少常规线标记或通道不匹配");
     if parse_semver(&manifest.version).is_none() {
         bail!("更新清单目标版本号无效");
     }
@@ -268,7 +297,7 @@ pub fn verify_update_envelope(
     }
     let mut seen = HashSet::new();
     for f in &manifest.files {
-        if !is_allowed_update_path(&f.path) || !seen.insert(f.path.clone()) {
+        if !is_allowed_update_path(&f.path) || !seen.insert(f.path.to_lowercase()) {
             bail!("更新清单包含非法或重复路径: {}", f.path);
         }
         if f.bytes > MAX_FILE_BYTES
@@ -284,11 +313,32 @@ pub fn verify_update_envelope(
         bail!("清理路径列表无效");
     }
     for rp in &manifest.removed_paths {
-        if !is_allowed_update_path(rp) || seen.contains(rp) {
+        if !is_allowed_update_path(rp) || !seen.insert(rp.to_lowercase())
+            || is_rust_binary_path(rp) || matches!(rp.to_ascii_lowercase().as_str(),
+                "resources/config/rust-update-channel.json" | "resources/app/package.json"
+                | "resources/package-generator/upload-client.json" | "version.txt" | "build-manifest.json")
+        {
             bail!("清理路径不合法: {rp}");
         }
     }
+    for req in &manifest.required_runtime_files {
+        ensure!(is_allowed_update_path(&req.path) && req.min_bytes <= MAX_FILE_BYTES
+            && !manifest.removed_paths.iter().any(|p| p.eq_ignore_ascii_case(&req.path)),
+            "运行时依赖与更新清单冲突: {}", req.path);
+    }
     Ok(manifest)
+}
+
+fn check_runtime_files(product: &Path, manifest: &UpdateManifest) -> Result<()> {
+    for required in &manifest.required_runtime_files {
+        let p = safe_resolve_inside(product, &required.path)?;
+        let available = match manifest.files.iter().find(|f| f.path == required.path) {
+            Some(item) => item.bytes >= required.min_bytes,
+            None => fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() >= required.min_bytes),
+        };
+        ensure!(available, "运行时依赖缺失: {}", required.path);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -372,6 +422,11 @@ pub fn has_active_sibling_or_capture(
     (sibling_alive, capture_active)
 }
 
+fn same_file(path: &Path, expected: &UpdateFileSpec) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == expected.bytes)
+        && fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == expected.sha256)
+}
+
 pub fn compute_local_diff<'a>(
     product_dir: &Path,
     manifest: &'a UpdateManifest,
@@ -379,19 +434,16 @@ pub fn compute_local_diff<'a>(
     let mut changed = Vec::new();
     for f in &manifest.files {
         let local = safe_resolve_inside(product_dir, &f.path)?;
-        let matches = fs::read(&local)
-            .map(|b| b.len() as u64 == f.bytes && sha256_hex(&b) == f.sha256)
-            .unwrap_or(false);
+        let matches = same_file(&local, f);
         if !matches {
             changed.push(f);
         }
     }
     let mut removals = Vec::new();
     for rp in &manifest.removed_paths {
-        if let Ok(local) = safe_resolve_inside(product_dir, rp) {
-            if local.exists() {
-                removals.push(rp.as_str());
-            }
+        let local = safe_resolve_inside(product_dir, rp)?;
+        if local.try_exists()? {
+            removals.push(rp.as_str());
         }
     }
     Ok((changed, removals))
@@ -403,16 +455,9 @@ pub fn check_and_stage_update(
     current_version: &str,
     channel: &UpdateChannelConfig,
 ) -> Result<UpdateState> {
-    if let Some(ref dom) = channel.domain {
-        if dom != UPDATE_DOMAIN {
-            bail!("更新配置域不匹配（仅允许 Rust 专用通道 {UPDATE_DOMAIN}）");
-        }
-    }
-    if let Some(ref ch) = channel.channel {
-        if ch != ALLOWED_RUST_CHANNEL {
-            bail!("更新配置通道不匹配（仅允许 {ALLOWED_RUST_CHANNEL}）");
-        }
-    }
+    ensure!(channel.schema_version == 1 && channel.domain.as_deref() == Some(UPDATE_DOMAIN)
+        && channel.channel.as_deref() == Some(ALLOWED_RUST_CHANNEL), "Rust 常规线更新配置不匹配");
+    let _lease = update_lease(ctx)?;
     let http = WinHttpClient::new("YyslsLogs-Rust-Updater/0.6.0", 30_000);
     let resp = http.request("GET", &channel.manifest_url, &[], None, MAX_PAYLOAD_BYTES, None)?;
     if resp.status < 200 || resp.status >= 300 {
@@ -435,9 +480,10 @@ pub fn check_and_stage_update(
         });
     }
 
+    check_runtime_files(&ctx.product_dir, &manifest)?;
     let (changed, _) = compute_local_diff(&ctx.product_dir, &manifest)?;
     let total_bytes: u64 = changed.iter().map(|f| f.gz_bytes).sum();
-    let stage_dir = ctx.updates_root.join(format!("stage-{}", manifest.version));
+    let stage_dir = stage_root(ctx, &manifest.version)?;
     fs::create_dir_all(stage_dir.join("files"))?;
     atomic_write_json(&stage_dir.join("envelope.json"), &envelope, false)?;
 
@@ -469,7 +515,7 @@ pub fn check_and_stage_update(
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p)?;
         }
-        fs::write(&dest, &raw)?;
+        atomic_write_bytes(&dest, &raw)?;
         downloaded += f.gz_bytes;
     }
 
@@ -502,6 +548,22 @@ pub fn check_and_stage_update(
     })
 }
 
+enum Undo {
+    RestoreBinary(PathBuf, PathBuf),
+    RestoreData(Option<PathBuf>, PathBuf),
+}
+
+impl Undo {
+    fn restore(self) -> Result<()> {
+        match self {
+            Self::RestoreBinary(previous, dest) => fs::rename(previous, dest)?,
+            Self::RestoreData(Some(previous), dest) => atomic_write_bytes(&dest, &fs::read(previous)?)?,
+            Self::RestoreData(None, dest) => fs::remove_file(dest)?,
+        }
+        Ok(())
+    }
+}
+
 /// Apply a verified staged Rust update atomically with safe live-EXE rename-and-swap + full rollback.
 pub fn apply_verified_stage(
     ctx: &InstallContext,
@@ -512,12 +574,15 @@ pub fn apply_verified_stage(
     if !pending_path.is_file() {
         return Ok(None);
     }
+    let _lease = update_lease(ctx)?;
+    reject_link(&pending_path)?;
     let pending: PendingReadyRecord = serde_json::from_value(read_json_value(&pending_path)?)?;
     if compare_semver(&pending.target_version, current_version)? != std::cmp::Ordering::Greater {
         let _ = fs::remove_file(&pending_path);
         return Ok(None);
     }
-    let stage_dir = PathBuf::from(&pending.stage_dir);
+    let stage_dir = stage_root(ctx, &pending.target_version)?;
+    ensure!(Path::new(&pending.stage_dir) == stage_dir, "暂存目录与本次安装不匹配");
     let envelope: UpdateEnvelope =
         serde_json::from_value(read_json_value(&stage_dir.join("envelope.json"))?)?;
     let manifest = verify_update_envelope(&envelope, public_key_pem)?;
@@ -525,147 +590,97 @@ pub fn apply_verified_stage(
         bail!("暂存版本与签名清单不一致");
     }
 
-    let mut plan_write: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+    check_runtime_files(&ctx.product_dir, &manifest)?;
+    let mut plan_write = Vec::new();
     for f in &manifest.files {
         let dest = safe_resolve_inside(&ctx.product_dir, &f.path)?;
-        let same = fs::read(&dest)
-            .map(|b| b.len() as u64 == f.bytes && sha256_hex(&b) == f.sha256)
-            .unwrap_or(false);
-        if same {
+        if same_file(&dest, f) {
             continue;
         }
         let staged = safe_resolve_inside(&stage_dir.join("files"), &f.path)?;
-        let data = fs::read(&staged)?;
-        if data.len() as u64 != f.bytes || sha256_hex(&data) != f.sha256 {
-            bail!("暂存增量文件校验不匹配: {}", f.path);
-        }
-        plan_write.push((f.path.clone(), dest, data));
+        ensure!(same_file(&staged, f), "暂存增量文件校验不匹配: {}", f.path);
+        plan_write.push((f, dest, staged));
     }
-    let mut plan_remove: Vec<(String, PathBuf)> = Vec::new();
+    let mut plan_remove = Vec::new();
     for rp in &manifest.removed_paths {
-        if is_rust_binary_path(rp) {
-            bail!("拒绝通过清理列表移除核心程序文件: {rp}");
-        }
         let dest = safe_resolve_inside(&ctx.product_dir, rp)?;
-        if dest.exists() {
-            plan_remove.push((rp.clone(), dest));
-        }
+        if dest.try_exists()? { plan_remove.push((rp, dest)); }
     }
 
-    let binaries_updated = plan_write.iter().any(|(rel, _, _)| is_rust_binary_path(rel));
+    let binaries_updated = plan_write.iter().any(|(f, _, _)| is_rust_binary_path(&f.path));
     let pid = std::process::id();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let backup_dir = ctx.updates_root.join(format!("backup-{current_version}-{pid}-{nonce}"));
+    fs::create_dir(&backup_dir)?;
+    let backup = |rel: &str, path: &Path| -> Result<PathBuf> {
+        let dest = safe_resolve_inside(&backup_dir.join("files"), rel)?;
+        if let Some(p) = dest.parent() { fs::create_dir_all(p)?; }
+        fs::copy(path, &dest)?;
+        Ok(dest)
+    };
 
-    // Create rollback backup
-    let backup_dir = ctx
-        .updates_root
-        .join(format!("backup-{current_version}-{pid}"));
-    fs::create_dir_all(&backup_dir)?;
-    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    for (rel, dest, _) in &plan_write {
-        if dest.exists() {
-            let b = backup_dir.join("files").join(rel.replace('/', "\\"));
-            if let Some(p) = b.parent() {
-                fs::create_dir_all(p)?;
-            }
-            fs::copy(dest, &b)?;
-            backups.push((dest.clone(), Some(b)));
-        } else {
-            backups.push((dest.clone(), None));
-        }
-    }
-    for (rel, dest) in &plan_remove {
-        let b = backup_dir.join("files").join(rel.replace('/', "\\"));
-        if let Some(p) = b.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::copy(dest, &b)?;
-        backups.push((dest.clone(), Some(b)));
-    }
-
-    let mut displaced_binaries: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let apply_res: Result<()> = (|| {
-        for (rel, dest, data) in &plan_write {
-            if let Some(p) = dest.parent() {
-                fs::create_dir_all(p)?;
-            }
-            let tmp_name = format!(
-                "{}.upd-{pid}.tmp",
-                dest.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "file".into())
-            );
-            let tmp = dest.with_file_name(tmp_name);
-            fs::write(&tmp, data)?;
-
-            if is_rust_binary_path(rel) {
-                // On Windows, a running .exe cannot be overwritten or deleted,
-                // but CAN be atomically renamed aside (`<name>.old-<pid>`) before swapping in the new binary.
-                if dest.exists() {
-                    let old_name = format!(
-                        "{}.old-{pid}",
-                        dest.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "bin.exe".into())
-                    );
-                    let old_path = dest.with_file_name(old_name);
-                    let _ = fs::remove_file(&old_path);
-                    fs::rename(dest, &old_path)?;
-                    displaced_binaries.push((dest.clone(), old_path));
+    // Preflight every file above. While installing, keep one verified file in memory
+    // and undo only writes that actually happened, in reverse order.
+    let mut undo = Vec::new();
+    let result: Result<()> = (|| {
+        for (f, dest, staged) in &plan_write {
+            let mut bytes = Vec::new();
+            fs::File::open(staged)?.take(f.bytes + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 == f.bytes && sha256_hex(&bytes) == f.sha256,
+                "更新期间暂存文件发生变化: {}", f.path);
+            let old = if dest.try_exists()? {
+                let saved = backup(&f.path, dest)?;
+                if is_rust_binary_path(&f.path) {
+                    let displaced = dest.with_file_name(format!("{}.old-{pid}", f.path));
+                    ensure!(!displaced.try_exists()?, "旧程序仍在使用");
+                    fs::rename(dest, &displaced)?;
+                    undo.push(Undo::RestoreBinary(displaced, dest.clone()));
                 }
-                if let Err(e) = fs::rename(&tmp, dest) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e.into());
-                }
-            } else if fs::rename(&tmp, dest).is_err() {
-                let _ = fs::remove_file(dest);
-                if let Err(e) = fs::rename(&tmp, dest) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e.into());
-                }
+                Some(saved)
+            } else { None };
+            // A failed rename must leave the original data file in place.
+            atomic_write_bytes(dest, &bytes)?;
+            if !is_rust_binary_path(&f.path) || old.is_none() {
+                undo.push(Undo::RestoreData(old, dest.clone()));
             }
         }
-        for (_, dest) in &plan_remove {
-            let _ = fs::remove_file(dest);
+        for (rel, dest) in &plan_remove {
+            let saved = backup(rel, dest)?;
+            fs::remove_file(dest)?;
+            undo.push(Undo::RestoreData(Some(saved), dest.clone()));
         }
+        for file in &manifest.files {
+            let path = safe_resolve_inside(&ctx.product_dir, &file.path)?;
+            ensure!(same_file(&path, file), "更新后校验失败: {}", file.path);
+        }
+        fs::remove_file(&pending_path)?;
         Ok(())
     })();
-
-    if let Err(err) = apply_res {
-        for (dest, old_path) in displaced_binaries.into_iter().rev() {
-            if dest.exists() {
-                let failed = dest.with_file_name(format!(
-                    "{}.failed-{pid}",
-                    dest.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "bin".into())
-                ));
-                let _ = fs::rename(&dest, &failed);
-                let _ = fs::remove_file(&failed);
-            }
-            if old_path.exists() {
-                let _ = fs::rename(&old_path, &dest);
-            }
+    if let Err(err) = result {
+        let mut failures = Vec::new();
+        for entry in undo.into_iter().rev() {
+            if let Err(e) = entry.restore() { failures.push(e.to_string()); }
         }
-        for (dest, backup_opt) in backups.into_iter().rev() {
-            if dest
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                && dest.exists()
-            {
-                continue;
-            }
-            if let Some(b) = backup_opt {
-                let _ = fs::copy(&b, &dest);
-            } else {
-                let _ = fs::remove_file(&dest);
-            }
+        if !failures.is_empty() {
+            bail!("{err}，部分文件未能还原，备份保存在 {}: {}", backup_dir.display(), failures.join(", "));
         }
         return Err(err);
     }
 
-    let _ = fs::remove_file(&pending_path);
-    let _ = fs::remove_dir_all(&stage_dir);
+    // This is a disposable download cache. Do not delete unknown files or
+    // recursively remove a directory named in local metadata.
+    let files_root = stage_dir.join("files");
+    for file in &manifest.files {
+        if let Ok(staged) = safe_resolve_inside(&files_root, &file.path) {
+            let _ = fs::remove_file(&staged);
+            for dir in staged.ancestors().skip(1).take_while(|p| *p != files_root) {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+    let _ = fs::remove_dir(&files_root);
+    let _ = fs::remove_file(stage_dir.join("envelope.json"));
+    let _ = fs::remove_dir(&stage_dir);
     let _ = atomic_write_json(
         &ctx.updates_root.join("last-applied.json"),
         &json!({
@@ -690,4 +705,25 @@ pub fn apply_verified_stage(
 
 pub fn sha256_of_bytes(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_installation_can_only_stage_or_apply_one_update_at_a_time() {
+        let base = std::env::temp_dir().join(format!("native-upgrade-lock-{}", std::process::id()));
+        let a = InstallContext::resolve(base.join("a"), base.join("data"));
+        let b = InstallContext::resolve(base.join("b"), base.join("data"));
+        let lock = update_lease(&a).unwrap();
+        assert!(update_lease(&a).is_err());
+        assert!(update_lease(&b).is_ok());
+        drop(lock);
+        assert!(update_lease(&a).is_ok());
+        assert!(stage_root(&a, "0.6.1").is_ok());
+        assert!(stage_root(&a, "0.6.1-local").is_err());
+        assert!(stage_root(&a, "0.6.1 ").is_err());
+        let _ = fs::remove_dir_all(base);
+    }
 }

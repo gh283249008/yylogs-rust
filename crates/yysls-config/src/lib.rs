@@ -20,7 +20,7 @@ pub use overlay::{
 pub use rdps_policy::{ActiveBaselineProfile, RdpsDisplayConfig, RdpsRouteConfig, RdpsRuleBundle};
 pub use schema_profiles::SchemaProfilesCatalog;
 
-pub const APP_VERSION: &str = "0.6.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_DESCRIPTORS: [&str; 2] = [
     "evidence/p0/runtime-rpc-analysis/common.proto.descriptor.bin",
     "evidence/p0/runtime-rpc-analysis/client_gate.proto.descriptor.bin",
@@ -85,12 +85,18 @@ impl AppConfigBundle {
             ActivityLeadInsConfig::load(&resources_root.join("config/activity-lead-ins.json"))?;
         let decoder_channel =
             DecoderChannelConfig::load(&resources_root.join("config/decoder-channel.json"))?;
-        let update_channel_path = if resources_root.join("config/rust-update-channel.json").is_file() {
-            resources_root.join("config/rust-update-channel.json")
+        let channel_file = resources_root.join("config/rust-update-channel.json");
+        let update_channel = if channel_file.try_exists()? {
+            UpdateChannelConfig::load(&channel_file)?
         } else {
-            resources_root.join("config/update-channel.json")
+            // The 0.5.12 source tree only has the legacy client channel. Never
+            // use it to update a native installation.
+            serde_json::from_str(include_str!("../../../ci/rust-update-channel.json"))?
         };
-        let update_channel = UpdateChannelConfig::load(&update_channel_path)?;
+        anyhow::ensure!(update_channel.schema_version == 1
+            && update_channel.domain.as_deref() == Some("yysls-rust-update-v1")
+            && update_channel.channel.as_deref() == Some("rust-standard"),
+            "invalid native standard update channel");
         let upload_format =
             UploadFormatLimits::load(&resources_root.join("config/upload-format.json"))?;
         let upload_client_path = if resources_root.join("config/upload-client.json").exists() {

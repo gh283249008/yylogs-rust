@@ -43,7 +43,14 @@ $collectorExe = Join-Path $stage '燕云 Logs.exe'
 $uploaderExe  = Join-Path $stage 'yylogs上传器.exe'
 Copy-Item -Force -LiteralPath $BinaryPath -Destination $collectorExe
 Copy-Item -Force -LiteralPath $BinaryPath -Destination $uploaderExe
-Copy-Item -Recurse -Force -LiteralPath (Join-Path $Workspace 'resources') -Destination (Join-Path $stage 'resources')
+$resourceSource = Join-Path $Workspace 'resources'
+foreach ($file in Get-ChildItem -LiteralPath $resourceSource -Recurse -File -Force) {
+    $relative = [IO.Path]::GetRelativePath($resourceSource, $file.FullName)
+    if ($relative.Replace('\','/') -eq 'app/assets/AGENTS.md') { continue }
+    $dest = Join-Path (Join-Path $stage 'resources') $relative
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+    Copy-Item -LiteralPath $file.FullName -Destination $dest
+}
 $rustChannelSrc = Join-Path $Workspace 'ci\rust-update-channel.json'
 if (Test-Path -LiteralPath $rustChannelSrc) {
     Copy-Item -Force -LiteralPath $rustChannelSrc -Destination (Join-Path $stage 'resources\config\rust-update-channel.json')
@@ -87,7 +94,7 @@ function Invoke-GuiVerify {
     $stderrFile = Join-Path $outDir "$Tag.stderr.txt"
     if (Test-Path -LiteralPath $stdoutFile) { Remove-Item -Force -LiteralPath $stdoutFile }
     if (Test-Path -LiteralPath $stderrFile) { Remove-Item -Force -LiteralPath $stderrFile }
-    $proc = Start-Process -FilePath $ExePath -ArgumentList $ArgList -Wait -PassThru -NoNewWindow `
+    $proc = Start-Process -FilePath $ExePath -ArgumentList $ArgList -Wait -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
     if (Test-Path -LiteralPath $stdoutFile) {
         $txt = Get-Content -LiteralPath $stdoutFile -Raw -Encoding UTF8
@@ -118,8 +125,9 @@ if ($iconCount -lt 1) {
 Write-Host "Embedded EXE icon verified (group icon count=$iconCount)."
 
 # Self-contained config and Direct2D headless UI verification
+$env:YYSLS_RESOURCES_ROOT = Join-Path $stage 'resources'
 Invoke-GuiVerify -ExePath $collectorExe -ArgList @('--verify-configs') -Tag 'verify-configs'
-Invoke-GuiVerify -ExePath $collectorExe -ArgList @('--verify-ui', '--out', $uiDir) -Tag 'verify-ui'
+Invoke-GuiVerify -ExePath $collectorExe -ArgList @('--verify-ui', '--out', ('"' + $uiDir + '"')) -Tag 'verify-ui'
 
 $expectedPngs = @(
     'main-dps.png',
@@ -138,6 +146,16 @@ foreach ($png in $expectedPngs) {
         throw "Missing or empty UI preview PNG: $png"
     }
 }
+
+# Build an unsigned, disposable payload, covering every packaged file. Nothing
+# from this directory is uploaded to the update service or to the artifact.
+$cfg = Get-Content -LiteralPath (Join-Path $outDir 'verify-configs.stdout.txt') -Raw -Encoding UTF8 | ConvertFrom-Json
+if (-not $cfg.passed -or $cfg.updateChannel -cne 'rust-standard') { throw 'Invalid native release config' }
+$dryRun = Join-Path $outDir 'update-check'
+& (Join-Path $PSScriptRoot 'build-rust-update-manifest.ps1') -ProductDir $stage -Version $cfg.appVersion -OutDir $dryRun
+$payload = Get-Content -LiteralPath (Join-Path $dryRun 'manifest-payload.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($payload.files.Count -ne $rows.Count + 1) { throw 'Incomplete incremental update coverage' }
+Write-Host "UPDATE_MEMBERS=$($payload.files.Count)"
 
 # Pack portable ZIP and SHA-256 checksum
 $zipName = "YyslsLogs-$Version-win-x64.zip"

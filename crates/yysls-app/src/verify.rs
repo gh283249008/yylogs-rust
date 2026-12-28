@@ -548,6 +548,8 @@ pub fn verify_all_schema_dictionaries() -> Result<Value> {
     loaded.extend(verified.into_values());
     Ok(json!({
         "passed": true,
+        "appVersion": yysls_config::APP_VERSION,
+        "updateChannel": bundle.update_channel.channel,
         "profileCount": loaded.len(),
         "bindingsChecked": bindings.len(),
         "baselinePhysical": bundle.baseline.profile.physical_penetration,
