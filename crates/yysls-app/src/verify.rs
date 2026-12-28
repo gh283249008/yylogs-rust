@@ -370,14 +370,16 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()
     let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
     let limits = UploadFormatLimits::default();
 
+    for name in ["verify-raw.yylogs", "verify.parsed.yylogs", "capture-verify.json"] {
+        anyhow::ensure!(!out_dir.join(name).exists(), "choose a new output directory: {name} exists");
+    }
+
     // 1. Package capture -> raw .yylogs -> inspect -> parsed .parsed.yylogs -> inspect
     let raw_pkg = out_dir.join("verify-raw.yylogs");
-    let _ = fs::remove_file(&raw_pkg);
     let raw_res = create_upload_package(capture_dir, &raw_pkg, true, &limits, |_| {})?;
     let raw_info = inspect_package(&raw_pkg, &limits)?;
 
     let parsed_pkg = out_dir.join("verify.parsed.yylogs");
-    let _ = fs::remove_file(&parsed_pkg);
     let prep_ctx = PreparserContext {
         schemas: &bundle.schema_profiles,
         scoped: &bundle.scoped_catalog,
@@ -390,77 +392,13 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()
     };
     let parsed_res = create_parsed_from_source(&raw_pkg, &parsed_pkg, None, true, &prep_ctx, |_| {})?;
     let parsed_info = inspect_package(&parsed_pkg, &limits)?;
-    assert_eq!(parsed_info.mode.as_deref(), Some(PARSED_MODE));
+    anyhow::ensure!(parsed_info.mode.as_deref() == Some(PARSED_MODE), "wrong report mode");
 
-    // 2. Also replay statistics.jsonl directly through CombatModel & verify damage conservation
-    let mut model = CombatModel::default();
-    let schools = SchoolDisplayTracker::default();
-    let mut identities = HashMap::new();
-    if let Ok(raw_id) = fs::read_to_string(capture_dir.join("identities.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw_id) {
-            if let Some(arr) = v.get("names").and_then(Value::as_array) {
-                for n in arr {
-                    if let (Some(id), Some(name)) = (
-                        n.get("idHash").and_then(Value::as_str),
-                        n.get("name").and_then(Value::as_str),
-                    ) {
-                        identities.insert(id.to_string(), name.to_string());
-                    }
-                }
-            }
-        }
-    }
-    let stats_file = capture_dir.join("statistics.jsonl");
-    let mut stat_rows = 0usize;
-    if stats_file.is_file() {
-        let content = fs::read_to_string(&stats_file)?;
-        for line in content.lines().filter(|l| !l.trim().is_empty()) {
-            if let Ok(r) = serde_json::from_str::<Value>(line) {
-                stat_rows += 1;
-                let sid = r
-                    .get("source")
-                    .and_then(|s| s.get("sessionId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("replay");
-                let obs = r.get("observedAt").and_then(Value::as_str).unwrap_or("");
-                let npc = r.get("npcNo").and_then(Value::as_i64).unwrap_or(0);
-                let tc = r.get("timeCostSeconds").and_then(Value::as_f64).unwrap_or(0.0);
-                let actors: Vec<CumulativeCounterActor> = r
-                    .get("actors")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|a| {
-                                Some(CumulativeCounterActor {
-                                    id_hash: a.get("idHash")?.as_str()?.to_string(),
-                                    damage: a.get("damage").and_then(Value::as_f64).unwrap_or(0.0),
-                                    heal: a.get("heal").and_then(Value::as_f64).unwrap_or(0.0),
-                                    absorb_dmg: a.get("absorbDmg").and_then(Value::as_f64).unwrap_or(0.0),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let clock = r
-                    .get("encounterClock")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok());
-                model.ingest_statistic(sid, "replay", obs, npc, tc, &actors, &identities, clock.as_ref(), None);
-            }
-        }
-    }
-
-    let view = model.build_overlay_view(
-        0.0,
-        false,
-        &identities,
-        &schools,
-        None,
-        &bundle.rdps_legacy,
-        &bundle.scoped_catalog,
-        &bundle.encounter_display_names,
-        &bundle.schema_profiles,
-    );
-
+    // Exercise both the cumulative stream and the same per-fight loader the tray uses.
+    // A trailing empty row or unrelated counter in the next map is not the last saved fight.
+    let (stat_rows, view) = crate::replay::replay_statistics(&bundle, capture_dir)?;
+    let fights = crate::replay::saved_fights(&bundle, capture_dir)?;
+    anyhow::ensure!(view.is_some() || !fights.is_empty(), "no usable combat statistics");
     let report = json!({
         "passed": true,
         "captureDir": capture_dir,
@@ -472,6 +410,7 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()
             ((1.0 - (parsed_res.bytes as f64 / raw_res.bytes as f64)) * 100.0 * 10.0).round() / 10.0
         } else { 0.0 },
         "statisticsRows": stat_rows,
+        "fights": fights,
         "finalView": view,
     });
     fs::write(
@@ -482,7 +421,7 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()
     Ok(())
 }
 
-/// Replay `evidence/p0/runtime-rpc-analysis/after-exit-final/statistics-verified.json` (the 2,011,822 / 86,223 DPS oracle!).
+/// Replay `evidence/p0/runtime-rpc-analysis/after-exit-final/statistics-verified.json` (an independent counter-only oracle).
 pub fn run_verify_statistics_oracle(json_path: &Path) -> Result<()> {
     let resources_root = resolve_resources_root();
     let bundle = AppConfigBundle::load(&resources_root)?;

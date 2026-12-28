@@ -806,7 +806,7 @@ impl LivePipelineState {
             is_live_healthy,
             &self.identities,
             &self.schools,
-            self.last_estimate.as_ref(),
+            self.last_estimate.as_ref().map(Into::into),
             active_bundle,
             &self.bundle.scoped_catalog,
             &self.bundle.encounter_display_names,

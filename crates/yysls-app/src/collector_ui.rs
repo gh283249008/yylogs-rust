@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +24,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use yysls_config::{AppConfigBundle, APP_VERSION};
-use yysls_domain::attribution_stream::AttributionEstimateSnapshot;
 use yysls_domain::boss_hp::{
     normalize_markers, read_boss_hp_markers, round_marker_percent, save_boss_hp_markers,
     BossHpMarker, MAX_MARKERS,
@@ -34,7 +32,6 @@ use yysls_domain::buff_monitor::{
     build_buff_groups, compact_monitor_selection, read_monitor_selection, save_monitor_selection,
     MonitorSelectionItem,
 };
-use yysls_domain::combat_model::{CombatModel, SchoolDisplayTracker};
 use yysls_domain::encounter_meta::resolve_encounter_display_identity;
 use yysls_overlay::{
     clamp_boss_hp_bounds, compute_buff_bounds, default_boss_hp_bounds, hit_test_boss_hp,
@@ -220,8 +217,8 @@ impl CollectorAppState {
 
     fn build_history_menu(&self) -> Vec<HistoryMenuItem> {
         let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
-        let root = resolve_capture_root(&self.data_root);
-        if let Ok(rd) = fs::read_dir(&root) {
+        for root in CaptureLocationConfig::load_roots(&self.data_root) {
+            let Ok(rd) = fs::read_dir(&root) else { continue };
             for sess in rd.flatten() {
                 let bdir = sess.path().join("capture").join("battles");
                 let Ok(brd) = fs::read_dir(&bdir) else {
@@ -246,6 +243,12 @@ impl CollectorAppState {
                                 .and_then(|s| s.get("npcNo"))
                                 .and_then(Value::as_i64)
                                 .unwrap_or(0);
+                            if npc <= 0 || !val.pointer("/statistics/actors")
+                                .and_then(Value::as_array).is_some_and(|actors| actors.iter()
+                                    .any(|a| a.get("damage").and_then(Value::as_f64).is_some_and(|v| v > 0.0)))
+                            {
+                                continue;
+                            }
                             let ctx = val.get("clock").and_then(|c| c.get("identityContext"));
                             let gd = val
                                 .get("source")
@@ -273,7 +276,8 @@ impl CollectorAppState {
                 }
             }
         }
-        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        entries.dedup_by(|a, b| a.2 == b.2);
         let mut out: Vec<HistoryMenuItem> = entries
             .into_iter()
             .take(20)
@@ -290,109 +294,12 @@ impl CollectorAppState {
     }
 
     fn load_saved_latest_file(&mut self, file: &Path) {
-        let Ok(raw) = fs::read_to_string(file) else {
+        let Ok(Some(view)) = crate::replay::load_saved_view(&self.bundle, file) else {
             return;
         };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            return;
-        };
-        let mut model = CombatModel::default();
-        let mut schools = SchoolDisplayTracker::default();
-        let mut ids = HashMap::new();
-        let mut estimate: Option<AttributionEstimateSnapshot> = None;
-        if let Some(parent) = file.parent() {
-            if let Ok(iraw) = fs::read_to_string(parent.join("identities.json")) {
-                if let Ok(iv) = serde_json::from_str::<Value>(&iraw) {
-                    if let Some(arr) = iv.get("names").and_then(Value::as_array) {
-                        for n in arr {
-                            if let (Some(h), Some(name)) = (
-                                n.get("idHash").and_then(Value::as_str),
-                                n.get("name").and_then(Value::as_str),
-                            ) {
-                                ids.insert(h.to_string(), name.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if let Ok(araw) = fs::read_to_string(parent.join("attribution-estimate.json")) {
-                estimate = serde_json::from_str::<AttributionEstimateSnapshot>(&araw).ok();
-            }
-            if estimate.is_none() {
-                if let Ok(braw) = fs::read_to_string(parent.join("battle.json")) {
-                    if let Ok(bv) = serde_json::from_str::<Value>(&braw) {
-                        if let Some(attr) = bv.get("attribution") {
-                            estimate = serde_json::from_value::<AttributionEstimateSnapshot>(
-                                attr.clone(),
-                            )
-                            .ok();
-                        }
-                    }
-                }
-            }
-            if let Ok(sraw) = fs::read_to_string(parent.join("schools.json")) {
-                if let Ok(smap) = serde_json::from_str(&sraw) {
-                    schools.load_primary_map(smap);
-                }
-            }
-        }
-        let sid = val
-            .get("source")
-            .and_then(|s| s.get("sessionId"))
-            .and_then(Value::as_str)
-            .unwrap_or("saved");
-        let gd_sha = val
-            .get("source")
-            .and_then(|s| s.get("gameData"))
-            .and_then(|g| g.get("manifestSha256"))
-            .and_then(Value::as_str);
-        let obs = val.get("observedAt").and_then(Value::as_str).unwrap_or("");
-        let npc = val.get("npcNo").and_then(Value::as_i64).unwrap_or(0);
-        let tc = val.get("timeCostSeconds").and_then(Value::as_f64).unwrap_or(0.0);
-        let actors: Vec<yysls_domain::attribution_stream::CumulativeCounterActor> = val
-            .get("actors")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| {
-                        Some(yysls_domain::attribution_stream::CumulativeCounterActor {
-                            id_hash: a.get("idHash")?.as_str()?.to_string(),
-                            damage: a.get("damage").and_then(Value::as_f64).unwrap_or(0.0),
-                            heal: a.get("heal").and_then(Value::as_f64).unwrap_or(0.0),
-                            absorb_dmg: a.get("absorbDmg").and_then(Value::as_f64).unwrap_or(0.0),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let clk = val
-            .get("encounterClock")
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-        model.ingest_statistic(
-            sid,
-            "replay",
-            obs,
-            npc,
-            tc,
-            &actors,
-            &ids,
-            clk.as_ref(),
-            gd_sha,
-        );
-        let active_bundle = self.bundle.bundle_for_game_data(gd_sha);
         self.main_state.mode = "replay".to_string();
         self.main_state.scroll_offset = 0;
-        self.main_state.view = model.build_overlay_view(
-            0.0,
-            false,
-            &ids,
-            &schools,
-            estimate.as_ref(),
-            active_bundle,
-            &self.bundle.scoped_catalog,
-            &self.bundle.encounter_display_names,
-            &self.bundle.schema_profiles,
-        );
+        self.main_state.view = Some(view);
         self.redraw_main();
     }
 

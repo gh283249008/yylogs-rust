@@ -12,7 +12,7 @@ use yysls_config::schema_profiles::SchemaProfilesCatalog;
 
 use crate::attribution_stream::{
     difficulty_name, normal_difficulty, parse_rfc3339_ms, AttributionEstimateSnapshot,
-    CumulativeCounterActor, DifficultyBadge,
+    ActorAttributionRow, CumulativeCounterActor, DifficultyBadge, MechanicAttributionRow, TransferRow,
 };
 use crate::encounter_meta::resolve_encounter_display_identity;
 use crate::kungfu::resolve_display_school;
@@ -26,6 +26,34 @@ pub struct EncounterClock {
     pub end_observed_at: Option<String>,
     pub npc_no: Option<i64>,
     pub identity_context: Option<JsonValue>,
+}
+
+impl EncounterClock {
+    /// 0.5.x stored only source.sessionId. A conflicting native key cannot override it.
+    pub fn from_record(value: &JsonValue, session_id: &str) -> Option<Self> {
+        let nested = value.pointer("/source/sessionId").and_then(JsonValue::as_str);
+        let direct = value.get("sessionId").and_then(JsonValue::as_str);
+        if session_id.is_empty() || direct.or(nested) != Some(session_id)
+            || nested.is_some_and(|id| id != session_id)
+        {
+            return None;
+        }
+        let mut native = value.clone();
+        native["sessionId"] = JsonValue::String(session_id.into());
+        let clock: Self = serde_json::from_value(native).ok()?;
+        let start = parse_rfc3339_ms(&clock.start_observed_at)?;
+        if clock.space_hash.is_empty() || clock.end_observed_at.as_deref()
+            .is_some_and(|end| parse_rfc3339_ms(end).is_none_or(|t| t < start))
+        {
+            return None;
+        }
+        Some(clock)
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.session_id == other.session_id && self.space_hash == other.space_hash
+            && self.start_observed_at == other.start_observed_at
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +82,18 @@ pub struct CombatEncounter {
     pub encounter_clock: Option<EncounterClock>,
     pub display_game_data_sha: Option<String>,
     pub qi_values: HashMap<String, f64>,
+}
+
+impl CombatEncounter {
+    pub fn repeats_damage(&self, actors: &[CumulativeCounterActor]) -> bool {
+        !actors.is_empty() && actors.iter().all(|a| {
+            self.actors.get(&a.id_hash).is_some_and(|p| p.damage == a.damage)
+        })
+    }
+
+    pub fn ended(&self) -> bool {
+        self.finalized || self.encounter_clock.as_ref().is_some_and(|c| c.end_observed_at.is_some())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +138,77 @@ pub struct OverlayEncounterView {
     pub actors: Vec<OverlayActorRow>,
 }
 
+/// The overlay only needs these fields. Old, already-computed estimates do not
+/// need a synthetic policy, difficulty or gap history to become readable.
+#[derive(Clone, Copy)]
+pub struct OverlayEstimate<'a> {
+    pub status: &'a str,
+    pub session_id: &'a str,
+    pub manifest: Option<&'a str>,
+    pub npc_no: Option<i64>,
+    pub anchor: Option<&'a str>,
+    pub space: Option<&'a str>,
+    pub through: Option<&'a str>,
+    pub difficulty: Option<&'a DifficultyBadge>,
+    pub actors: &'a [ActorAttributionRow],
+    pub mechanics: &'a [MechanicAttributionRow],
+    pub transfers: &'a [TransferRow],
+}
+
+impl<'a> From<&'a AttributionEstimateSnapshot> for OverlayEstimate<'a> {
+    fn from(v: &'a AttributionEstimateSnapshot) -> Self {
+        Self {
+            status: &v.status, session_id: &v.session_id,
+            manifest: v.game_data_manifest_sha.as_ref().and_then(|s| s.as_deref()),
+            npc_no: v.npc_no, anchor: v.encounter_anchor.as_deref(),
+            space: v.space_hash.as_deref(), through: v.through_observed_at.as_deref(),
+            difficulty: Some(&v.difficulty), actors: &v.actors,
+            mechanics: &v.mechanics, transfers: &v.transfers,
+        }
+    }
+}
+
+fn same_amount(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-6 + 1e-9 * a.abs().max(b.abs())
+}
+
+impl OverlayEstimate<'_> {
+    pub fn matches(&self, c: &CombatEncounter) -> bool {
+        let Some(clock) = &c.encounter_clock else { return false };
+        if self.status != "estimated" || self.session_id != c.session_id
+            || self.manifest != c.display_game_data_sha.as_deref()
+            || self.npc_no != Some(c.npc_no) || self.actors.len() != c.actors.len()
+            || self.anchor != Some(&clock.start_observed_at)
+            || self.space.is_some_and(|s| s != clock.space_hash)
+            || self.through != Some(&c.last_observed_at)
+        {
+            return false;
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut given = 0.0;
+        let mut taken = 0.0;
+        for a in self.actors {
+            if !ids.insert(a.id.as_str()) || a.external_given < 0.0 || a.external_gain < 0.0
+                || !c.actors.get(&a.id).is_some_and(|v| same_amount(a.damage, v.damage))
+            {
+                return false;
+            }
+            given += a.external_given;
+            taken += a.external_gain;
+        }
+        for m in self.mechanics {
+            if !ids.insert(m.id.as_str()) || m.external_given < 0.0 {
+                return false;
+            }
+            given += m.external_given;
+        }
+        same_amount(given, taken) && self.transfers.iter().all(|t| {
+            ids.contains(t.provider_id.as_str()) && c.actors.contains_key(&t.beneficiary_id)
+                && t.credited_damage.is_finite() && t.credited_damage >= 0.0
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct SchoolDisplayTracker {
     encounter_key: Option<String>,
@@ -111,9 +222,13 @@ impl SchoolDisplayTracker {
     }
 
     pub fn ensure_encounter(&mut self, key: &str) {
+        // Hits often precede the first cumulative row. Bind those observations
+        // to their first encounter and only clear an already-bound different one.
+        if self.encounter_key.as_deref().is_some_and(|old| old != key) {
+            self.totals.clear();
+        }
         if self.encounter_key.as_deref() != Some(key) {
             self.encounter_key = Some(key.to_string());
-            self.totals.clear();
         }
     }
 
@@ -160,6 +275,7 @@ impl SchoolDisplayTracker {
                 a.1.partial_cmp(&b.1)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| b.0.id.cmp(&a.0.id))
             })
             .map(|(info, _, _)| info)
     }
@@ -212,15 +328,38 @@ impl CombatModel {
         identities: &HashMap<String, String>,
         clock: Option<&EncounterClock>,
         game_data_sha: Option<&str>,
-    ) {
+    ) -> bool {
         if self.session.as_deref() != Some(session_id) {
             self.archive();
             self.session = Some(session_id.to_string());
             self.last_zero = None;
         }
         let total: f64 = actors.iter().map(|a| a.damage).sum();
+        let clock = clock.filter(|v| v.session_id == session_id && v.npc_no == Some(npc_no));
+        if let Some(cur) = &self.current {
+            if parse_rfc3339_ms(observed_at).zip(parse_rfc3339_ms(&cur.last_observed_at))
+                .is_some_and(|(new, last)| new < last)
+            {
+                return false;
+            }
+            // A stale copy after a map switch may use the *next* target's number.
+            // A late official duration for the original target is still meaningful.
+            if cur.ended() && cur.repeats_damage(actors)
+                && !(npc_no == cur.npc_no && time_cost_seconds > 0.0
+                    && cur.authoritative_seconds.is_none()
+                    && !clock.zip(cur.encounter_clock.as_ref()).is_some_and(|(a, b)| !a.matches(b)))
+            {
+                return false;
+            }
+        }
         let should_archive = self.current.as_ref().is_some_and(|c| {
-            c.npc_no != npc_no
+            let new_pull = clock.is_some_and(|clk| match &c.encounter_clock {
+                Some(prev) => !clk.matches(prev),
+                None => parse_rfc3339_ms(&clk.start_observed_at)
+                    .zip(parse_rfc3339_ms(&c.first_observed_at))
+                    .is_some_and(|(s, first)| s > first + 1000.0),
+            });
+            new_pull || c.npc_no != npc_no
                 || actors.iter().any(|a| {
                     c.actors
                         .get(&a.id_hash)
@@ -236,10 +375,15 @@ impl CombatModel {
             } else {
                 None
             };
-            return;
+            return false;
         }
 
         if self.current.is_none() {
+            if self.history.last().is_some_and(|old| old.session_id == session_id
+                && old.ended() && old.repeats_damage(actors))
+            {
+                return false;
+            }
             let estimated_start = self.last_zero.as_ref().and_then(|(zn, zat)| {
                 if *zn != npc_no {
                     return None;
@@ -283,6 +427,7 @@ impl CombatModel {
         });
         if any_growth && fight.finalized {
             fight.authoritative_seconds = None;
+            fight.end_observed_at = None;
             fight.finalized = false;
         }
         for a in actors {
@@ -320,6 +465,17 @@ impl CombatModel {
             fight.finalized = true;
             fight.end_observed_at = Some(observed_at.to_string());
         }
+        true
+    }
+
+    pub fn refresh_clock(&mut self, clock: &EncounterClock) {
+        if let Some(c) = self.current.as_mut() {
+            if c.encounter_clock.as_ref().is_some_and(|old| clock.matches(old))
+                && clock.npc_no == Some(c.npc_no)
+            {
+                c.encounter_clock = Some(clock.clone());
+            }
+        }
     }
 
     pub fn archive(&mut self) {
@@ -339,7 +495,7 @@ impl CombatModel {
         is_live_healthy: bool,
         identities: &HashMap<String, String>,
         schools: &SchoolDisplayTracker,
-        estimate: Option<&AttributionEstimateSnapshot>,
+        estimate: Option<OverlayEstimate<'_>>,
         bundle: &RdpsRuleBundle,
         scoped: &ScopedCatalog,
         display_cfg: &EncounterDisplayNamesConfig,
@@ -406,24 +562,13 @@ impl CombatModel {
         let total_dps = dur_valid.map(|s| total_damage / s);
 
         // Validate & bind rDPS estimate if matching this exact encounter & snapshot
-        let valid_est = estimate.filter(|e| {
-            e.status == "estimated"
-                && e.session_id == c.session_id
-                && e.npc_no == Some(c.npc_no)
-                && e.encounter_anchor.as_deref()
-                    == c.encounter_clock
-                        .as_ref()
-                        .map(|clk| clk.start_observed_at.as_str())
-                && e.through_observed_at.as_deref() == Some(c.last_observed_at.as_str())
-                && dur_valid.is_some()
-                && e.actors.len() == c.actors.len()
-        });
+        let valid_est = estimate.filter(|e| dur_valid.is_some() && e.matches(c));
 
         let mut mechanic_taken: HashMap<String, f64> = HashMap::new();
         if let Some(e) = valid_est {
             let mech_ids: std::collections::HashSet<&str> =
                 e.mechanics.iter().map(|m| m.id.as_str()).collect();
-            for t in &e.transfers {
+            for t in e.transfers {
                 if mech_ids.contains(t.provider_id.as_str()) {
                     *mechanic_taken.entry(t.beneficiary_id.clone()).or_insert(0.0) +=
                         t.credited_damage;
@@ -437,7 +582,7 @@ impl CombatModel {
                 .get(&a.id_hash)
                 .or(a.name.as_ref())
                 .cloned()
-                .unwrap_or_else(|| format!("玩家 {}", &a.id_hash[..a.id_hash.len().min(6)]));
+                .unwrap_or_else(|| format!("玩家 {}", a.id_hash.chars().take(6).collect::<String>()));
             let sc = schools.primary_for(&a.id_hash);
             let (rdps, dps_given, dps_taken, mech_dmg) = if let (Some(e), Some(dur)) = (valid_est, dur_valid) {
                 if let Some(r) = e.actors.iter().find(|x| x.id == a.id_hash) {
@@ -486,7 +631,7 @@ impl CombatModel {
         }
 
         if let (Some(e), Some(dur)) = (valid_est, dur_valid) {
-            for m in &e.mechanics {
+            for m in e.mechanics {
                 let name = bundle
                     .policy
                     .mechanic_providers
@@ -524,8 +669,11 @@ impl CombatModel {
             }
         }
 
+        rows.sort_by(|a, b| a.is_mechanic.cmp(&b.is_mechanic)
+            .then_with(|| b.damage.total_cmp(&a.damage)).then_with(|| a.id.cmp(&b.id)));
+
         let diff: DifficultyBadge = valid_est
-            .map(|e| e.difficulty.clone())
+            .and_then(|e| e.difficulty.cloned())
             .or_else(|| identity.as_ref().and_then(|i| i.difficulty.clone()))
             .unwrap_or_else(normal_difficulty);
         let fallback_boss = format!("目标 {}（名称待确认）", c.npc_no);
@@ -558,7 +706,7 @@ impl CombatModel {
             encounter_id: c.id.clone(),
             title,
             zone_name,
-            active: !(c.finalized
+            active: is_live_healthy && is_current && c.mode == "live" && !(c.finalized
                 || c.encounter_clock
                     .as_ref()
                     .is_some_and(|clk| clk.end_observed_at.is_some())),
@@ -586,5 +734,57 @@ impl CombatModel {
             },
             actors: rows,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn clock(t: &str) -> EncounterClock {
+        EncounterClock {
+            session_id: "s".into(), space_hash: "a".into(), start_observed_at: t.into(),
+            end_observed_at: None, npc_no: Some(1), identity_context: None,
+        }
+    }
+
+    fn ingest(model: &mut CombatModel, t: &str, value: f64, tc: f64, c: &EncounterClock) -> bool {
+        model.ingest_statistic(
+            "s", "live", t, 1, tc,
+            &[CumulativeCounterActor {id_hash: "actor".into(), damage: value, heal: 0.0, absorb_dmg: 0.0}],
+            &HashMap::new(), Some(c), None,
+        )
+    }
+
+    #[test]
+    fn nested_clock_is_bound_to_session_and_ordered() {
+        let mut old = json!({"source":{"sessionId":"s"}, "spaceHash":"space", "npcNo":1,
+            "startObservedAt":"2020-01-01T00:00:00Z"});
+        assert!(EncounterClock::from_record(&old, "s").is_some());
+        assert!(EncounterClock::from_record(&old, "other").is_none());
+        old["sessionId"] = json!("other");
+        assert!(EncounterClock::from_record(&old, "other").is_none());
+        old["sessionId"] = json!("s");
+        old["endObservedAt"] = json!("2019-01-01T00:00:00Z");
+        assert!(EncounterClock::from_record(&old, "s").is_none());
+    }
+
+    #[test]
+    fn stale_counters_do_not_extend_an_ended_fight_and_new_clock_separates_same_npc() {
+        let mut model = CombatModel::new();
+        let mut a = clock("2020-01-01T00:00:00Z");
+        assert!(ingest(&mut model, "2020-01-01T00:00:01Z", 12.0, 0.0, &a));
+        a.end_observed_at = Some("2020-01-01T00:00:02Z".into());
+        model.refresh_clock(&a);
+        assert!(model.current.as_ref().unwrap().ended());
+        assert!(ingest(&mut model, "2020-01-01T00:00:03Z", 12.0, 2.0, &a));
+        let b = clock("2020-01-01T00:00:04Z");
+        assert!(!ingest(&mut model, "2020-01-01T00:00:05Z", 12.0, 0.0, &b));
+        assert!(ingest(&mut model, "2020-01-01T00:00:06Z", 15.0, 0.0, &b));
+        assert_eq!(model.history.len(), 1);
+        assert_eq!(model.history[0].authoritative_seconds, Some(2.0));
+        assert_eq!(model.history[0].last_observed_at, "2020-01-01T00:00:03Z");
+        assert!(model.current.as_ref().unwrap().encounter_clock.as_ref().unwrap().matches(&b));
     }
 }
