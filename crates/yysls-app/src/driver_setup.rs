@@ -3,7 +3,7 @@
 
 use crate::collector_engine::{check_capture_environment, download_and_verify_npcap_installer};
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Utc};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
@@ -94,14 +94,16 @@ pub(crate) fn diagnose_recent_install() -> String {
     for path in log_paths() {
         let result = match LogTail::read(&path) {
             Ok(log) => {
-                let time = DateTime::<Local>::from(log.modified);
+                let at = DateTime::<Utc>::from(log.modified);
+                let time = yysls_storage::session_scan::local_fight_time(&at.to_rfc3339())
+                    .unwrap_or_else(|| at.to_rfc3339());
                 let status = if has_error(&log.bytes) {
                     found = true;
                     "发现 0x800f0203"
                 } else {
                     "未发现 0x800f0203"
                 };
-                format!("{}，{status}", time.format("%Y-%m-%d %H:%M:%S %:z"))
+                format!("{time}，{status}")
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => "未找到日志".into(),
             Err(_) => "无法读取日志".into(),

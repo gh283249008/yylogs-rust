@@ -308,7 +308,7 @@ pub fn download_and_verify_npcap_installer(data_root: &Path, stop: &Arc<AtomicBo
     fs::create_dir_all(&base)?;
     let dir = base.join(format!("setup-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&dir)?;
-    let filename = url.rsplit('/').next().ok_or_else(|| anyhow!("未找到安装文件名"))?;
+    let filename = url.rsplit('/').next().ok_or_else(|| anyhow::anyhow!("未找到安装文件名"))?;
     let dest = dir.join(filename);
     let mut output = File::create_new(&dest)?;
     output.write_all(&exe_resp.body)?;
