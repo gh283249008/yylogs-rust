@@ -1383,7 +1383,7 @@ pub fn run_live_capture_service(
 
         // 4. Seamless Zero-Loss Handoff: replay buffered init packets then drain SAME live Npcap channel!
         let mut blocks = BlockStream::new();
-        let mut feed_ordered_events =
+        let feed_ordered_events =
             |evts: Vec<OrderedEvent>, blocks: &mut BlockStream, pipe: &mut LivePipelineState| {
                 for ev in evts {
                     match ev {

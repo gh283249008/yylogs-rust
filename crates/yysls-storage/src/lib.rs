@@ -304,8 +304,11 @@ mod tests {
 
         // 4. Tampered staged binary MUST fail before touching product files!
         let stage_dir_2 = ctx.updates_root.join("stage-0.6.2");
+        let new_exe_v062 = b"NEW_RUST_EXE_V062_DIFFERENT_TARGET";
         let mut m2 = base_manifest.clone();
         m2.version = "0.6.2".to_string();
+        m2.files[0].bytes = new_exe_v062.len() as u64;
+        m2.files[0].sha256 = sha256_hex(new_exe_v062);
         m2.removed_paths.clear();
         let env2 = sign_manifest(UPDATE_DOMAIN, &m2);
         std::fs::create_dir_all(stage_dir_2.join("files/resources/config")).unwrap();
