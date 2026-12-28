@@ -781,7 +781,7 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
     draw_pill(
         hdc,
         app.gdi.font_badge,
-        sx(862),
+        sx(760),
         sx(16),
         sx(24),
         sx(10),
@@ -793,19 +793,19 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
     );
 
     let card_rad = sx(10);
-    let lx = sx(18);
-    let lr = sx(612);
-    let rx = sx(628);
-    let rr = cli.right - sx(18);
+    let lx = sx(16);
+    let lr = sx(556);
+    let rx = sx(570);
+    let rr = cli.right - sx(16);
 
     // ── Card 01: 选择战斗记录与场次 ──
     draw_round_box(
         hdc,
         RECT {
             left: lx,
-            top: sx(68),
+            top: sx(66),
             right: lr,
-            bottom: sx(446),
+            bottom: sx(436),
         },
         card_rad,
         COL_BG_CARD,
@@ -815,7 +815,7 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         app.gdi.font_badge,
         lx + sx(14),
-        sx(80),
+        sx(78),
         sx(20),
         sx(7),
         sx(5),
@@ -830,9 +830,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_TEXT_PRIMARY,
         RECT {
             left: lx + sx(22) + w01,
-            top: sx(78),
-            right: sx(410),
-            bottom: sx(102),
+            top: sx(76),
+            right: sx(376),
+            bottom: sx(100),
         },
         "选择战斗记录与场次",
         0,
@@ -843,9 +843,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: lx + sx(14),
-            top: sx(108),
+            top: sx(106),
             right: lr - sx(14),
-            bottom: sx(134),
+            bottom: sx(132),
         },
         sx(6),
         COL_BG_INSET,
@@ -862,9 +862,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_TEXT_SECONDARY,
         RECT {
             left: lx + sx(24),
-            top: sx(108),
+            top: sx(106),
             right: lr - sx(24),
-            bottom: sx(134),
+            bottom: sx(132),
         },
         &src_text,
         0,
@@ -875,9 +875,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: lx + sx(13),
-            top: sx(141),
+            top: sx(139),
             right: lr - sx(13),
-            bottom: sx(276),
+            bottom: sx(270),
         },
         sx(6),
         COL_BG_INPUT,
@@ -891,9 +891,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_TEXT_SECONDARY,
         RECT {
             left: lx + sx(14),
-            top: sx(284),
-            right: sx(420),
-            bottom: sx(304),
+            top: sx(278),
+            right: sx(376),
+            bottom: sx(298),
         },
         "会话内战斗场次（点击可多选精确勾选单场战斗）",
         0,
@@ -903,9 +903,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: lx + sx(13),
-            top: sx(309),
+            top: sx(303),
             right: lr - sx(13),
-            bottom: sx(434),
+            bottom: sx(424),
         },
         sx(6),
         COL_BG_INPUT,
@@ -917,9 +917,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: lx,
-            top: sx(458),
+            top: sx(448),
             right: lr,
-            bottom: sx(704),
+            bottom: sx(684),
         },
         card_rad,
         COL_BG_CARD,
@@ -929,7 +929,7 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         app.gdi.font_badge,
         lx + sx(14),
-        sx(470),
+        sx(460),
         sx(20),
         sx(7),
         sx(5),
@@ -944,9 +944,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_TEXT_PRIMARY,
         RECT {
             left: lx + sx(22) + w02,
-            top: sx(468),
-            right: sx(360),
-            bottom: sx(492),
+            top: sx(458),
+            right: sx(350),
+            bottom: sx(482),
         },
         "生成上传包",
         0,
@@ -956,9 +956,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: lx + sx(14),
-            top: sx(498),
+            top: sx(488),
             right: lr - sx(14),
-            bottom: sx(524),
+            bottom: sx(514),
         },
         sx(6),
         COL_BG_INSET,
@@ -971,9 +971,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_TEXT_SECONDARY,
         RECT {
             left: lx + sx(24),
-            top: sx(498),
+            top: sx(488),
             right: lr - sx(24),
-            bottom: sx(524),
+            bottom: sx(514),
         },
         &dst_text,
         0,
@@ -983,9 +983,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: lx + sx(13),
-            top: sx(597),
+            top: sx(585),
             right: lr - sx(13),
-            bottom: sx(692),
+            bottom: sx(672),
         },
         sx(6),
         COL_BG_INSET,
@@ -997,9 +997,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: rx,
-            top: sx(68),
+            top: sx(66),
             right: rr,
-            bottom: sx(704),
+            bottom: sx(684),
         },
         card_rad,
         COL_BG_CARD,
@@ -1009,7 +1009,7 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         app.gdi.font_badge,
         rx + sx(14),
-        sx(80),
+        sx(78),
         sx(20),
         sx(7),
         sx(5),
@@ -1024,9 +1024,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_TEXT_PRIMARY,
         RECT {
             left: rx + sx(22) + w03,
-            top: sx(78),
+            top: sx(76),
             right: rr - sx(80),
-            bottom: sx(102),
+            bottom: sx(100),
         },
         "同步到报告库",
         0,
@@ -1036,10 +1036,10 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         app.gdi.font_badge,
         COL_TEXT_MUTED,
         RECT {
-            left: rr - sx(100),
-            top: sx(80),
+            left: rr - sx(90),
+            top: sx(78),
             right: rr - sx(14),
-            bottom: sx(100),
+            bottom: sx(98),
         },
         "ONLINE",
         DT_RIGHT.0,
@@ -1050,9 +1050,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: rx + sx(14),
-            top: sx(108),
+            top: sx(106),
             right: rr - sx(14),
-            bottom: sx(222),
+            bottom: sx(218),
         },
         sx(8),
         COL_BG_INSET,
@@ -1063,10 +1063,10 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         app.gdi.font_body_bold,
         COL_TEXT_PRIMARY,
         RECT {
-            left: rx + sx(26),
-            top: sx(116),
-            right: rr - sx(110),
-            bottom: sx(136),
+            left: rx + sx(24),
+            top: sx(113),
+            right: rr - sx(88),
+            bottom: sx(133),
         },
         &app.account_text,
         0,
@@ -1076,10 +1076,10 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         app.gdi.font_small,
         COL_TEXT_MUTED,
         RECT {
-            left: rx + sx(26),
-            top: sx(135),
-            right: rr - sx(110),
-            bottom: sx(150),
+            left: rx + sx(24),
+            top: sx(132),
+            right: rr - sx(88),
+            bottom: sx(147),
         },
         "yylogs.dreemurr.net · 密码不保存在本机",
         0,
@@ -1090,10 +1090,10 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
     draw_round_box(
         hdc,
         RECT {
-            left: rx + sx(26),
-            top: sx(154),
-            right: rx + sx(214),
-            bottom: sx(182),
+            left: rx + sx(24),
+            top: sx(151),
+            right: rx + sx(185),
+            bottom: sx(179),
         },
         sx(6),
         COL_BG_INPUT,
@@ -1106,10 +1106,10 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
     draw_round_box(
         hdc,
         RECT {
-            left: rx + sx(222),
-            top: sx(154),
-            right: rr - sx(26),
-            bottom: sx(182),
+            left: rx + sx(193),
+            top: sx(151),
+            right: rr - sx(24),
+            bottom: sx(179),
         },
         sx(6),
         COL_BG_INPUT,
@@ -1127,9 +1127,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_TEXT_SECONDARY,
         RECT {
             left: rx + sx(14),
-            top: sx(232),
-            right: rx + sx(200),
-            bottom: sx(252),
+            top: sx(227),
+            right: rx + sx(180),
+            bottom: sx(247),
         },
         "待上传文件队列",
         0,
@@ -1138,9 +1138,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: rx + sx(13),
-            top: sx(257),
+            top: sx(252),
             right: rr - sx(13),
-            bottom: sx(354),
+            bottom: sx(346),
         },
         sx(6),
         COL_BG_INPUT,
@@ -1152,9 +1152,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: rx + sx(14),
-            top: sx(362),
+            top: sx(354),
             right: rr - sx(14),
-            bottom: sx(442),
+            bottom: sx(434),
         },
         sx(8),
         COL_BG_INSET,
@@ -1166,9 +1166,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: rx + sx(13),
-            top: sx(492),
+            top: sx(482),
             right: rr - sx(13),
-            bottom: sx(576),
+            bottom: sx(564),
         },
         sx(6),
         COL_BG_INSET,
@@ -1182,9 +1182,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_TEXT_SECONDARY,
         RECT {
             left: rx + sx(14),
-            top: sx(584),
-            right: rx + sx(200),
-            bottom: sx(604),
+            top: sx(572),
+            right: rx + sx(180),
+            bottom: sx(592),
         },
         "账号云端解析任务",
         0,
@@ -1193,9 +1193,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         hdc,
         RECT {
             left: rx + sx(13),
-            top: sx(609),
+            top: sx(597),
             right: rr - sx(13),
-            bottom: sx(692),
+            bottom: sx(672),
         },
         sx(6),
         COL_BG_INPUT,
@@ -2122,8 +2122,8 @@ fn create_uploader_hwnd(
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1100,
-            758,
+            980,
+            738,
             HWND::default(),
             None,
             hinst,
@@ -2140,8 +2140,8 @@ fn create_uploader_hwnd(
                 HWND::default(),
                 0,
                 0,
-                sx(1100),
-                sx(758),
+                sx(980),
+                sx(738),
                 SWP_NOMOVE | SWP_NOZORDER,
             );
         }
@@ -2181,12 +2181,12 @@ fn create_uploader_hwnd(
         let base = WS_CHILD.0 | WS_VISIBLE.0;
         let btn = base | BS_OWNERDRAW as u32 | WS_TABSTOP.0;
 
-        // Top header update button
-        let hwnd_update_btn = ctrl("BUTTON", "检查更新", btn, 968, 14, 96, 28, ID_CHECK_UPDATE, true);
+        // Top header update button (fits cleanly inside 964px client width even on 1024x768 displays)
+        let hwnd_update_btn = ctrl("BUTTON", "检查更新", btn, 856, 14, 92, 28, ID_CHECK_UPDATE, true);
 
-        // Card 01: Sessions & Fights
-        ctrl("BUTTON", "刷新列表", btn, 434, 76, 76, 26, ID_REFRESH_SESSIONS, true);
-        ctrl("BUTTON", "更换目录", btn, 516, 76, 80, 26, ID_CHANGE_SOURCE, true);
+        // Card 01: Sessions & Fights (x=16..556, inner x=30..542)
+        ctrl("BUTTON", "刷新列表", btn, 382, 74, 74, 26, ID_REFRESH_SESSIONS, true);
+        ctrl("BUTTON", "更换目录", btn, 462, 74, 80, 26, ID_CHANGE_SOURCE, true);
         let hwnd_sessions = ctrl(
             "LISTBOX",
             "",
@@ -2196,18 +2196,18 @@ fn create_uploader_hwnd(
                 | LBS_NOINTEGRALHEIGHT as u32
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
-            34,
-            144,
-            562,
-            129,
+            32,
+            142,
+            508,
+            125,
             ID_SESSIONS_LIST,
             false,
         );
         apply_dark_control_theme(hwnd_sessions, "DarkMode_Explorer");
         SendMessageW(hwnd_sessions, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(30) as isize));
 
-        ctrl("BUTTON", "全选场次", btn, 434, 281, 76, 24, ID_SELECT_ALL_FIGHTS, true);
-        ctrl("BUTTON", "清空勾选", btn, 516, 281, 80, 24, ID_CLEAR_FIGHTS, true);
+        ctrl("BUTTON", "全选场次", btn, 382, 275, 74, 24, ID_SELECT_ALL_FIGHTS, true);
+        ctrl("BUTTON", "清空勾选", btn, 462, 275, 80, 24, ID_CLEAR_FIGHTS, true);
         let hwnd_fights = ctrl(
             "LISTBOX",
             "",
@@ -2218,10 +2218,10 @@ fn create_uploader_hwnd(
                 | LBS_NOINTEGRALHEIGHT as u32
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
-            34,
-            312,
-            562,
-            119,
+            32,
+            306,
+            508,
+            115,
             ID_FIGHTS_LIST,
             false,
         );
@@ -2229,33 +2229,33 @@ fn create_uploader_hwnd(
         SendMessageW(hwnd_fights, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(30) as isize));
 
         // Card 02: Generate
-        ctrl("BUTTON", "更换目录", btn, 412, 466, 82, 26, ID_CHANGE_DEST, true);
-        ctrl("BUTTON", "打开文件夹 ↗", btn, 500, 466, 96, 26, ID_OPEN_DEST, true);
-        let hwnd_chk_local_pre = ctrl("BUTTON", "", btn, 32, 532, 560, 22, ID_CHK_LOCAL_PREPARSE, true);
-        let hwnd_gen_btn = ctrl("BUTTON", "生成所选压缩包 →", btn, 32, 560, 190, 30, ID_GENERATE, false);
+        ctrl("BUTTON", "更换目录", btn, 360, 456, 80, 26, ID_CHANGE_DEST, true);
+        ctrl("BUTTON", "打开文件夹 ↗", btn, 446, 456, 96, 26, ID_OPEN_DEST, true);
+        let hwnd_chk_local_pre = ctrl("BUTTON", "", btn, 30, 522, 512, 22, ID_CHK_LOCAL_PREPARSE, true);
+        let hwnd_gen_btn = ctrl("BUTTON", "生成所选压缩包 →", btn, 30, 549, 184, 30, ID_GENERATE, false);
         let hwnd_status_log = ctrl(
             "EDIT",
             "勾选上方会话与战斗场次后，点击「生成所选压缩包 →」。",
             base | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32,
-            36,
-            602,
-            556,
-            84,
+            34,
+            590,
+            504,
+            78,
             0,
             true,
         );
         apply_dark_control_theme(hwnd_status_log, "DarkMode_Explorer");
 
-        // Card 03: Right column Sync & Upload (client width 1084 => Card 03 is x=628..1066, inner x=642..1052)
-        let rx = 628;
-        let hwnd_logout_btn = ctrl("BUTTON", "退出", btn, rx + 350, 118, 62, 24, ID_LOGOUT, true);
+        // Card 03: Right column Sync & Upload (x=570..948, inner x=584..934)
+        let rx = 570;
+        let hwnd_logout_btn = ctrl("BUTTON", "退出", btn, rx + 296, 116, 58, 24, ID_LOGOUT, true);
         let hwnd_username = ctrl(
             "EDIT",
             "",
             base | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0,
-            rx + 34,
-            160,
-            172,
+            rx + 32,
+            157,
+            145,
             18,
             ID_USERNAME,
             false,
@@ -2267,9 +2267,9 @@ fn create_uploader_hwnd(
             "EDIT",
             "",
             base | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32 | WS_TABSTOP.0,
-            rx + 230,
-            160,
-            174,
+            rx + 201,
+            157,
+            145,
             18,
             ID_PASSWORD,
             false,
@@ -2277,10 +2277,10 @@ fn create_uploader_hwnd(
         apply_dark_control_theme(hwnd_password, "DarkMode_Explorer");
         set_edit_placeholder(hwnd_password, "登录密码");
 
-        let hwnd_login_btn = ctrl("BUTTON", "登录账号", btn, rx + 26, 188, 386, 26, ID_LOGIN, false);
+        let hwnd_login_btn = ctrl("BUTTON", "登录账号", btn, rx + 24, 185, 330, 26, ID_LOGIN, false);
 
-        ctrl("BUTTON", "选择已有包 +", btn, rx + 254, 229, 98, 24, ID_SELECT_PACKAGES, true);
-        ctrl("BUTTON", "移除", btn, rx + 358, 229, 64, 24, ID_REMOVE_PACKAGE, true);
+        ctrl("BUTTON", "选择已有包 +", btn, rx + 202, 224, 96, 24, ID_SELECT_PACKAGES, true);
+        ctrl("BUTTON", "移除", btn, rx + 304, 224, 60, 24, ID_REMOVE_PACKAGE, true);
         let hwnd_packages = ctrl(
             "LISTBOX",
             "",
@@ -2292,38 +2292,38 @@ fn create_uploader_hwnd(
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
             rx + 16,
-            260,
-            406,
-            91,
+            255,
+            346,
+            88,
             ID_PACKAGES_LIST,
             false,
         );
         apply_dark_control_theme(hwnd_packages, "DarkMode_Explorer");
         SendMessageW(hwnd_packages, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(26) as isize));
 
-        let hwnd_chk_up_pre = ctrl("BUTTON", "", btn, rx + 24, 368, 386, 22, ID_CHK_UPLOAD_PREPARSE, true);
-        let hwnd_chk_clean_pkg = ctrl("BUTTON", "", btn, rx + 24, 392, 386, 22, ID_CHK_CLEAN_PKG, true);
-        let hwnd_chk_clean_sess = ctrl("BUTTON", "", btn, rx + 40, 416, 370, 22, ID_CHK_CLEAN_SESS, true);
+        let hwnd_chk_up_pre = ctrl("BUTTON", "", btn, rx + 22, 360, 334, 22, ID_CHK_UPLOAD_PREPARSE, true);
+        let hwnd_chk_clean_pkg = ctrl("BUTTON", "", btn, rx + 22, 384, 334, 22, ID_CHK_CLEAN_PKG, true);
+        let hwnd_chk_clean_sess = ctrl("BUTTON", "", btn, rx + 36, 408, 320, 22, ID_CHK_CLEAN_SESS, true);
 
-        let hwnd_upload_btn = ctrl("BUTTON", "上传所选包 ↑", btn, rx + 14, 452, 138, 32, ID_UPLOAD, false);
-        let hwnd_stop_btn = ctrl("BUTTON", "停止上传", btn, rx + 160, 452, 108, 32, ID_STOP_UPLOAD, false);
-        let hwnd_open_report_btn = ctrl("BUTTON", "打开报告网页 ↗", btn, rx + 276, 452, 146, 32, ID_OPEN_REPORT, false);
+        let hwnd_upload_btn = ctrl("BUTTON", "上传所选包 ↑", btn, rx + 14, 442, 116, 32, ID_UPLOAD, false);
+        let hwnd_stop_btn = ctrl("BUTTON", "停止上传", btn, rx + 136, 442, 90, 32, ID_STOP_UPLOAD, false);
+        let hwnd_open_report_btn = ctrl("BUTTON", "打开报告网页 ↗", btn, rx + 232, 442, 132, 32, ID_OPEN_REPORT, false);
 
         let hwnd_upload_status = ctrl(
             "EDIT",
             "登录后手动上传。断线后可重新选择同一个包断点续传。",
             base | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32,
             rx + 18,
-            497,
-            402,
-            74,
+            487,
+            342,
+            72,
             0,
             true,
         );
         apply_dark_control_theme(hwnd_upload_status, "DarkMode_Explorer");
 
-        ctrl("BUTTON", "刷新", btn, rx + 284, 581, 56, 24, ID_REFRESH_TASKS, true);
-        ctrl("BUTTON", "取消任务", btn, rx + 346, 581, 76, 24, ID_CANCEL_TASK, true);
+        ctrl("BUTTON", "刷新", btn, rx + 230, 569, 54, 24, ID_REFRESH_TASKS, true);
+        ctrl("BUTTON", "取消任务", btn, rx + 290, 569, 74, 24, ID_CANCEL_TASK, true);
         let hwnd_tasks = ctrl(
             "LISTBOX",
             "",
@@ -2334,9 +2334,9 @@ fn create_uploader_hwnd(
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
             rx + 16,
-            612,
-            406,
-            77,
+            600,
+            346,
+            69,
             ID_TASKS_LIST,
             true,
         );
