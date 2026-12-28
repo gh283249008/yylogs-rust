@@ -37,7 +37,7 @@ use yysls_overlay::dark_theme::{
     center_window_on_owner, draw_dark_button, draw_dark_checkbox, draw_dark_list_row_bg,
     draw_hline, draw_list_row_right_tag, draw_pill, draw_round_box, draw_text_line,
     set_edit_placeholder, ButtonVariant, DarkGdiResources, COL_BG_CARD, COL_BG_HEADER,
-    COL_BG_INPUT, COL_BG_INSET, COL_BG_WINDOW, COL_BORDER_CARD, COL_BORDER_DIVIDER,
+    COL_BG_INPUT, COL_BG_INSET, COL_BORDER_CARD, COL_BORDER_DIVIDER,
     COL_BORDER_INPUT, COL_BOSS_BG, COL_BOSS_BORDER, COL_BOSS_TEXT, COL_GOLD, COL_GOLD_PILL_BG,
     COL_GOLD_PILL_BORDER, COL_KILL_BG, COL_KILL_BORDER, COL_KILL_TEXT, COL_SELF_BG,
     COL_SELF_BORDER, COL_SELF_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,

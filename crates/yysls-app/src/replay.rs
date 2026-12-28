@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
+use yysls_storage::session_scan::{is_recording_directory, is_recording_file};
 use yysls_storage::{SourceReader, UploadFormatLimits};
 
 use anyhow::{ensure, Context, Result};
@@ -60,6 +61,7 @@ impl SavedEstimate {
 }
 
 fn read_optional(path: &Path) -> Option<Value> {
+    if !is_recording_file(path) { return None; }
     serde_json::from_reader(fs::File::open(path).ok()?).ok()
 }
 
@@ -262,8 +264,28 @@ impl LiveDuringReplay {
 
 pub fn saved_file(dir: &Path) -> Option<std::path::PathBuf> {
     ["latest.json", "battle.json"].into_iter().map(|name| dir.join(name)).find(|path| {
-        fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        is_recording_file(path)
     })
+}
+
+// Recovered 0.5.x settlements have an explicit timing basis but no space
+// hash. They can provide counters and server duration only. Do not create
+// a synthetic bound clock, or borrow an estimate from another battle.
+fn counters_only(clock: &Value, row: &Value) -> bool {
+    let Some(seconds) = row["timeCostSeconds"].as_f64().filter(|s| *s > 0.0 && s.is_finite())
+        else { return false };
+    if clock["timingBasis"] != "estimated-from-settled-statistics"
+        || clock.get("spaceHash").is_some() || !clock["endObservedAt"].is_null()
+        || clock.get("sessionId").is_some() || clock.get("source").is_some()
+        || clock.get("identityContext").is_some()
+        || clock["npcNo"] != row["npcNo"]
+        || !row["npcNo"].as_i64().is_some_and(|v| v > 0)
+    {
+        return false;
+    }
+    let start = clock["startObservedAt"].as_str().and_then(parse_rfc3339_ms);
+    let end = row["observedAt"].as_str().and_then(parse_rfc3339_ms);
+    start.zip(end).is_some_and(|(a, b)| b - a + 1.0 >= seconds * 1000.0)
 }
 
 // Some saved and exported archives only have a battle document. Its counters
@@ -271,10 +293,14 @@ pub fn saved_file(dir: &Path) -> Option<std::path::PathBuf> {
 fn battle_snapshot(battle: &Value) -> Result<Value> {
     let sid = battle.pointer("/source/sessionId").and_then(Value::as_str)
         .filter(|s| !s.is_empty()).context("missing battle session")?;
-    let clock = EncounterClock::from_record(&battle["clock"], sid).context("invalid battle clock")?;
+    let clock = EncounterClock::from_record(&battle["clock"], sid);
     let mut row = battle.get("statistics").filter(|s| s.is_object())
         .context("missing battle statistics")?.clone();
-    ensure!(clock.npc_no == row.get("npcNo").and_then(Value::as_i64), "battle target mismatch");
+    match &clock {
+        Some(c) => ensure!(c.npc_no == row.get("npcNo").and_then(Value::as_i64), "battle target mismatch"),
+        None => ensure!(battle["status"] == "interrupted" && counters_only(&battle["clock"], &row),
+            "invalid battle clock"),
+    }
     for source in [battle.pointer("/clock/source"), row.get("source")].into_iter().flatten() {
         ensure!(source.get("sessionId").and_then(Value::as_str) == Some(sid), "battle session mismatch");
         if let Some(gd) = source.get("gameData") {
@@ -282,7 +308,7 @@ fn battle_snapshot(battle: &Value) -> Result<Value> {
         }
     }
     if let Some(nested) = row.get("encounterClock") {
-        ensure!(EncounterClock::from_record(nested, sid).is_some_and(|c| clock.matches(&c)),
+        ensure!(EncounterClock::from_record(nested, sid).zip(clock.as_ref()).is_some_and(|(c, b)| b.matches(&c)),
             "battle clock mismatch");
     }
     row["source"] = battle["source"].clone();
@@ -296,6 +322,7 @@ pub fn load_saved_view(bundle: &AppConfigBundle, file: &Path) -> Result<Option<O
 
 fn load_snapshot(bundle: &AppConfigBundle, file: &Path, cancelled: &AtomicBool) -> Result<Option<OverlayEncounterView>> {
     let dir = file.parent().context("missing capture directory")?;
+    ensure!(is_recording_directory(dir) && is_recording_file(file), "记录文件不存在或已移动");
     let mut reader = HistoryReader::new(dir);
     let document: Value = serde_json::from_reader(fs::File::open(file)?)?;
     let is_battle = file.file_name().is_some_and(|name| name == "battle.json");
@@ -383,7 +410,8 @@ pub struct SavedEntry {
 }
 
 pub struct HistoryInfo {
-    pub clock: EncounterClock,
+    pub clock: Option<EncounterClock>,
+    pub start: String,
     pub npc: i64,
     game_data: Option<Value>,
     observed_ms: f64,
@@ -400,11 +428,13 @@ impl HistoryInfo {
 
     fn from_row(row: &Value, attr: &Value) -> Option<Self> {
         let sid = row.pointer("/source/sessionId")?.as_str()?;
-        let clock = EncounterClock::from_record(&row["encounterClock"], sid)?;
+        let raw = &row["encounterClock"];
+        let clock = EncounterClock::from_record(raw, sid);
         let npc = row["npcNo"].as_i64()?;
         let observed_ms = parse_rfc3339_ms(row["observedAt"].as_str()?)?;
-        if npc <= 0 || clock.npc_no != Some(npc)
-            || observed_ms < parse_rfc3339_ms(&clock.start_observed_at)?
+        let start = raw["startObservedAt"].as_str()?.to_string();
+        if npc <= 0 || observed_ms < parse_rfc3339_ms(&start)?
+            || !clock.as_ref().map_or_else(|| counters_only(raw, row), |c| c.npc_no == Some(npc))
         {
             return None;
         }
@@ -418,17 +448,17 @@ impl HistoryInfo {
             }
         }
         if !counters.values().any(|v| v.0 > 0.0) { return None; }
-        let zero_hits = attr["coverage"]["hits"].as_u64() == Some(0)
+        let zero_hits = clock.is_some() && attr["coverage"]["hits"].as_u64() == Some(0)
             && attr["coverage"]["deferredHits"].as_u64() == Some(0)
             && attr["coverage"]["transportGaps"].as_u64() == Some(0)
             && attr["source"]["sessionId"].as_str() == Some(sid)
             && attr["source"].get("gameData") == row["source"].get("gameData")
             && attr["throughObservedAt"] == row["observedAt"]
             && attr["npcNo"] == npc
-            && attr["spaceHash"].as_str() == Some(clock.space_hash.as_str())
-            && attr["encounterAnchor"].as_str() == Some(clock.start_observed_at.as_str());
+            && attr["spaceHash"] == raw["spaceHash"]
+            && attr["encounterAnchor"].as_str() == Some(start.as_str());
         Some(Self {
-            clock, npc, game_data: row["source"].get("gameData").cloned(), observed_ms,
+            clock, start, npc, game_data: row["source"].get("gameData").cloned(), observed_ms,
             time_cost: row["timeCostSeconds"].as_f64(), sequence: row["sequence"].as_u64(),
             counters, zero_hits,
         })
@@ -447,15 +477,16 @@ impl HistoryInfo {
     // the next clock. Require positive evidence of a zero-hit copy. A missing
     // estimate, any new hit or a nonadjacent sequence is not proof.
     fn carried_from(&self, prev: &Self) -> bool {
-        let Some(end) = prev.clock.end_observed_at.as_deref().and_then(parse_rfc3339_ms)
+        let Some((clock, old)) = self.clock.as_ref().zip(prev.clock.as_ref()) else { return false };
+        let Some(end) = old.end_observed_at.as_deref().and_then(parse_rfc3339_ms)
             else { return false };
-        self.zero_hits && self.clock.end_observed_at.is_none()
+        self.zero_hits && clock.end_observed_at.is_none()
             && self.time_cost == Some(0.0) && prev.time_cost.is_some_and(|t| t > 0.0)
             && self.npc == prev.npc && self.game_data == prev.game_data
-            && self.clock.session_id == prev.clock.session_id
-            && self.clock.space_hash == prev.clock.space_hash
+            && clock.session_id == old.session_id
+            && clock.space_hash == old.space_hash
             && self.sequence.zip(prev.sequence).is_some_and(|(new, old)| old.checked_add(1) == Some(new))
-            && parse_rfc3339_ms(&self.clock.start_observed_at).is_some_and(|start| start >= end)
+            && parse_rfc3339_ms(&self.start).is_some_and(|start| start >= end)
             && self.observed_ms >= prev.observed_ms && self.observed_ms <= end + 2500.0
             && self.counters == prev.counters
     }
@@ -465,7 +496,7 @@ pub fn saved_entries(battles: &Path) -> std::io::Result<Vec<SavedEntry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(battles)? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() { continue; }
+        if !is_recording_directory(&entry.path()) { continue; }
         if let Some(file) = saved_file(&entry.path()) {
             entries.push(SavedEntry { info: HistoryInfo::read(&file), file });
         }
@@ -502,6 +533,30 @@ pub fn saved_fights(bundle: &AppConfigBundle, dir: &Path) -> Result<Vec<OverlayE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_explicit_positive_settlements_can_omit_the_space_hash() {
+        let mut b = json!({"status":"interrupted","source":{"sessionId":"s"},
+            "clock":{"timingBasis":"estimated-from-settled-statistics","npcNo":1,"endObservedAt":null,
+                "startObservedAt":"2026-01-01T00:00:00Z"},
+            "statistics":{"observedAt":"2026-01-01T00:00:10Z","npcNo":1,"timeCostSeconds":10,
+                "actors":[{"idHash":"actor","damage":100}]}});
+        let row = battle_snapshot(&b).unwrap();
+        let info = HistoryInfo::from_row(&row, &Value::Null).unwrap();
+        assert!(info.clock.is_none());
+        assert_eq!(info.start, "2026-01-01T00:00:00Z");
+        for (key, value) in [
+            ("/status", json!("active")), ("/statistics/timeCostSeconds", json!(0)),
+            ("/statistics/timeCostSeconds", json!(15)), ("/clock/timingBasis", json!("observed")),
+            ("/clock/npcNo", json!(2)), ("/clock/endObservedAt", json!("2026-01-01T00:00:09Z")),
+        ] {
+            let mut changed = b.clone();
+            *changed.pointer_mut(key).unwrap() = value;
+            assert!(battle_snapshot(&changed).is_err());
+        }
+        b["clock"]["sessionId"] = json!("wrong");
+        assert!(battle_snapshot(&b).is_err());
+    }
 
     #[test]
     fn only_a_confirmed_copy_after_an_ended_battle_is_hidden() {

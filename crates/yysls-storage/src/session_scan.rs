@@ -554,23 +554,22 @@ pub fn requires_schema_repair(capture_dir: &Path, schemas: &SchemaProfilesCatalo
     false
 }
 
+pub fn is_recording_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !crate::yylogs_pkg::is_link(&m))
+}
+
+pub fn is_recording_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !crate::yylogs_pkg::is_link(&m))
+}
+
 pub fn find_battle_capture(original_capture: &Path) -> Option<PathBuf> {
-    if original_capture.join("battles/index.jsonl").is_file() {
-        return Some(original_capture.to_path_buf());
-    }
-    let settled = original_capture.join("statistics-only");
-    if settled.join("battles/index.jsonl").is_file() {
-        return Some(settled);
-    }
-    let recovered = original_capture
-        .parent()
-        .map(|p| p.join("recovered-capture"));
-    if let Some(rec) = recovered {
-        if rec.join("battles/index.jsonl").is_file() {
-            return Some(rec);
-        }
-    }
-    None
+    if !is_recording_directory(original_capture) { return None; }
+    let mut options = vec![original_capture.to_owned(), original_capture.join("statistics-only")];
+    if let Some(dir) = original_capture.parent() { options.push(dir.join("recovered-capture")); }
+    options.into_iter().find(|dir| {
+        is_recording_directory(dir) && is_recording_directory(&dir.join("battles"))
+            && is_recording_file(&dir.join("battles/index.jsonl"))
+    })
 }
 
 pub fn can_recover_statistics_only(original_capture: &Path) -> bool {
@@ -670,7 +669,7 @@ pub fn scan_sessions(root: &Path, schemas: &SchemaProfilesCatalog) -> Vec<Scanne
         let id = entry.file_name().to_string_lossy().into_owned();
         let session_dir = entry.path();
         let original = session_dir.join("capture");
-        if !fs::symlink_metadata(&original).is_ok_and(|m| m.is_dir() && !crate::yylogs_pkg::is_link(&m)) {
+        if !is_recording_directory(&original) {
             continue;
         }
         let indexed = find_battle_capture(&original);

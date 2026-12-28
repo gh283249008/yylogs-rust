@@ -228,6 +228,15 @@ mod tests {
         fs::write(cap.join("completion.json"),r#"{"drainComplete":false,"failed":true}"#).unwrap();
         let session = scan_sessions(&root,&cfg.schema_profiles).pop().unwrap();
         assert!(session.interrupted && session.needs_recovery && session.statistics_only);
+        {
+            let prepared = SessionInput::open(&session, true).unwrap();
+            let views = crate::replay::saved_fights(&cfg, &prepared.path).unwrap();
+            assert_eq!(views.len(), 2);
+            assert_eq!(views[0].total_dps, Some(20.0));
+            assert_eq!(views[1].total_dps, Some(25.0));
+            assert!(views.iter().all(|v| v.attribution_status == "unavailable"
+                && v.qi_damage.is_none() && v.actors.iter().all(|a| a.rdps.is_none())));
+        }
         let input = Input::Session(session);
         let (battles,_) = inspect(&input,&cfg).unwrap();
         assert_eq!(battles.len(),2);

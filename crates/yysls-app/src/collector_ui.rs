@@ -73,6 +73,44 @@ enum DragKind {
     BossMarker { id: String, side: String },
 }
 
+#[derive(Default)]
+struct HistoryMenuCache {
+    entries: Vec<HistoryMenuItem>,
+    pending: Option<Receiver<Vec<HistoryMenuItem>>>,
+    queued: bool,
+    last_scan: Option<std::time::Instant>,
+    last_settled: Option<String>,
+}
+
+impl HistoryMenuCache {
+    fn needs_refresh(&self) -> bool {
+        self.pending.is_none() && self.last_scan.is_none_or(|t| t.elapsed().as_secs() >= 30)
+    }
+
+    // At most one worker and one coalesced refresh. Never display a result
+    // from an older folder selection after a newer request has been queued.
+    fn poll(&mut self) -> bool {
+        let Some(job) = self.pending.as_ref() else { return false };
+        match job.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => self.last_scan = None,
+            Ok(items) if !self.queued => {
+                self.entries = items;
+                self.last_scan = Some(std::time::Instant::now());
+            }
+            Ok(_) => {}
+        }
+        self.pending = None;
+        std::mem::take(&mut self.queued)
+    }
+}
+
+fn trim_history(entries: &mut Vec<(i64, String, PathBuf)>) {
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    entries.dedup_by(|a, b| a.2 == b.2);
+    entries.truncate(20);
+}
+
 struct CollectorAppState {
     bundle: Arc<AppConfigBundle>,
     resources_root: PathBuf,
@@ -87,6 +125,7 @@ struct CollectorAppState {
     bounds_main: WindowBounds,
     bounds_buff: WindowBounds,
     bounds_boss: WindowBounds,
+    history_menu: HistoryMenuCache,
     history_job: Option<crate::replay::HistoryJob>,
     replay: crate::replay::LiveDuringReplay,
     main_state: MainOverlayState,
@@ -334,37 +373,61 @@ impl CollectorAppState {
         .collect()
     }
 
-    fn build_history_menu(&self) -> Vec<HistoryMenuItem> {
-        let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
-        for root in CaptureLocationConfig::load_roots(&self.data_root) {
+    fn request_history_menu(&mut self) {
+        if self.history_menu.pending.is_some() {
+            self.history_menu.queued = true;
+            return;
+        }
+        let (send, receive) = crossbeam_channel::bounded(1);
+        let bundle = Arc::clone(&self.bundle);
+        let data = self.data_root.clone();
+        let resources = self.resources_root.clone();
+        if std::thread::Builder::new().name("tray-records".into()).spawn(move || {
+            let _ = send.send(Self::build_history_menu(&bundle, &data, &resources));
+        }).is_ok() {
+            self.history_menu.pending = Some(receive);
+        }
+    }
+
+    fn build_history_menu(bundle: &AppConfigBundle, data: &Path, resources: &Path) -> Vec<HistoryMenuItem> {
+        use yysls_storage::session_scan::{find_battle_capture, is_recording_directory};
+        let mut entries: Vec<(i64, String, PathBuf)> = Vec::new();
+        for root in CaptureLocationConfig::load_roots(data) {
             let Ok(rd) = fs::read_dir(&root) else { continue };
             for sess in rd.flatten() {
-                let bdir = sess.path().join("capture").join("battles");
+                if !is_recording_directory(&sess.path()) { continue; }
+                let original = sess.path().join("capture");
+                if !is_recording_directory(&original) { continue; }
+                let capture = find_battle_capture(&original).unwrap_or(original);
+                let bdir = capture.join("battles");
+                if !is_recording_directory(&bdir) { continue; }
                 let Ok(battles) = crate::replay::saved_entries(&bdir) else { continue };
                 for entry in battles {
                     let Some(info) = entry.info else { continue };
                     let npc = info.npc;
-                    let boss = info.clock.identity_context.as_ref().and_then(|ctx| {
+                    let boss = info.clock.as_ref().and_then(|c| c.identity_context.as_ref()).and_then(|ctx| {
                         resolve_encounter_display_identity(
-                            &self.bundle.scoped_catalog, &self.bundle.encounter_display_names,
-                            &self.bundle.schema_profiles, ctx, npc, info.manifest(),
+                            &bundle.scoped_catalog, &bundle.encounter_display_names,
+                            &bundle.schema_profiles, ctx, npc, info.manifest(),
                         )
-                    }).map(|d| d.boss_name).unwrap_or_else(|| format!("Boss {npc}"));
-                    let start = info.clock.start_observed_at;
-                    let Some(time) = yysls_storage::session_scan::local_fight_time(&start)
+                    }).map(|d| d.boss_name).unwrap_or_else(|| format!("目标 {npc}"));
+                    let Some(time) = yysls_storage::session_scan::local_fight_time(&info.start)
                         else { continue };
-                    entries.push((start, format!("{time} · {boss}"), entry.file));
+                    let Some(when) = yysls_storage::session_scan::parse_ms(&info.start)
+                        else { continue };
+                    let note = if info.clock.is_none() { " · 仅结算" } else { "" };
+                    entries.push((when as i64, format!("{time} · {boss}{note}"), entry.file));
                 }
+                // Only twenty items can appear. Avoid retaining the entire
+                // history for large archives until the menu is opened.
+                if entries.len() > 40 { trim_history(&mut entries); }
             }
         }
-        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
-        entries.dedup_by(|a, b| a.2 == b.2);
-        let mut out: Vec<HistoryMenuItem> = entries
-            .into_iter()
-            .take(20)
+        trim_history(&mut entries);
+        let mut out: Vec<_> = entries.into_iter()
             .map(|(_, label, file)| HistoryMenuItem { label, file })
             .collect();
-        let sample = self.resources_root.join("sample/latest.json");
+        let sample = resources.join("sample/latest.json");
         if sample.is_file() {
             out.push(HistoryMenuItem {
                 label: "演示：已保存战斗记录".to_string(),
@@ -375,6 +438,7 @@ impl CollectorAppState {
     }
 
     fn poll_history(&mut self) -> Option<Result<()>> {
+        if self.history_menu.poll() { self.request_history_menu(); }
         let result = self.history_job.as_ref()?.poll()?;
         self.history_job = None;
         Some(result.and_then(|view| {
@@ -642,6 +706,12 @@ unsafe extern "system" fn main_overlay_wndproc(
                             dirty_main = true;
                         }
                         CollectorUiEvent::MainView(v) => {
+                            if let Some(done) = v.as_ref().filter(|view| !view.active && !view.retained) {
+                                if app.history_menu.last_settled.as_ref() != Some(&done.encounter_id) {
+                                    app.history_menu.last_settled = Some(done.encounter_id.clone());
+                                    app.request_history_menu();
+                                }
+                            }
                             dirty_main |= app.replay.update(&mut app.main_state, v);
                         }
                         CollectorUiEvent::BuffSnapshot(s) => {
@@ -709,6 +779,13 @@ unsafe extern "system" fn main_overlay_wndproc(
         }
         WM_TRAY_ICON => {
             let evt = (lparam.0 & 0xffff) as u32;
+            if matches!(evt, WM_MOUSEMOVE | WM_RBUTTONUP) {
+                with_app(|app| {
+                    if app.history_menu.poll() || app.history_menu.needs_refresh() {
+                        app.request_history_menu();
+                    }
+                });
+            }
             if evt == WM_LBUTTONDBLCLK {
                 with_app(|app| {
                     let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
@@ -732,7 +809,7 @@ unsafe extern "system" fn main_overlay_wndproc(
                         buff_locked: app.buff_state.locked,
                         boss_hp_visible: IsWindowVisible(app.hwnd_boss).as_bool(),
                         boss_hp_locked: app.boss_state.locked,
-                        history: app.build_history_menu(),
+                        history: app.history_menu.entries.clone(),
                     };
                     Some((tray, menu_state))
                 });
@@ -963,6 +1040,7 @@ unsafe extern "system" fn buff_overlay_wndproc(
                             if let Err(e) = CaptureLocationConfig::save(&app.data_root, &dir) {
                                 return Some(format!("无法保存记录目录：{e}"));
                             }
+                            app.request_history_menu();
                         }
                         None
                     });
@@ -1341,6 +1419,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         bounds_main,
         bounds_buff,
         bounds_boss,
+        history_menu: HistoryMenuCache::default(),
         history_job: None,
         replay: Default::default(),
         main_state: MainOverlayState {
@@ -1370,6 +1449,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         capture_active: false,
     };
 
+    state.request_history_menu();
     state.check_update(false);
     state.redraw_main();
     state.redraw_buff();
@@ -1409,6 +1489,61 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_uses_recovered_counters_and_rotates_only_the_latest_twenty_rows() {
+        let root = std::env::temp_dir().join(format!("yylogs-tray-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let cfg = AppConfigBundle::load(&crate::collector_engine::resolve_resources_root()).unwrap();
+        let battles = root.join("sessions/session/capture/statistics-only/battles");
+        fs::create_dir_all(&battles).unwrap();
+        let mut index = String::new();
+        for sec in 0..45 {
+            let id = format!("statistics-{sec}");
+            let folder = battles.join(&id);
+            fs::create_dir(&folder).unwrap();
+            let battle = serde_json::json!({"id":id, "status":"interrupted","source":{"sessionId":"s"},
+                "clock":{"startObservedAt":format!("2026-01-01T00:00:{sec:02}Z"),
+                    "timingBasis":"estimated-from-settled-statistics","npcNo":1,"endObservedAt":null},
+                "statistics":{"actors":[{"idHash":"actor","damage":100}],
+                    "observedAt":format!("2026-01-01T00:00:{:02}Z",sec+5),
+                    "npcNo":1,"sequence":sec,"timeCostSeconds":5}});
+            fs::write(folder.join("battle.json"), serde_json::to_vec(&battle).unwrap()).unwrap();
+            index.push_str(&format!("{}\n", serde_json::json!({"id":id,"path":id})));
+        }
+        fs::write(battles.join("index.jsonl"), index).unwrap();
+        let entries = CollectorAppState::build_history_menu(&cfg, &root, &root);
+        assert_eq!(entries.len(), 20);
+        assert_eq!(entries[0].file, battles.join("statistics-44/battle.json"));
+        assert_eq!(entries[19].file, battles.join("statistics-25/battle.json"));
+        assert!(entries[0].label.contains("仅结算"));
+        let view = crate::replay::load_saved_view(&cfg, &entries[0].file).unwrap().unwrap();
+        assert_eq!(view.total_dps, Some(20.0));
+        assert_eq!(view.attribution_status, "unavailable");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tray_scan_never_blocks_or_publishes_a_superseded_directory() {
+        let mut menu = HistoryMenuCache::default();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        menu.pending = Some(rx);
+        assert!(!menu.needs_refresh());
+        assert!(!menu.poll());
+        let rows = vec![HistoryMenuItem { label:"saved".into(), file:PathBuf::from("saved") }];
+        tx.send(rows.clone()).unwrap();
+        menu.queued = true;
+        assert!(menu.poll());
+        assert!(menu.entries.is_empty());
+        assert!(menu.pending.is_none() && !menu.queued);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        menu.pending = Some(rx);
+        tx.send(rows).unwrap();
+        assert!(!menu.poll());
+        assert_eq!(menu.entries[0].label, "saved");
+        assert!(!menu.needs_refresh());
+    }
 
     #[test]
     fn stale_geometry_fits_smaller_and_left_hand_monitors() {
