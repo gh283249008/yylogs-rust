@@ -628,10 +628,10 @@ unsafe extern "system" fn home_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let r = pixel(b.area, ui.scale);
                     let _ =
                         frame.paint_cached(dis.hDC, r.left, r.top, r.right - r.left, r.bottom - r.top);
-                    if dis.itemState.contains(ODS_SELECTED) {
+                    if dis.itemState.0 & ODS_SELECTED.0 != 0 {
                         FrameRect(dis.hDC, &dis.rcItem, ui.gdi.br_header);
                     }
-                    if dis.itemState.contains(ODS_FOCUS) {
+                    if dis.itemState.0 & ODS_FOCUS.0 != 0 {
                         let mut f = dis.rcItem;
                         f.left += 3;
                         f.top += 3;
