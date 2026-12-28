@@ -3,9 +3,10 @@
 
 use anyhow::{bail, Result};
 use std::collections::HashMap;
+use std::sync::Arc;
 use yysls_config::rdps_policy::{ActiveBaselineProfile, RdpsRuleBundle};
 
-use crate::hit_credit::{simple_hit_credit, CreditEntry, HitCreditInput};
+use crate::hit_credit::{hit_credit_in_school, CreditEntry, HitCreditInput};
 use crate::kungfu::EncounterSchool;
 use crate::personal_buffs::{ActiveBuffEffect, ActorAttributes, PersonalBuffEngine};
 
@@ -14,9 +15,9 @@ pub struct StatJumpSnapshot {
     pub target_state_known: bool,
     pub game_data_manifest_sha: Option<Option<String>>,
     pub schema_preset: Option<u32>,
-    pub effects: Vec<ActiveBuffEffect>,
+    pub effects: Vec<Arc<ActiveBuffEffect>>,
     pub revisions: HashMap<String, u64>,
-    pub attributes: HashMap<String, ActorAttributes>,
+    pub attributes: HashMap<String, Arc<ActorAttributes>>,
     pub weak: HashMap<String, Option<bool>>,
 }
 
@@ -117,7 +118,8 @@ pub fn gap_windows<'a>(
         residual = next;
     }
 
-    windows.into_iter().filter(|w| w.missing > 0.01).collect()
+    windows.retain(|w| w.missing > 0.01);
+    windows
 }
 
 #[derive(Debug, Clone)]
@@ -130,23 +132,24 @@ pub struct ReconstructedGapResult {
     pub buff_snapshot_at_ms: f64,
 }
 
-fn effect_sig(effects: &[ActiveBuffEffect], src: &str, tgt: Option<&str>) -> Vec<String> {
-    let mut v: Vec<String> = effects
+type EffectSignature<'a> = (&'a str, Option<&'a str>, i64, Option<&'a str>, Option<i64>, Option<i64>);
+
+fn effect_sig<'a>(
+    effects: &'a [Arc<ActiveBuffEffect>], src: &str, tgt: Option<&str>,
+) -> Vec<EffectSignature<'a>> {
+    let mut v: Vec<_> = effects
         .iter()
         .filter(|b| b.target_actor_hash == src || tgt == Some(b.target_actor_hash.as_str()))
-        .map(|b| {
-            format!(
-                "{}:{:?}:{}:{:?}:{:?}:{:?}",
-                b.target_actor_hash,
-                b.buff_instance_hash,
-                b.buff_no,
-                b.source_actor_hash,
-                b.charge_level,
-                b.level
-            )
-        })
+        .map(|b| (
+            b.target_actor_hash.as_str(),
+            b.buff_instance_hash.as_deref(),
+            b.buff_no,
+            b.source_actor_hash.as_deref(),
+            b.charge_level,
+            b.level,
+        ))
         .collect();
-    v.sort();
+    v.sort_unstable();
     v
 }
 
@@ -159,7 +162,7 @@ pub fn reconstruct_gap_jump(
     target_actor_hash: Option<&str>,
     missing_amount: f64,
     window: &GapWindow<'_>,
-    encounter_school: Option<EncounterSchool>,
+    encounter_school: Option<&EncounterSchool>,
 ) -> Result<ReconstructedGapResult> {
     let Some(jump) = window.jump else {
         bail!("missing_statistic_jump_snapshot");
@@ -167,7 +170,7 @@ pub fn reconstruct_gap_jump(
     if !missing_amount.is_finite() || missing_amount <= 0.0 {
         bail!("invalid_gap_missing_amount");
     }
-    let relevant: Vec<ActiveBuffEffect> = jump
+    let relevant: Vec<_> = jump
         .effects
         .iter()
         .filter(|b| {
@@ -178,16 +181,13 @@ pub fn reconstruct_gap_jump(
         .collect();
 
     let buff_changed_in_interval = if let Some(prev) = window.previous_jump {
-        let mut holders = vec![source_actor_hash];
-        if let Some(t) = target_actor_hash {
-            holders.push(t);
-        }
-        let rev_changed = holders.iter().any(|h| {
-            jump.revisions.get(*h).copied().unwrap_or(0)
-                != prev.revisions.get(*h).copied().unwrap_or(0)
-        });
-        rev_changed
-            || effect_sig(&jump.effects, source_actor_hash, target_actor_hash)
+        let rev_changed = |h: &str| {
+            jump.revisions.get(h).copied().unwrap_or(0)
+                != prev.revisions.get(h).copied().unwrap_or(0)
+        };
+        rev_changed(source_actor_hash)
+            || target_actor_hash.is_some_and(rev_changed)
+            || effect_sig(&relevant, source_actor_hash, target_actor_hash)
                 != effect_sig(&prev.effects, source_actor_hash, target_actor_hash)
     } else {
         false
@@ -222,7 +222,7 @@ pub fn reconstruct_gap_jump(
         conditional_damage_eligible: None,
         raw_calcpoint_id: None,
         raw_skill_id: None,
-        encounter_school,
+        encounter_school: None,
         schema_preset: jump.schema_preset,
         damage_flags: None,
         observed_at: None,
@@ -230,7 +230,7 @@ pub fn reconstruct_gap_jump(
         sequence: None,
     };
 
-    let res = simple_hit_credit(bundle, baseline_profile, personal_engine, &input)?;
+    let res = hit_credit_in_school(bundle, baseline_profile, personal_engine, &input, encounter_school)?;
     let mut issues = res.issues;
     if buff_changed_in_interval {
         issues.push("buff_changed_in_statistic_interval".into());

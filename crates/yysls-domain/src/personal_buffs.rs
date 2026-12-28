@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use yysls_config::client_build::GameDataProfilesConfig;
 
 use crate::kungfu::EncounterSchool;
@@ -96,7 +97,7 @@ impl PersonalBaselineTotals {
 }
 
 pub struct PersonalBuffEngine {
-    data: JsonValue,
+    data: Arc<JsonValue>,
     context_ids: HashSet<i64>,
     absence_ids: HashSet<i64>,
     own_absence_ids: HashSet<i64>,
@@ -107,7 +108,8 @@ pub struct PersonalBuffEngine {
 }
 
 impl PersonalBuffEngine {
-    pub fn from_raw(data: JsonValue) -> Self {
+    pub fn from_raw(data: impl Into<Arc<JsonValue>>) -> Self {
+        let data = data.into();
         // Some v49 states are read by the shared damage pools, not by
         // personal rule conditions. The legacy table has no explicit list.
         let mut context_ids: HashSet<i64> = data.get("contextIds")
@@ -331,7 +333,7 @@ impl PersonalBuffEngine {
         c: &JsonValue,
         raw_calcpoint_id: Option<i64>,
         raw_skill_id: Option<i64>,
-        effects: &[ActiveBuffEffect],
+        effects: &[Arc<ActiveBuffEffect>],
         source_actor_hash: &str,
         target_actor_hash: Option<&str>,
         target_attrs: &ActorAttributes,
@@ -577,25 +579,22 @@ impl PersonalBuffEngine {
         // Absence and presence buff checks
         if let Some(arr) = c.get("sourceOwnBuffsAbsent").and_then(|v| v.as_array()) {
             for bno in arr.iter().filter_map(|v| v.as_i64()) {
-                let relevant: Vec<&ActiveBuffEffect> = effects
-                    .iter()
-                    .filter(|e| e.target_actor_hash == source_actor_hash && e.buff_no == bno)
-                    .collect();
-                let res = if relevant
-                    .iter()
-                    .any(|e| e.source_actor_hash.as_deref() == Some(source_actor_hash))
-                {
-                    Some(false)
-                } else if relevant.iter().any(|e| e.source_actor_hash.is_none()) {
+                let mut unknown = false;
+                for e in effects.iter().filter(|e| {
+                    e.target_actor_hash == source_actor_hash && e.buff_no == bno
+                }) {
+                    if e.source_actor_hash.as_deref() == Some(source_actor_hash) {
+                        return Some(false);
+                    }
+                    unknown |= e.source_actor_hash.is_none();
+                }
+                let res = if unknown {
                     None
                 } else if source_attrs.absent_own_personal_buffs.contains(&bno) {
                     Some(true)
                 } else {
                     None
                 };
-                if res == Some(false) {
-                    return Some(false);
-                }
                 results.push(res);
             }
         }
@@ -727,7 +726,7 @@ impl PersonalBuffEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn observed_personal_baseline(
         &self,
-        effects: &[ActiveBuffEffect],
+        effects: &[Arc<ActiveBuffEffect>],
         excluded_baseline_buff_nos: &HashSet<i64>,
         source_actor_hash: &str,
         target_actor_hash: Option<&str>,
@@ -761,6 +760,7 @@ impl PersonalBuffEngine {
         let mut groups: BTreeMap<String, (f64, JsonValue)> = BTreeMap::new();
         let profile = self.schema_profile(schema_preset);
         let rules_obj = self.data.get("rules").and_then(|v| v.as_object());
+        let empty_condition = json!({});
 
         for e in effects {
             let bno_str = e.buff_no.to_string();
@@ -845,19 +845,15 @@ impl PersonalBuffEngine {
                 continue;
             };
 
-            let parts_vec: Vec<&JsonValue> = if let Some(arr) =
-                rule.get("components").and_then(|v| v.as_array())
-            {
-                arr.iter().collect()
-            } else {
-                vec![rule]
-            };
+            let parts = rule.get("components").and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(rule));
             let has_components = rule.get("components").is_some();
 
-            for (idx, part) in parts_vec.into_iter().enumerate() {
-                let cond = part.get("condition").cloned().unwrap_or_else(|| json!({}));
+            for (idx, part) in parts.iter().enumerate() {
+                let cond = part.get("condition").unwrap_or(&empty_condition);
                 let eligible = self.matches_condition(
-                    &cond,
+                    cond,
                     raw_calcpoint_id,
                     raw_skill_id,
                     effects,
@@ -1041,4 +1037,13 @@ mod tests {
         assert!(engine.has_absence_rule(19));
         assert!(!PersonalBuffEngine::from_raw(serde_json::json!({})).has_context_rule(11));
     }
+}
+
+#[test]
+fn personal_rule_sources_are_shared_across_replays() {
+    let raw = Arc::new(serde_json::json!({"contextIds": [11]}));
+    let a = PersonalBuffEngine::from_raw(raw.clone());
+    let b = PersonalBuffEngine::from_raw(raw.clone());
+    assert!(Arc::ptr_eq(&a.data, &b.data));
+    assert!(a.has_context_rule(11) && b.has_context_rule(11));
 }

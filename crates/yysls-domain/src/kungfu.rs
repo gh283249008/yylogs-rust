@@ -48,23 +48,16 @@ pub fn resolve_kungfu_channel(
     raw_calcpoint_id: Option<i64>,
     current_kungfu: Option<i64>,
 ) -> ResolvedKungfuChannel {
-    let mut candidates: Vec<&Vec<i64>> = Vec::new();
-    if let Some(sid) = valid_id(raw_skill_id) {
-        if let Some(entry) = cfg.by_skill.get(&sid.to_string()) {
-            candidates.push(&entry.kungfu_ids);
-        }
-    }
-    if let Some(cid) = valid_id(raw_calcpoint_id) {
-        if let Some(entry) = cfg.by_calcpoint.get(&cid.to_string()) {
-            candidates.push(&entry.kungfu_ids);
-        }
-    }
+    let candidates = [
+        valid_id(raw_skill_id).and_then(|id| cfg.by_skill.get(&id.to_string())),
+        valid_id(raw_calcpoint_id).and_then(|id| cfg.by_calcpoint.get(&id.to_string())),
+    ];
 
-    if !candidates.is_empty() {
+    if candidates.iter().any(Option::is_some) {
         let mut seen = HashSet::new();
         let mut ids: Vec<i64> = Vec::new();
-        for c in &candidates {
-            for &id in *c {
+        for c in candidates.iter().flatten() {
+            for &id in &c.kungfu_ids {
                 if !cfg.placeholder_kungfu_ids.contains(&id) && seen.insert(id) {
                     ids.push(id);
                 }
@@ -82,7 +75,7 @@ pub fn resolve_kungfu_channel(
                     let common: Vec<i64> = ids
                         .iter()
                         .copied()
-                        .filter(|id| candidates.iter().all(|c| c.contains(id)))
+                        .filter(|id| candidates.iter().flatten().all(|c| c.kungfu_ids.contains(id)))
                         .collect();
                     if common.len() == 1 {
                         ids = vec![common[0]];
@@ -113,25 +106,14 @@ pub fn resolve_kungfu_channel(
             }
         }
 
-        let mut channels = HashSet::new();
-        let mut first_row = None;
-        let mut all_valid = !ids.is_empty();
-        for &id in &ids {
-            if let Some(r) = cfg.by_kungfu.get(&id.to_string()) {
-                if is_valid_channel(&r.channel) {
-                    channels.insert(r.channel.as_str());
-                    if first_row.is_none() {
-                        first_row = Some(r);
-                    }
-                } else {
-                    all_valid = false;
-                }
-            } else {
-                all_valid = false;
-            }
-        }
-        if all_valid && channels.len() == 1 {
-            let r = first_row.unwrap();
+        // A usable channel requires every candidate to resolve to the same
+        // valid channel. Keep the first row for its attribute name.
+        let mut rows = ids.iter().map(|id| cfg.by_kungfu.get(&id.to_string()));
+        let first = rows.next().flatten().filter(|r| {
+            is_valid_channel(&r.channel)
+                && rows.all(|row| row.is_some_and(|other| other.channel == r.channel))
+        });
+        if let Some(r) = first {
             return ResolvedKungfuChannel {
                 channel: Some(r.channel.clone()),
                 attribute_name: Some(r.attribute_name.clone()),
@@ -191,15 +173,13 @@ pub fn resolve_encounter_school(
         current_kungfu,
     );
     ch.channel.as_ref()?;
-    let mut liupai_ids = HashSet::new();
-    for &id in &ch.kungfu_ids {
-        let lp = cfg.by_kungfu.get(&id.to_string())?.liupai_id;
-        liupai_ids.insert(lp);
+    let (first, rest) = ch.kungfu_ids.split_first()?;
+    let lp_id = cfg.by_kungfu.get(&first.to_string())?.liupai_id;
+    for id in rest {
+        if cfg.by_kungfu.get(&id.to_string())?.liupai_id != lp_id {
+            return None;
+        }
     }
-    if liupai_ids.len() != 1 {
-        return None;
-    }
-    let lp_id = *liupai_ids.iter().next().unwrap();
     let entry = cfg.by_liupai.get(&lp_id.to_string())?;
     Some(EncounterSchool {
         liupai_id: entry.liupai_id,

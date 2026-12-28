@@ -3,9 +3,10 @@
 //! - `missing_target_bonus` (迷津 conditional bonus when target lacks specific buff)
 //! - `collect_typed` & `typed_pool` (泉威 / 浮梁一夜 channel-weighted SCALE pool)
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 use yysls_config::rdps_policy::{DamageCompositionRow, RdpsBuffRule, RdpsSimplePolicy};
 
 use crate::kungfu::EncounterSchool;
@@ -27,12 +28,15 @@ pub fn normalize_chain(
     normalized_effects(effects, target, policy, issues).into_owned()
 }
 
-pub(crate) fn normalized_effects<'a>(
-    effects: &'a [ActiveBuffEffect],
+pub(crate) fn normalized_effects<'a, E>(
+    effects: &'a [E],
     target: Option<&str>,
     policy: &RdpsSimplePolicy,
     issues: &mut Vec<String>,
-) -> Cow<'a, [ActiveBuffEffect]> {
+) -> Cow<'a, [E]>
+where
+    E: Borrow<ActiveBuffEffect> + From<ActiveBuffEffect> + Clone,
+{
     let Some(ref decisions) = policy.attribution_decisions else {
         return Cow::Borrowed(effects);
     };
@@ -44,15 +48,16 @@ pub(crate) fn normalized_effects<'a>(
     let is_relevant = |e: &ActiveBuffEffect| {
         e.target_actor_hash == tgt && (e.buff_no == upgraded || e.buff_no == regular)
     };
-    if !effects.iter().any(|e| e.buff_no == upgraded && is_relevant(e)) {
+    let borrowed = effects.iter().map(<E as Borrow<ActiveBuffEffect>>::borrow);
+    if !borrowed.clone().any(|e| e.buff_no == upgraded && is_relevant(e)) {
         return Cow::Borrowed(effects);
     }
 
-    let members: Vec<&ActiveBuffEffect> = effects.iter().filter(|e| is_relevant(e)).collect();
+    let members: Vec<&ActiveBuffEffect> = borrowed.filter(|e| is_relevant(e)).collect();
     let chain: Vec<&ActiveBuffEffect> = members.iter().copied().filter(|e| e.buff_no == upgraded).collect();
-    let mut others: Vec<ActiveBuffEffect> = effects
+    let mut others: Vec<E> = effects
         .iter()
-        .filter(|e| !is_relevant(e))
+        .filter(|&e| !is_relevant(e.borrow()))
         .cloned()
         .collect();
 
@@ -109,13 +114,13 @@ pub(crate) fn normalized_effects<'a>(
     merged.ambiguous_stack_owner = false;
     merged.source_actor_hash = Some(parts_val[0].0.clone());
     merged.stack_parts = Some(parts_val);
-    others.push(merged);
+    others.push(merged.into());
     Cow::Owned(others)
 }
 
 pub fn missing_target_bonus(
     rule: &RdpsBuffRule,
-    effects: &[ActiveBuffEffect],
+    effects: &[Arc<ActiveBuffEffect>],
     target: Option<&str>,
     target_state_known: bool,
     issues: &mut Vec<String>,
@@ -159,18 +164,20 @@ pub fn collect_typed(
     personal_buffs: &PersonalBuffEngine,
     raw_calcpoint_id: Option<i64>,
     schema_preset: Option<u32>,
-    effects: &[ActiveBuffEffect],
+    effects: &[Arc<ActiveBuffEffect>],
     source_actor_hash: &str,
     issues: &mut Vec<String>,
     observed_personal: &mut PersonalBaselineTotals,
 ) {
     let mut rate = rule.rate.unwrap_or(0.0);
     if let Some(ref tags) = rule.tags {
-        let states: Vec<Option<bool>> = tags
-            .iter()
-            .map(|&tag| personal_buffs.calcpoint_has_tag(raw_calcpoint_id, tag, schema_preset))
-            .collect();
-        if states.contains(&Some(true)) {
+        let mut unknown = false;
+        let matched = tags.iter().any(|&tag| {
+            let state = personal_buffs.calcpoint_has_tag(raw_calcpoint_id, tag, schema_preset);
+            unknown |= state.is_none();
+            state == Some(true)
+        });
+        if matched {
             rate += rule.tag_rate.unwrap_or(0.0);
             if let Some(att_buff) = rule.attacker_buff {
                 if effects
@@ -193,7 +200,7 @@ pub fn collect_typed(
                     }));
                 }
             }
-        } else if states.contains(&None) {
+        } else if unknown {
             issues.push(format!("typed_damage_tag_unknown:{buff_no}"));
         }
     }
@@ -209,11 +216,11 @@ pub fn collect_typed(
 /// Helper used by `SimpleRdpsStream` (v49) when ingesting buffs to link `幻鸣` -> `幻鸣·固` stack chains.
 #[allow(clippy::too_many_arguments)]
 pub fn link_stacks_v49(
-    buffs: &mut BTreeMap<String, ActiveBuffEffect>,
-    just_removed: &mut Option<(f64, Option<u64>, ActiveBuffEffect)>,
+    buffs: &mut BTreeMap<String, Arc<ActiveBuffEffect>>,
+    just_removed: &mut Option<(f64, Option<u64>, Arc<ActiveBuffEffect>)>,
     regular_id: i64,
     next: &mut ActiveBuffEffect,
-    prior: Option<&ActiveBuffEffect>,
+    prior: Option<&Arc<ActiveBuffEffect>>,
     rule: Option<&RdpsBuffRule>,
     t: f64,
     close_interval: &mut dyn FnMut(&str, f64),
@@ -230,10 +237,10 @@ pub fn link_stacks_v49(
 
     let same = prior.filter(|p| is_active(p) && (p.buff_no == next.buff_no || (upgraded && is_base(p))));
     let incoming = next.source_actor_hash.clone();
-    let mut before: Option<ActiveBuffEffect> = same.cloned();
+    let mut before = same.cloned();
 
     if upgraded {
-        let mut linked: Vec<ActiveBuffEffect> = Vec::new();
+        let mut linked = Vec::new();
         let mut to_remove_keys: Vec<String> = Vec::new();
         for (k, b) in buffs.iter() {
             if is_active(b) && is_base(b) {

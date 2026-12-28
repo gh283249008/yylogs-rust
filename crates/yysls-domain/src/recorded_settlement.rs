@@ -127,7 +127,7 @@ impl Check<'_> {
         let prev = reconstruct_gap_jump(
             self.bundle, self.baseline, self.engine, &gap.source_actor_hash,
             gap.target_actor_hash.as_deref(), gap.missing, raw,
-            self.snapshot.encounter_schools.get(&gap.source_actor_hash).cloned(),
+            self.snapshot.encounter_schools.get(&gap.source_actor_hash),
         ).ok()?;
         close(prev.gain, gap.gain).then_some(prev)
     }
@@ -264,7 +264,7 @@ impl Plan {
         self.rejected.push(json!({"key":group.key, "reason":reason}));
     }
 
-    pub fn apply(mut self, mut snapshot: AttributionEstimateSnapshot, p: &RecordedDamagePolicy)
+    pub fn apply(mut self, mut out: AttributionEstimateSnapshot, p: &RecordedDamagePolicy)
         -> AttributionEstimateSnapshot
     {
         let mut replaced = Vec::new();
@@ -273,7 +273,8 @@ impl Plan {
         for change in &self.changes {
             *counts.entry(change.index).or_insert(0usize) += 1;
         }
-        let mut out = snapshot.clone();
+        // A rejected or empty plan does not need a second copy of every gap.
+        let mut original = None;
         for change in self.changes {
             if counts[&change.index] != 1 || !valid_credits(&out, &change.old.credit)
                 || !valid_credits(&out, &change.credits)
@@ -282,6 +283,7 @@ impl Plan {
                 self.rejected.push(json!({"key":change.key, "reason":"conflicting-gap-or-provider"}));
                 continue;
             }
+            original.get_or_insert_with(|| out.clone());
             account(&mut out, &change.old.credit, -change.fraction);
             account(&mut out, &change.credits, 1.0);
             let new_gain = gain(&change.credits);
@@ -292,6 +294,7 @@ impl Plan {
             replaced.push(change.proof);
         }
         for whole in self.whole {
+            original.get_or_insert_with(|| out.clone());
             account(&mut out, &whole.prior, -1.0);
             account(&mut out, &whole.credits, 1.0);
             out.reconstructed_gain += gain(&whole.credits) - gain(&whole.prior);
@@ -313,6 +316,7 @@ impl Plan {
             || !given.is_finite() || !taken.is_finite()
             || (given - taken).abs() > 1e-7 * given.max(taken).max(1.0)
         {
+            let mut snapshot = original.unwrap_or(out);
             snapshot.reasons.push("recorded_replacement_not_conserved".into());
             return snapshot;
         }

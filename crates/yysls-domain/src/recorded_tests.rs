@@ -76,7 +76,7 @@ impl Fixture {
         let raw = HitCreditInput {
             game_data_manifest_sha: None, target_state_known: true, amount: 100.0,
             source_actor_hash: "dealer".into(), target_actor_hash: Some("target".into()), effects: vec![],
-            target_attributes: ActorAttributes::default(), source_attributes: ActorAttributes::default(),
+            target_attributes: ActorAttributes::default().into(), source_attributes: ActorAttributes::default().into(),
             source_absent_buffs: vec![], current_kungfu: None, target_weak: Some(false),
             personal_damage_bonus: Some(0.0), conditional_damage_eligible: Some(true),
             raw_calcpoint_id: Some(42), raw_skill_id: Some(1), encounter_school: None,

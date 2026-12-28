@@ -5,6 +5,8 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use yysls_config::client_build::GameDataProfilesConfig;
 use yysls_config::rdps_policy::{ActiveBaselineProfile, RdpsBuffRule, RdpsRuleBundle};
 
 use crate::effects::{
@@ -22,9 +24,9 @@ pub struct HitCreditInput {
     pub amount: f64,
     pub source_actor_hash: String,
     pub target_actor_hash: Option<String>,
-    pub effects: Vec<ActiveBuffEffect>,
-    pub target_attributes: ActorAttributes,
-    pub source_attributes: ActorAttributes,
+    pub effects: Vec<Arc<ActiveBuffEffect>>,
+    pub target_attributes: Arc<ActorAttributes>,
+    pub source_attributes: Arc<ActorAttributes>,
     pub source_absent_buffs: Vec<i64>,
     pub current_kungfu: Option<i64>,
     pub target_weak: Option<bool>,
@@ -106,11 +108,12 @@ pub struct HitCreditResult {
     pub pools: Vec<PoolAllocationSummary>,
 }
 
-struct ActiveChosen {
-    effect: ActiveBuffEffect,
-    rule: RdpsBuffRule,
+struct ActiveChosen<'a> {
+    effect: &'a ActiveBuffEffect,
+    rule: &'a RdpsBuffRule,
+    defense_per_stack: Option<f64>,
     stacks: i64,
-    provider_id: Option<String>,
+    provider_id: Option<&'a str>,
 }
 
 struct PoolEntry {
@@ -132,25 +135,24 @@ struct CalcPool {
     entries: Vec<PoolEntry>,
 }
 
-fn resolve_rule_for_game_data(
-    bundle: &RdpsRuleBundle,
-    base_rule: &RdpsBuffRule,
-    buff_no: i64,
+// Defense is the only versioned field. The outer None means the profile
+// cannot be resolved. A resolved rule may have no defense component.
+fn resolve_defense_per_stack(
+    profiles: &GameDataProfilesConfig,
+    base: Option<f64>,
+    buff_id: &str,
     game_data_manifest_sha: Option<Option<&str>>,
-) -> Option<RdpsBuffRule> {
-    let bno_str = buff_no.to_string();
-    if !bundle.game_data_profiles.versioned_rule_ids.contains(&bno_str) {
-        return Some(base_rule.clone());
+) -> Option<Option<f64>> {
+    if !profiles.versioned_rule_ids.iter().any(|id| id == buff_id) {
+        return Some(base);
     }
     let Some(manifest_opt) = game_data_manifest_sha else {
-        return Some(base_rule.clone());
+        return Some(base);
     };
     let hash = manifest_opt?;
-    let prof = bundle.game_data_profiles.profiles.get(hash)?;
-    let ov = prof.rule_overrides.get(&bno_str)?;
-    let mut merged = base_rule.clone();
-    merged.defense_per_stack = Some(ov.defense_per_stack);
-    Some(merged)
+    let prof = profiles.profiles.get(hash)?;
+    let ov = prof.rule_overrides.get(buff_id)?;
+    Some(Some(ov.defense_per_stack))
 }
 
 pub fn simple_hit_credit(
@@ -193,20 +195,18 @@ pub(crate) fn hit_credit_in_school(
         std::borrow::Cow::Borrowed(input.effects.as_slice())
     };
 
-    let fixed_school: Option<EncounterSchool> = if bundle
+    let fixed_school = if bundle
         .policy
         .fixed_encounter_school
         .as_ref()
         .is_some_and(|f| f.enabled)
     {
-        encounter_school
-            .filter(|s| s.basis == "fixed-encounter-school")
-            .cloned()
+        encounter_school.filter(|s| s.basis == "fixed-encounter-school")
     } else {
         None
     };
 
-    let school = fixed_school.clone().or_else(|| {
+    let fallback_school = if fixed_school.is_none() {
         resolve_encounter_school(
             &bundle.kungfu_channels,
             bundle.is_current_v49,
@@ -214,28 +214,32 @@ pub(crate) fn hit_credit_in_school(
             input.raw_calcpoint_id,
             input.current_kungfu,
         )
-    });
-    let composition = school
+    } else {
+        None
+    };
+    let school = fixed_school.or(fallback_school.as_ref());
+    let liupai_key = school.map(|s| s.liupai_id.to_string());
+    let composition = liupai_key
         .as_ref()
-        .and_then(|s| bundle.damage_composition.by_liupai.get(&s.liupai_id.to_string()));
-    let attack_weight = school
+        .and_then(|id| bundle.damage_composition.by_liupai.get(id));
+    let attack_weight = liupai_key
         .as_ref()
-        .and_then(|s| bundle.attack_weights.by_liupai.get(&s.liupai_id.to_string()));
+        .and_then(|id| bundle.attack_weights.by_liupai.get(id));
 
     // 1. Choose strongest active effect per rule family
-    struct ChosenSlot {
+    struct ChosenSlot<'a> {
         score: f64,
-        item: ActiveChosen,
+        item: ActiveChosen<'a>,
         ambiguous: bool,
     }
-    let mut chosen: BTreeMap<String, ChosenSlot> = BTreeMap::new();
+    let mut chosen: BTreeMap<&str, ChosenSlot<'_>> = BTreeMap::new();
 
     for eff in effects.iter() {
         let bno_str = eff.buff_no.to_string();
-        let Some(base_rule) = bundle.policy.rules.get(&bno_str) else {
+        let Some(rule) = bundle.policy.rules.get(&bno_str) else {
             continue;
         };
-        let expected_holder = if base_rule.holder == "source" {
+        let expected_holder = if rule.holder == "source" {
             Some(input.source_actor_hash.as_str())
         } else {
             input.target_actor_hash.as_deref()
@@ -243,7 +247,9 @@ pub(crate) fn hit_credit_in_school(
         if expected_holder != Some(eff.target_actor_hash.as_str()) {
             continue;
         }
-        let Some(rule) = resolve_rule_for_game_data(bundle, base_rule, eff.buff_no, gd_ref) else {
+        let Some(defense_per_stack) = resolve_defense_per_stack(
+            &bundle.game_data_profiles, rule.defense_per_stack, &bno_str, gd_ref,
+        ) else {
             issues.push(format!("game_data_version_unknown:{}", eff.buff_no));
             continue;
         };
@@ -284,25 +290,26 @@ pub(crate) fn hit_credit_in_school(
         }
         let provider_id = rule
             .credit_provider_id
-            .clone()
-            .or_else(|| eff.source_actor_hash.clone());
+            .as_deref()
+            .or(eff.source_actor_hash.as_deref());
         let mag = rule
             .rate
             .or_else(|| rule.resistance_per_stack.map(|r| r * stacks as f64))
-            .or_else(|| rule.defense_per_stack.map(|d| d * stacks as f64))
+            .or_else(|| defense_per_stack.map(|d| d * stacks as f64))
             .unwrap_or(0.0);
         let score = (rule.priority.unwrap_or(0) as f64) * 100.0 + mag;
 
         let item = ActiveChosen {
-            effect: eff.clone(),
-            rule: rule.clone(),
+            effect: eff,
+            rule,
+            defense_per_stack,
             stacks,
-            provider_id: provider_id.clone(),
+            provider_id,
         };
-        match chosen.get_mut(&rule.family) {
+        match chosen.get_mut(rule.family.as_str()) {
             None => {
                 chosen.insert(
-                    rule.family.clone(),
+                    rule.family.as_str(),
                     ChosenSlot {
                         score,
                         item,
@@ -326,13 +333,13 @@ pub(crate) fn hit_credit_in_school(
 
     if let Some(att) = chosen.get("attack") {
         if att.item.rule.provider_only.unwrap_or(false)
-            && att.item.provider_id.as_deref() != Some(input.source_actor_hash.as_str())
+            && att.item.provider_id != Some(input.source_actor_hash.as_str())
         {
             issues.push("source_only_attack_variant".into());
         }
     }
 
-    let mut active: Vec<ActiveChosen> = Vec::new();
+    let mut active = Vec::with_capacity(chosen.len());
     for slot in chosen.into_values() {
         if slot.ambiguous {
             issues.push(format!("ambiguous_provider:{}", slot.item.rule.family));
@@ -343,7 +350,7 @@ pub(crate) fn hit_credit_in_school(
             continue;
         }
         if slot.item.rule.provider_only.unwrap_or(false)
-            && slot.item.provider_id.as_deref() != Some(input.source_actor_hash.as_str())
+            && slot.item.provider_id != Some(input.source_actor_hash.as_str())
         {
             issues.push(format!("provider_only:{}", slot.item.effect.buff_no));
             continue;
@@ -379,7 +386,7 @@ pub(crate) fn hit_credit_in_school(
         &input.source_attributes,
         input.target_weak,
         input.current_kungfu,
-        fixed_school.as_ref(),
+        fixed_school,
         &input.source_absent_buffs,
         &bundle.game_data_profiles,
         gd_ref,
@@ -388,7 +395,7 @@ pub(crate) fn hit_credit_in_school(
         input.raw_skill_id,
         input.damage_flags,
     );
-    issues.extend(observed_personal.issues.iter().cloned());
+    issues.append(&mut observed_personal.issues);
 
     let personal_damage_bonus = match input.personal_damage_bonus {
         Some(v) => v,
@@ -485,8 +492,8 @@ pub(crate) fn hit_credit_in_school(
     };
 
     for e in &active {
-        let r = &e.rule;
-        let provider_id = e.provider_id.as_deref().unwrap();
+        let r = e.rule;
+        let provider_id = e.provider_id.unwrap();
         if bundle.is_current_v49 && r.pool.as_deref() == Some("typedDamage") {
             collect_typed(
                 &mut typed_list,
@@ -525,7 +532,7 @@ pub(crate) fn hit_credit_in_school(
                 if let Some(dot_cond) = r.dot_conditional_rate_per_stack {
                     let matches = if let Some(ck) = input.current_kungfu {
                         Some(r.kungfu.as_ref().is_some_and(|ks| ks.contains(&ck)))
-                    } else if let Some(ref fs) = fixed_school {
+                    } else if let Some(fs) = fixed_school {
                         Some(
                             r.conditional_school_ids
                                 .as_ref()
@@ -556,7 +563,7 @@ pub(crate) fn hit_credit_in_school(
         if let Some(cond_rate) = r.conditional_rate {
             let matches = if let Some(ck) = input.current_kungfu {
                 Some(r.kungfu.as_ref().is_some_and(|ks| ks.contains(&ck)))
-            } else if let Some(ref fs) = fixed_school {
+            } else if let Some(fs) = fixed_school {
                 Some(
                     r.conditional_school_ids
                         .as_ref()
@@ -621,7 +628,7 @@ pub(crate) fn hit_credit_in_school(
             });
         }
         if let Some(ref ap) = r.attribute_penetration {
-            if let Some(ref sc) = school {
+            if let Some(sc) = school {
                 if sc.channel == ap.channel {
                     attribute_resistance.push(PoolItem {
                         provider_id: provider_id.to_string(),
@@ -712,7 +719,7 @@ pub(crate) fn hit_credit_in_school(
                 });
             }
         }
-        if let Some(dps) = r.defense_per_stack {
+        if let Some(dps) = e.defense_per_stack {
             defense.push(PoolItem {
                 provider_id: provider_id.to_string(),
                 buff_no: e.effect.buff_no,
@@ -772,7 +779,7 @@ pub(crate) fn hit_credit_in_school(
                 &observed_personal.typed_damage,
                 self_typed,
                 external_sum,
-                school.as_ref(),
+                school,
                 composition,
                 &mut issues,
             ) {
@@ -888,7 +895,7 @@ pub(crate) fn hit_credit_in_school(
         .collect();
     let attack_rate: f64 = external_attack.iter().map(|x| x.reduction).sum();
     if attack_rate > 0.0 {
-        if let (Some(aw), Some(sc)) = (attack_weight, school.as_ref()) {
+        if let (Some(aw), Some(sc)) = (attack_weight, school) {
             let self_att: f64 = attack_pool
                 .iter()
                 .filter(|x| x.provider_id == input.source_actor_hash)
@@ -1087,10 +1094,10 @@ pub(crate) fn hit_credit_in_school(
         if !prop_ext.is_empty() {
             if composition.is_none() {
                 issues.push("penetration_school_composition_unknown".into());
-            } else if school.as_ref().is_none_or(|s| s.channel.is_empty()) {
+            } else if school.is_none_or(|s| s.channel.is_empty()) {
                 issues.push("juren_school_channel_unknown".into());
             } else {
-                let ch = school.as_ref().unwrap().channel.as_str();
+                let ch = school.unwrap().channel.as_str();
                 match input
                     .target_attributes
                     .attribute_resistance_with_effects
@@ -1161,17 +1168,8 @@ pub(crate) fn hit_credit_in_school(
     };
 
     let mut pool_credits: Vec<f64> = Vec::with_capacity(pools.len());
-    for (idx, p) in pools.iter_mut().enumerate() {
-        let w = if p.id == "attack" {
-            p.credit_weight_override.unwrap_or(1.0)
-        } else if p.id == "resistance" {
-            composition.map(|c| c.physical).unwrap_or(1.0)
-        } else if p.id == "attribute-resistance" {
-            composition.map(|c| c.attribute).unwrap_or(1.0)
-        } else {
-            1.0
-        };
-        let _ = idx;
+    for p in &pools {
+        let w = pool_weight(p);
         let base_c = if log_gain != 0.0 {
             unweighted_gain * p.log_gain / log_gain * w
         } else {
@@ -1181,17 +1179,16 @@ pub(crate) fn hit_credit_in_school(
     }
 
     // Per-channel attack pool override
-    let all_logs: Vec<f64> = pools.iter().map(|p| p.log_gain).collect();
-    for (idx, p) in pools.iter_mut().enumerate() {
-        if p.id == "attack" {
-            let other_log_gain: f64 = all_logs
+    for idx in 0..pools.len() {
+        if pools[idx].id == "attack" {
+            let other_log_gain: f64 = pools
                 .iter()
                 .enumerate()
                 .filter(|&(j, _)| j != idx)
-                .map(|(_, &lg)| lg)
+                .map(|(_, p)| p.log_gain)
                 .sum();
             let mut channel_total = 0.0f64;
-            if let Some(ref mut comps) = p.components {
+            if let Some(ref mut comps) = pools[idx].components {
                 for c in comps.values_mut() {
                     let total_lg = other_log_gain + c.log_gain;
                     c.other_log_gain = other_log_gain;
@@ -1210,19 +1207,19 @@ pub(crate) fn hit_credit_in_school(
     }
 
     let gain: f64 = pool_credits.iter().sum();
-    let mut credit: Vec<CreditEntry> = Vec::new();
+    let mut credit = Vec::with_capacity(pools.iter().map(|p| p.entries.len()).sum());
     let mut pool_summaries: Vec<PoolAllocationSummary> = Vec::with_capacity(pools.len());
 
-    for (idx, p) in pools.iter().enumerate() {
+    for (idx, p) in pools.into_iter().enumerate() {
         let pc = pool_credits[idx];
-        let w = pool_weight(p);
-        for e in &p.entries {
+        let w = pool_weight(&p);
+        for e in p.entries {
             credit.push(CreditEntry {
-                provider_id: e.provider_id.clone(),
-                beneficiary_id: e.beneficiary_id.clone(),
-                rule_id: e.rule_id.clone(),
-                effect_id: e.effect_id.clone(),
-                name: e.name.clone(),
+                provider_id: e.provider_id,
+                beneficiary_id: e.beneficiary_id,
+                rule_id: e.rule_id,
+                effect_id: e.effect_id,
+                name: e.name,
                 pool_id: p.id.clone(),
                 weight: e.weight,
                 credited_damage: pc * e.weight,
@@ -1231,7 +1228,7 @@ pub(crate) fn hit_credit_in_school(
             });
         }
         pool_summaries.push(PoolAllocationSummary {
-            id: p.id.clone(),
+            id: p.id,
             baseline: p.baseline,
             external_sum: p.external_sum,
             effective_multiplier: p.log_gain.exp(),
@@ -1243,7 +1240,7 @@ pub(crate) fn hit_credit_in_school(
                 0.0
             },
             credited_damage: pc,
-            components: p.components.clone(),
+            components: p.components,
         });
     }
 
@@ -1261,18 +1258,17 @@ pub(crate) fn hit_credit_in_school(
     }
 
     // Deduplicate issues preserving order
-    let mut seen_issues = HashSet::new();
-    let dedup_issues: Vec<String> = issues
-        .into_iter()
-        .filter(|s| seen_issues.insert(s.clone()))
-        .collect();
+    if issues.len() > 1 {
+        let mut seen_issues = HashSet::new();
+        issues.retain(|s| seen_issues.insert(s.clone()));
+    }
 
     Ok(HitCreditResult {
         status: "estimated".into(),
         gain,
         unweighted_gain,
         credit,
-        issues: dedup_issues,
+        issues,
         personal_baseline_known,
         personal_damage_bonus,
         observed_personal_entries_count: observed_personal.entries.len(),
@@ -1298,4 +1294,27 @@ pub fn format_hit_estimate_json(
         "model": model,
         "policySha256": policy_sha256
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defense_override_distinguishes_missing_marker_unknown_profile_and_no_component() {
+        let profiles: GameDataProfilesConfig = serde_json::from_value(json!({
+            "schemaVersion":1, "legacyWithoutMarker":"old", "versionedRuleIds":["7", "8"],
+            "profiles":{"new":{"id":"fixture","ruleOverrides":{"7":{"defensePerStack":2.5}}}}
+        })).unwrap();
+        let resolve = |id: &str, marker: Option<Option<&str>>| {
+            resolve_defense_per_stack(&profiles, Some(1.5), id, marker)
+        };
+        assert_eq!(resolve("7", None), Some(Some(1.5)));
+        assert_eq!(resolve("7", Some(None)), None);
+        assert_eq!(resolve("7", Some(Some("unknown"))), None);
+        assert_eq!(resolve("7", Some(Some("new"))), Some(Some(2.5)));
+        assert_eq!(resolve("8", Some(Some("new"))), None);
+        assert_eq!(resolve("9", Some(None)), Some(Some(1.5)));
+        assert_eq!(resolve_defense_per_stack(&profiles, None, "9", Some(None)), Some(None));
+    }
 }

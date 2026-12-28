@@ -1,6 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::path::Path;
 
 use crate::client_build::GameDataProfilesConfig;
@@ -518,7 +519,7 @@ pub struct RdpsDisplayConfig {
 pub struct RdpsRuleBundle {
     pub is_current_v49: bool,
     pub policy: RdpsSimplePolicy,
-    pub personal_buffs_raw: serde_json::Value,
+    pub personal_buffs_raw: Arc<serde_json::Value>,
     pub personal_buffs_sha256: String,
     pub kungfu_channels: KungfuAttributeChannelsConfig,
     pub damage_composition: DamageCompositionConfig,
@@ -578,7 +579,7 @@ impl RdpsRuleBundle {
         Ok(Self {
             is_current_v49: false,
             policy,
-            personal_buffs_raw,
+            personal_buffs_raw: Arc::new(personal_buffs_raw),
             personal_buffs_sha256: pb_sha,
             kungfu_channels,
             damage_composition,
@@ -645,7 +646,7 @@ impl RdpsRuleBundle {
         Ok(Self {
             is_current_v49: true,
             policy,
-            personal_buffs_raw,
+            personal_buffs_raw: Arc::new(personal_buffs_raw),
             personal_buffs_sha256: pb_sha,
             kungfu_channels,
             damage_composition,
