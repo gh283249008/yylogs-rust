@@ -230,7 +230,7 @@ pub fn shell_open_path_or_url(target: &str) {
     }
 }
 
-pub fn shell_restart_elevated(exe: &Path, args: &str) {
+pub fn shell_restart_elevated(exe: &Path, args: &str) -> bool {
     let op = to_wide("runas");
     let f = to_wide(&exe.to_string_lossy());
     let p = to_wide(args);
@@ -246,7 +246,7 @@ pub fn shell_restart_elevated(exe: &Path, args: &str) {
             },
             PCWSTR::null(),
             SW_SHOWNORMAL,
-        );
+        ).0 as isize > 32
     }
 }
 

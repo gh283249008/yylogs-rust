@@ -165,6 +165,7 @@ impl LiveDuringReplay {
 
     pub fn update(&mut self, state: &mut MainOverlayState, view: Option<OverlayEncounterView>) -> bool {
         if state.mode == "live" {
+            if state.view == view { return false; }
             state.view = view;
             true
         } else {
@@ -307,6 +308,11 @@ mod tests {
         let mut state = MainOverlayState::default();
         let mut live = saved.clone();
         live.encounter_id = "live".into();
+        assert!(!cache.update(&mut state, None));
+        assert!(cache.update(&mut state, Some(live.clone())));
+        // A repeated heartbeat does not cause another Direct2D paint.
+        for _ in 0..500 { assert!(!cache.update(&mut state, Some(live.clone()))); }
+        live.actors[0].name = "新名字".into();
         assert!(cache.update(&mut state, Some(live.clone())));
         cache.select(&mut state, saved.clone());
         cache.select(&mut state, saved.clone());

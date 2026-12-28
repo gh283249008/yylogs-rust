@@ -13,7 +13,7 @@ use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECT
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PeekMessageW, PostQuitMessage,
+    GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, PeekMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage,
     BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT,
     EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, LBS_HASSTRINGS,
@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LB_RESETCONTENT, LB_SETCURSEL,
     LB_SETITEMHEIGHT, MSG, PM_REMOVE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE,
     WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM,
     WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -991,10 +991,6 @@ unsafe extern "system" fn settings_wndproc(
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            return LRESULT(0);
-        }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1271,14 +1267,17 @@ pub fn open_buff_settings_dialog(
         let _ = UpdateWindow(hwnd);
 
         let mut msg = MSG::default();
-        while windows::Win32::UI::WindowsAndMessaging::GetMessageW(
-            &mut msg,
-            HWND::default(),
-            0,
-            0,
-        )
-        .as_bool()
-        {
+        // Closing this dialog must not post a process-wide quit. If the owner
+        // quits (e.g. the existing Exit hotkey), relay it to the outer pump.
+        while IsWindow(hwnd).as_bool() {
+            let next = windows::Win32::UI::WindowsAndMessaging::GetMessageW(
+                &mut msg, HWND::default(), 0, 0,
+            );
+            if next.0 <= 0 {
+                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(if next.0 == 0 { msg.wParam.0 as i32 } else { 1 });
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

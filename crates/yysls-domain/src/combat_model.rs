@@ -99,7 +99,7 @@ impl CombatEncounter {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayActorRow {
     pub id: String,
@@ -121,7 +121,7 @@ pub struct OverlayActorRow {
     pub coverage_label: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayEncounterView {
     pub encounter_id: String,

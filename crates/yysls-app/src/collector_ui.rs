@@ -1,11 +1,12 @@
 use std::cell::RefCell;
 use std::fs;
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use crossbeam_channel::{unbounded, Receiver};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use serde_json::Value;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -90,9 +91,11 @@ struct CollectorAppState {
     selection: Arc<Mutex<Vec<MonitorSelectionItem>>>,
     manual_subject: Arc<Mutex<Option<String>>>,
     subjects: Vec<(String, String)>,
-    tray: Option<TrayHost>,
+    tray: Option<Rc<TrayHost>>,
     rx: Receiver<CollectorUiEvent>,
-    rx_update: Receiver<UpdateState>,
+    tx_update: Sender<Result<UpdateState, String>>,
+    rx_update: Receiver<Result<UpdateState, String>>,
+    checking: UpdateCheck,
     update_state: Option<UpdateState>,
     stop_flag: Arc<AtomicBool>,
     drag: Option<DragKind>,
@@ -103,7 +106,66 @@ thread_local! {
     static APP: RefCell<Option<CollectorAppState>> = const { RefCell::new(None) };
 }
 
+// Win32 callbacks can run recursively in TrackPopupMenu, message boxes and
+// control notifications. Never unwind through a window procedure.
+fn with_app<R: Default>(f: impl FnOnce(&mut CollectorAppState) -> R) -> R {
+    APP.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else { return R::default() };
+        guard.as_mut().map(f).unwrap_or_default()
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UpdateCheck { Idle, Background, Requested }
+
+impl UpdateCheck {
+    fn request(&mut self, manual: bool) -> bool {
+        let start = *self == Self::Idle;
+        if manual {
+            *self = Self::Requested;
+        } else if start {
+            *self = Self::Background;
+        }
+        start
+    }
+
+    fn finish(&mut self) -> bool {
+        std::mem::replace(self, Self::Idle) == Self::Requested
+    }
+}
+
 impl CollectorAppState {
+    fn check_update(&mut self, manual: bool) {
+        if !self.checking.request(manual) { return; }
+        let product = self.resources_root.parent().unwrap_or(&self.resources_root).to_path_buf();
+        let data = self.data_root.clone();
+        let channel = self.bundle.update_channel.clone();
+        let tx = self.tx_update.clone();
+        let stop = Arc::clone(&self.stop_flag);
+        if let Err(e) = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+            if !manual { std::thread::sleep(std::time::Duration::from_millis(3500)); }
+            if stop.load(Ordering::Relaxed) { return; }
+            let ctx = InstallContext::resolve(product, data);
+            let status = check_and_stage_update(&ctx, APP_VERSION, &channel).map_err(|e| e.to_string());
+            let _ = tx.send(status);
+        }) {
+            let _ = self.tx_update.send(Err(e.to_string()));
+        }
+    }
+
+    fn poll_update(&mut self) -> Option<Result<UpdateState, String>> {
+        let result = self.rx_update.try_recv().ok()?;
+        if let Ok(st) = &result {
+            if st.status == "ready" {
+                if let (Some(tray), Some(version)) = (&self.tray, &st.target_version) {
+                    tray.set_tooltip(&format!("燕云 Logs · 新版 v{version} 已就绪"));
+                }
+            }
+            self.update_state = Some(st.clone());
+        }
+        self.checking.finish().then_some(result)
+    }
+
     fn redraw_main(&mut self) {
         if render_main_overlay(
             &self.d2d,
@@ -363,162 +425,135 @@ impl CollectorAppState {
         self.redraw_boss();
     }
 
-    fn handle_tray_action(&mut self, action: TrayAction) {
-        match action {
-            TrayAction::ShowMain => unsafe {
-                let _ = ShowWindow(self.hwnd_main, SW_SHOWNOACTIVATE);
-                self.redraw_main();
-            },
-            TrayAction::ToggleMainLock => self.toggle_main_lock(),
-            TrayAction::ToggleBuffWindow => unsafe {
-                if IsWindowVisible(self.hwnd_buff).as_bool() {
-                    let _ = ShowWindow(self.hwnd_buff, SW_HIDE);
-                } else {
-                    let _ = ShowWindow(self.hwnd_buff, SW_SHOWNOACTIVATE);
-                    self.redraw_buff();
+    fn status_text(&self) -> String {
+        let up_note = self
+            .update_state
+            .as_ref()
+            .filter(|u| u.status == "ready")
+            .and_then(|u| u.target_version.as_ref())
+            .map(|v| format!("（新版本 v{v} 已下载就绪）"))
+            .unwrap_or_default();
+        format!(
+            "{}\n版本 v{}（纯原生 Rust）{}\n{}\n记录目录：{}\nrDPS 为简化估算。未知个人增益和未支持条件不会冒充完整归因。",
+            self.main_state.service_message,
+            APP_VERSION,
+            up_note,
+            self.main_state.service_detail,
+            resolve_capture_root(&self.data_root).display()
+        )
+    }
+}
+
+// All blocking menus, prompts and shell calls run after releasing APP.
+fn confirm_restart(hwnd: HWND, detail: &str) {
+    if !msg_confirm(hwnd, "重启完成更新", detail) { return; }
+    let result = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .args(["--wait-pid", &std::process::id().to_string()]).spawn()
+    });
+    if let Err(e) = result {
+        msg_warn(hwnd, "重启失败", &e.to_string());
+        return;
+    }
+    with_app(|app| app.stop_flag.store(true, Ordering::SeqCst));
+    unsafe { PostQuitMessage(0) };
+}
+
+fn restart_after_confirmation(stop: &AtomicBool) {
+    let args = format!("--wait-pid {}", std::process::id());
+    if std::env::current_exe().is_ok_and(|exe| shell_restart_elevated(&exe, &args)) {
+        stop.store(true, Ordering::SeqCst);
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
+fn handle_tray_action(hwnd: HWND, action: TrayAction) {
+    let Some((data_root, stop_flag)) = with_app(|app| Some((
+        app.data_root.clone(), Arc::clone(&app.stop_flag),
+    ))) else { return };
+    match action {
+        TrayAction::OpenFolder => {
+            let dir = resolve_capture_root(&data_root);
+            let _ = fs::create_dir_all(&dir);
+            shell_open_path_or_url(&dir.to_string_lossy());
+        }
+        TrayAction::StatusAndVersion => {
+            let detail = with_app(|app| app.status_text());
+            msg_info(hwnd, "燕云 Logs", &detail);
+        }
+        TrayAction::CheckUpdate => with_app(|app| app.check_update(true)),
+        TrayAction::ApplyUpdate => confirm_restart(
+            hwnd, "增量更新已完成 Ed25519 签名与完整性校验。是否立即保存并重启生效？",
+        ),
+        TrayAction::CheckRuntime => {
+            let env = check_capture_environment();
+            if env.npcap_present && env.device_count > 0 {
+                msg_info(hwnd, "采集环境检查", &env.detail);
+            } else if env.npcap_present && env.needs_elevation {
+                if msg_confirm(
+                    hwnd,
+                    "采集需要管理员权限",
+                    &format!("{}\n\n是否立即以管理员权限重新启动？", env.detail),
+                ) {
+                    restart_after_confirmation(&stop_flag);
                 }
-            },
-            TrayAction::ToggleBuffLock => self.toggle_buff_lock(),
-            TrayAction::ToggleBossHpWindow => unsafe {
-                if IsWindowVisible(self.hwnd_boss).as_bool() {
-                    let _ = ShowWindow(self.hwnd_boss, SW_HIDE);
-                } else {
-                    let _ = ShowWindow(self.hwnd_boss, SW_SHOWNOACTIVATE);
-                    self.redraw_boss();
-                }
-            },
-            TrayAction::ToggleBossHpLock => self.toggle_boss_lock(),
-            TrayAction::LiveCapture => {
-                self.replay.resume(&mut self.main_state);
-                self.redraw_main();
-            }
-            TrayAction::SelectHistory(file) => self.load_saved_latest_file(&file),
-            TrayAction::OpenFolder => {
-                let dir = resolve_capture_root(&self.data_root);
-                let _ = fs::create_dir_all(&dir);
-                shell_open_path_or_url(&dir.to_string_lossy());
-            }
-            TrayAction::StatusAndVersion => {
-                let up_note = self
-                    .update_state
-                    .as_ref()
-                    .filter(|u| u.status == "ready")
-                    .and_then(|u| u.target_version.as_ref())
-                    .map(|v| format!("（新版本 v{v} 已下载就绪）"))
-                    .unwrap_or_default();
-                let detail = format!(
-                    "{}\n版本 v{}（纯原生 Rust）{}\n{}\n记录目录：{}\nrDPS 为简化估算。未知个人增益和未支持条件不会冒充完整归因。",
-                    self.main_state.service_message,
-                    APP_VERSION,
-                    up_note,
-                    self.main_state.service_detail,
-                    resolve_capture_root(&self.data_root).display()
-                );
-                msg_info(self.hwnd_main, "燕云 Logs", &detail);
-            }
-            TrayAction::CheckUpdate => {
-                let product_dir = self
-                    .resources_root
-                    .parent()
-                    .unwrap_or(&self.resources_root)
-                    .to_path_buf();
-                let ctx = InstallContext::resolve(product_dir, self.data_root.clone());
-                match check_and_stage_update(&ctx, APP_VERSION, &self.bundle.update_channel) {
-                    Ok(st) if st.status == "ready" => {
-                        let ver = st.target_version.clone().unwrap_or_default();
-                        self.update_state = Some(st);
-                        if msg_confirm(
-                            self.hwnd_main,
-                            "重启完成更新",
-                            &format!("新版本 v{ver} 已下载并验签完成，是否立即重启生效？"),
-                        ) {
-                            self.stop_flag.store(true, Ordering::SeqCst);
-                            if let Ok(exe) = std::env::current_exe() {
-                                let _ = std::process::Command::new(exe)
-                                    .args(["--wait-pid", &std::process::id().to_string()])
-                                    .spawn();
-                            }
-                            unsafe { PostQuitMessage(0) };
-                        }
-                    }
-                    Ok(_) => {
-                        msg_info(
-                            self.hwnd_main,
-                            "检查更新",
-                            &format!("当前已是最新版本（v{APP_VERSION}）。"),
-                        );
+            } else if msg_confirm(
+                hwnd,
+                "首次使用：安装 Npcap 采集驱动",
+                "程序将从 Npcap 官网下载安装程序并验证数字签名。安装完成后重新启动采集器即可。\n\n是否立即下载官方安装器？",
+            ) {
+                match download_and_verify_npcap_installer(&data_root) {
+                    Ok(installer) => {
+                        shell_open_path_or_url(&installer.to_string_lossy());
                     }
                     Err(e) => {
-                        msg_warn(
-                            self.hwnd_main,
-                            "检查更新未完成",
-                            &format!("暂时无法连接更新服务：\n{e}"),
+                        msg_error(
+                            hwnd,
+                            "下载驱动失败",
+                            &format!("{e}\n\n请手动访问 https://npcap.com/#download 安装。"),
                         );
                     }
                 }
             }
-            TrayAction::ApplyUpdate => {
-                if msg_confirm(
-                    self.hwnd_main,
-                    "重启完成更新",
-                    "增量更新已完成 Ed25519 签名与完整性校验。是否立即保存并重启生效？",
-                ) {
-                    self.stop_flag.store(true, Ordering::SeqCst);
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe)
-                            .args(["--wait-pid", &std::process::id().to_string()])
-                            .spawn();
-                    }
-                    unsafe { PostQuitMessage(0) };
-                }
-            }
-            TrayAction::CheckRuntime => {
-                let env = check_capture_environment();
-                if env.npcap_present && env.device_count > 0 {
-                    msg_info(self.hwnd_main, "采集环境检查", &env.detail);
-                } else if env.npcap_present && env.needs_elevation {
-                    if msg_confirm(
-                        self.hwnd_main,
-                        "采集需要管理员权限",
-                        &format!("{}\n\n是否立即以管理员权限重新启动？", env.detail),
-                    ) {
-                        if let Ok(exe) = std::env::current_exe() {
-                            shell_restart_elevated(&exe, "");
-                        }
-                        self.stop_flag.store(true, Ordering::SeqCst);
-                        unsafe { PostQuitMessage(0) };
-                    }
-                } else if msg_confirm(
-                    self.hwnd_main,
-                    "首次使用：安装 Npcap 采集驱动",
-                    "程序将从 Npcap 官网下载安装程序并验证数字签名。安装完成后重新启动采集器即可。\n\n是否立即下载官方安装器？",
-                ) {
-                    match download_and_verify_npcap_installer(&self.data_root) {
-                        Ok(installer) => {
-                            shell_open_path_or_url(&installer.to_string_lossy());
-                        }
-                        Err(e) => {
-                            msg_error(
-                                self.hwnd_main,
-                                "下载驱动失败",
-                                &format!("{e}\n\n请手动访问 https://npcap.com/#download 安装。"),
-                            );
-                        }
-                    }
-                }
-            }
-            TrayAction::RestartElevated => {
-                if let Ok(exe) = std::env::current_exe() {
-                    shell_restart_elevated(&exe, "");
-                }
-                self.stop_flag.store(true, Ordering::SeqCst);
-                unsafe { PostQuitMessage(0) };
-            }
-            TrayAction::Quit => {
-                self.stop_flag.store(true, Ordering::SeqCst);
-                unsafe { PostQuitMessage(0) };
-            }
         }
+        TrayAction::RestartElevated => {
+            restart_after_confirmation(&stop_flag);
+        }
+        other => with_app(|app| match other {
+            TrayAction::ShowMain => unsafe {
+                let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
+                app.redraw_main();
+            },
+            TrayAction::ToggleMainLock => app.toggle_main_lock(),
+            TrayAction::ToggleBuffWindow => unsafe {
+                if IsWindowVisible(app.hwnd_buff).as_bool() {
+                    let _ = ShowWindow(app.hwnd_buff, SW_HIDE);
+                } else {
+                    let _ = ShowWindow(app.hwnd_buff, SW_SHOWNOACTIVATE);
+                    app.redraw_buff();
+                }
+            },
+            TrayAction::ToggleBuffLock => app.toggle_buff_lock(),
+            TrayAction::ToggleBossHpWindow => unsafe {
+                if IsWindowVisible(app.hwnd_boss).as_bool() {
+                    let _ = ShowWindow(app.hwnd_boss, SW_HIDE);
+                } else {
+                    let _ = ShowWindow(app.hwnd_boss, SW_SHOWNOACTIVATE);
+                    app.redraw_boss();
+                }
+            },
+            TrayAction::ToggleBossHpLock => app.toggle_boss_lock(),
+            TrayAction::LiveCapture => {
+                app.replay.resume(&mut app.main_state);
+                app.redraw_main();
+            }
+            TrayAction::SelectHistory(file) => app.load_saved_latest_file(&file),
+            TrayAction::Quit => {
+                app.stop_flag.store(true, Ordering::SeqCst);
+                unsafe { PostQuitMessage(0) };
+            }
+            _ => {}
+        }),
     }
 }
 
@@ -530,88 +565,92 @@ unsafe extern "system" fn main_overlay_wndproc(
 ) -> LRESULT {
     match msg {
         WM_TIMER if wparam.0 == TIMER_UI_POLL => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let mut dirty_main = false;
-                    let mut dirty_buff = false;
-                    let mut dirty_boss = false;
-                    while let Ok(ev) = app.rx.try_recv() {
-                        match ev {
-                            CollectorUiEvent::Status {
-                                message,
-                                detail,
-                                capture_active,
-                                ..
-                            } => {
-                                app.capture_active = capture_active;
-                                app.main_state.service_message = message.clone();
-                                app.main_state.service_detail = detail;
-                                if let Some(ref tray) = app.tray {
-                                    tray.set_tooltip(&format!("燕云 Logs · {message}"));
-                                }
-                                dirty_main = true;
+            let requested = with_app(|app| {
+                let mut dirty_main = false;
+                let mut dirty_buff = false;
+                let mut dirty_boss = false;
+                while let Ok(ev) = app.rx.try_recv() {
+                    match ev {
+                        CollectorUiEvent::Status {
+                            message,
+                            detail,
+                            capture_active,
+                            ..
+                        } => {
+                            if app.capture_active == capture_active
+                                && app.main_state.service_message == message
+                                && app.main_state.service_detail == detail
+                            { continue; }
+                            app.capture_active = capture_active;
+                            app.main_state.service_message = message.clone();
+                            app.main_state.service_detail = detail;
+                            if let Some(ref tray) = app.tray {
+                                tray.set_tooltip(&format!("燕云 Logs · {message}"));
                             }
-                            CollectorUiEvent::MainView(v) => {
-                                dirty_main |= app.replay.update(&mut app.main_state, v);
-                            }
-                            CollectorUiEvent::BuffSnapshot(s) => {
+                            dirty_main = true;
+                        }
+                        CollectorUiEvent::MainView(v) => {
+                            dirty_main |= app.replay.update(&mut app.main_state, v);
+                        }
+                        CollectorUiEvent::BuffSnapshot(s) => {
+                            if app.buff_state.snapshot != s {
                                 app.buff_state.snapshot = s;
                                 dirty_buff = true;
                             }
-                            CollectorUiEvent::BossHpSnapshot(s) => {
+                        }
+                        CollectorUiEvent::BossHpSnapshot(s) => {
+                            if app.boss_state.snapshot != s {
                                 app.boss_state.snapshot = s;
                                 dirty_boss = true;
                             }
-                            CollectorUiEvent::SubjectsUpdated(subs) => {
-                                app.subjects = subs;
-                            }
                         }
-                    }
-                    while let Ok(up) = app.rx_update.try_recv() {
-                        if up.status == "ready" {
-                            if let Some(ref tray) = app.tray {
-                                if let Some(ref v) = up.target_version {
-                                    tray.set_tooltip(&format!(
-                                        "燕云 Logs · 新版 v{v} 已就绪"
-                                    ));
-                                }
-                            }
-                            app.update_state = Some(up);
+                        CollectorUiEvent::SubjectsUpdated(subs) => {
+                            app.subjects = subs;
                         }
-                    }
-                    if dirty_main {
-                        app.redraw_main();
-                    }
-                    if dirty_buff {
-                        app.redraw_buff();
-                    }
-                    if dirty_boss {
-                        app.redraw_boss();
                     }
                 }
+                if dirty_main && IsWindowVisible(app.hwnd_main).as_bool() {
+                    app.redraw_main();
+                }
+                if dirty_buff && IsWindowVisible(app.hwnd_buff).as_bool() {
+                    app.redraw_buff();
+                }
+                if dirty_boss && IsWindowVisible(app.hwnd_boss).as_bool() {
+                    app.redraw_boss();
+                }
+                app.poll_update()
             });
+            if let Some(result) = requested {
+                match result {
+                    Ok(st) if st.status == "ready" => confirm_restart(
+                        hwnd,
+                        &format!("新版本 v{} 已下载并验签完成，是否立即重启生效？",
+                            st.target_version.unwrap_or_default()),
+                    ),
+                    Ok(_) => msg_info(hwnd, "检查更新", &format!("当前已是最新版本（v{APP_VERSION}）。")),
+                    Err(e) => msg_warn(hwnd, "检查更新未完成", &e),
+                }
+            }
             return LRESULT(0);
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    match id {
-                        HOTKEY_TOGGLE_LOCK => app.toggle_main_lock(),
-                        HOTKEY_TOGGLE_SHOW => {
-                            if IsWindowVisible(app.hwnd_main).as_bool() {
-                                let _ = ShowWindow(app.hwnd_main, SW_HIDE);
-                            } else {
-                                let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
-                                app.redraw_main();
-                            }
+            with_app(|app| {
+                match id {
+                    HOTKEY_TOGGLE_LOCK => app.toggle_main_lock(),
+                    HOTKEY_TOGGLE_SHOW => {
+                        if IsWindowVisible(app.hwnd_main).as_bool() {
+                            let _ = ShowWindow(app.hwnd_main, SW_HIDE);
+                        } else {
+                            let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
+                            app.redraw_main();
                         }
-                        HOTKEY_QUIT => {
-                            app.stop_flag.store(true, Ordering::SeqCst);
-                            PostQuitMessage(0);
-                        }
-                        _ => {}
                     }
+                    HOTKEY_QUIT => {
+                        app.stop_flag.store(true, Ordering::SeqCst);
+                        PostQuitMessage(0);
+                    }
+                    _ => {}
                 }
             });
             return LRESULT(0);
@@ -619,17 +658,13 @@ unsafe extern "system" fn main_overlay_wndproc(
         WM_TRAY_ICON => {
             let evt = (lparam.0 & 0xffff) as u32;
             if evt == WM_LBUTTONDBLCLK {
-                APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
-                        app.redraw_main();
-                    }
+                with_app(|app| {
+                    let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
+                    app.redraw_main();
                 });
             } else if evt == WM_RBUTTONUP {
-                let action = APP.with(|cell| {
-                    let guard = cell.borrow();
-                    let app = guard.as_ref()?;
-                    let tray = app.tray.as_ref()?;
+                let menu = with_app(|app| {
+                    let tray = Rc::clone(app.tray.as_ref()?);
                     let menu_state = TrayMenuState {
                         update_ready_version: app
                             .update_state
@@ -647,66 +682,60 @@ unsafe extern "system" fn main_overlay_wndproc(
                         boss_hp_locked: app.boss_state.locked,
                         history: app.build_history_menu(),
                     };
-                    tray.popup_menu(&menu_state)
+                    Some((tray, menu_state))
                 });
-                if let Some(act) = action {
-                    APP.with(|cell| {
-                        if let Some(app) = cell.borrow_mut().as_mut() {
-                            app.handle_tray_action(act);
-                        }
-                    });
+                if let Some(act) = menu.and_then(|(tray, menu)| tray.popup_menu(&menu)) {
+                    handle_tray_action(hwnd, act);
                 }
             }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let hit = hit_test_main_overlay(
-                        x,
-                        y,
-                        app.bounds_main.width,
-                        app.bounds_main.height,
-                        app.main_state.locked,
-                        app.main_state.tab,
-                    );
-                    match hit {
-                        MainOverlayHit::TabDamage => {
-                            app.main_state.tab = MainOverlayTab::Damage;
-                            app.main_state.scroll_offset = 0;
-                            app.redraw_main();
-                        }
-                        MainOverlayHit::TabQi => {
-                            app.main_state.tab = MainOverlayTab::Qi;
-                            app.main_state.scroll_offset = 0;
-                            app.redraw_main();
-                        }
-                        MainOverlayHit::ToggleLock => app.toggle_main_lock(),
-                        MainOverlayHit::HideWindow => {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        }
-                        MainOverlayHit::ToggleGiven => app.toggle_show_given(),
-                        MainOverlayHit::ToggleTaken => app.toggle_show_taken(),
-                        MainOverlayHit::ResizeBottomRight => {
+            with_app(|app| {
+                let hit = hit_test_main_overlay(
+                    x,
+                    y,
+                    app.bounds_main.width,
+                    app.bounds_main.height,
+                    app.main_state.locked,
+                    app.main_state.tab,
+                );
+                match hit {
+                    MainOverlayHit::TabDamage => {
+                        app.main_state.tab = MainOverlayTab::Damage;
+                        app.main_state.scroll_offset = 0;
+                        app.redraw_main();
+                    }
+                    MainOverlayHit::TabQi => {
+                        app.main_state.tab = MainOverlayTab::Qi;
+                        app.main_state.scroll_offset = 0;
+                        app.redraw_main();
+                    }
+                    MainOverlayHit::ToggleLock => app.toggle_main_lock(),
+                    MainOverlayHit::HideWindow => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    MainOverlayHit::ToggleGiven => app.toggle_show_given(),
+                    MainOverlayHit::ToggleTaken => app.toggle_show_taken(),
+                    MainOverlayHit::ResizeBottomRight => {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        app.drag = Some(DragKind::MainResize {
+                            start_pt: pt,
+                            orig: app.bounds_main,
+                        });
+                        SetCapture(hwnd);
+                    }
+                    MainOverlayHit::DragHeader | MainOverlayHit::Body => {
+                        if !app.main_state.locked {
                             let mut pt = POINT::default();
                             let _ = GetCursorPos(&mut pt);
-                            app.drag = Some(DragKind::MainResize {
+                            app.drag = Some(DragKind::MainMove {
                                 start_pt: pt,
                                 orig: app.bounds_main,
                             });
                             SetCapture(hwnd);
-                        }
-                        MainOverlayHit::DragHeader | MainOverlayHit::Body => {
-                            if !app.main_state.locked {
-                                let mut pt = POINT::default();
-                                let _ = GetCursorPos(&mut pt);
-                                app.drag = Some(DragKind::MainMove {
-                                    start_pt: pt,
-                                    orig: app.bounds_main,
-                                });
-                                SetCapture(hwnd);
-                            }
                         }
                     }
                 }
@@ -714,115 +743,101 @@ unsafe extern "system" fn main_overlay_wndproc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let Some(drag) = app.drag.clone() else {
-                        return;
-                    };
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    match drag {
-                        DragKind::MainMove { start_pt, orig } => {
-                            app.bounds_main.x = orig.x + (pt.x - start_pt.x);
-                            app.bounds_main.y = orig.y + (pt.y - start_pt.y);
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND_TOPMOST,
-                                app.bounds_main.x,
-                                app.bounds_main.y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                            );
-                        }
-                        DragKind::MainResize { start_pt, orig } => {
-                            app.bounds_main.width =
-                                (orig.width + (pt.x - start_pt.x)).clamp(460, 1600);
-                            app.bounds_main.height =
-                                (orig.height + (pt.y - start_pt.y)).clamp(180, 1000);
-                            app.redraw_main();
-                        }
-                        _ => {}
+            with_app(|app| {
+                let Some(drag) = app.drag.clone() else {
+                    return;
+                };
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                match drag {
+                    DragKind::MainMove { start_pt, orig } => {
+                        app.bounds_main.x = orig.x + (pt.x - start_pt.x);
+                        app.bounds_main.y = orig.y + (pt.y - start_pt.y);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            app.bounds_main.x,
+                            app.bounds_main.y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
                     }
+                    DragKind::MainResize { start_pt, orig } => {
+                        app.bounds_main.width =
+                            (orig.width + (pt.x - start_pt.x)).clamp(460, 1600);
+                        app.bounds_main.height =
+                            (orig.height + (pt.y - start_pt.y)).clamp(180, 1000);
+                        app.redraw_main();
+                    }
+                    _ => {}
                 }
             });
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.drag.take().is_some() {
-                        let _ = ReleaseCapture();
-                        app.bounds_main.save(&app.data_root.join("window.json"));
-                    }
+            with_app(|app| {
+                if app.drag.take().is_some() {
+                    let _ = ReleaseCapture();
+                    app.bounds_main.save(&app.data_root.join("window.json"));
                 }
             });
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.main_state.locked {
-                        return;
-                    }
-                    let total_rows = app
-                        .main_state
-                        .view
-                        .as_ref()
-                        .map(|v| {
-                            v.actors
-                                .iter()
-                                .filter(|a| !(app.main_state.tab == MainOverlayTab::Qi && a.is_mechanic))
-                                .count()
-                        })
-                        .unwrap_or(0);
-                    let body_h = (app.bounds_main.height as f32 - 60.0 - 30.0).max(27.0);
-                    let visible = ((body_h + 2.0) / 29.0).floor().max(1.0) as usize;
-                    let max_scroll = total_rows.saturating_sub(visible);
-                    let prev = app.main_state.scroll_offset;
-                    let next = if delta > 0 {
-                        prev.saturating_sub(1)
-                    } else if delta < 0 {
-                        (prev + 1).min(max_scroll)
-                    } else {
-                        prev
-                    };
-                    if next != prev {
-                        app.main_state.scroll_offset = next;
-                        app.redraw_main();
-                    }
+            with_app(|app| {
+                if app.main_state.locked {
+                    return;
+                }
+                let total_rows = app
+                    .main_state
+                    .view
+                    .as_ref()
+                    .map(|v| {
+                        v.actors
+                            .iter()
+                            .filter(|a| !(app.main_state.tab == MainOverlayTab::Qi && a.is_mechanic))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let body_h = (app.bounds_main.height as f32 - 60.0 - 30.0).max(27.0);
+                let visible = ((body_h + 2.0) / 29.0).floor().max(1.0) as usize;
+                let max_scroll = total_rows.saturating_sub(visible);
+                let prev = app.main_state.scroll_offset;
+                let next = if delta > 0 {
+                    prev.saturating_sub(1)
+                } else if delta < 0 {
+                    (prev + 1).min(max_scroll)
+                } else {
+                    prev
+                };
+                if next != prev {
+                    app.main_state.scroll_offset = next;
+                    app.redraw_main();
                 }
             });
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
-            let menu_action = APP.with(|cell| {
-                let guard = cell.borrow();
-                let app = guard.as_ref()?;
+            let menu = with_app(|app| {
                 if app.main_state.locked || app.main_state.tab != MainOverlayTab::Damage {
                     return None;
                 }
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                show_main_overlay_context_menu(
-                    hwnd,
-                    pt,
-                    app.main_state.show_given,
-                    app.main_state.show_taken,
-                    app.main_state.locked,
-                )
+                Some((pt, app.main_state.show_given, app.main_state.show_taken, app.main_state.locked))
             });
+            let menu_action = menu.and_then(|(pt, given, taken, locked)|
+                show_main_overlay_context_menu(hwnd, pt, given, taken, locked));
             if let Some(act) = menu_action {
-                APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        match act {
-                            MainOverlayMenuAction::ToggleGiven => app.toggle_show_given(),
-                            MainOverlayMenuAction::ToggleTaken => app.toggle_show_taken(),
-                            MainOverlayMenuAction::ToggleLock => app.toggle_main_lock(),
-                            MainOverlayMenuAction::HideWindow => {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                            }
+                with_app(|app| {
+                    match act {
+                        MainOverlayMenuAction::ToggleGiven => app.toggle_show_given(),
+                        MainOverlayMenuAction::ToggleTaken => app.toggle_show_taken(),
+                        MainOverlayMenuAction::ToggleLock => app.toggle_main_lock(),
+                        MainOverlayMenuAction::HideWindow => {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
                         }
                     }
                 });
@@ -851,28 +866,26 @@ unsafe extern "system" fn buff_overlay_wndproc(
     match msg {
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
-            let open_settings = APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    match hit_test_buff_overlay(x, y, app.bounds_buff.width, app.buff_state.locked) {
-                        BuffOverlayHit::SettingsButton => {
-                            return Some(BuffSettingsInput {
-                                catalog: app.build_buff_catalog(),
-                                selection: app.selection.lock().unwrap().clone(),
-                                subjects: app.subjects.clone(),
-                                current_subject: app.manual_subject.lock().unwrap().clone(),
-                                capture_folder: resolve_capture_root(&app.data_root),
+            let open_settings = with_app(|app| {
+                match hit_test_buff_overlay(x, y, app.bounds_buff.width, app.buff_state.locked) {
+                    BuffOverlayHit::SettingsButton => {
+                        return Some(BuffSettingsInput {
+                            catalog: app.build_buff_catalog(),
+                            selection: app.selection.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                            subjects: app.subjects.clone(),
+                            current_subject: app.manual_subject.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                            capture_folder: resolve_capture_root(&app.data_root),
+                        });
+                    }
+                    BuffOverlayHit::DragArea => {
+                        if !app.buff_state.locked {
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            app.drag = Some(DragKind::BuffMove {
+                                start_pt: pt,
+                                orig: app.bounds_buff,
                             });
-                        }
-                        BuffOverlayHit::DragArea => {
-                            if !app.buff_state.locked {
-                                let mut pt = POINT::default();
-                                let _ = GetCursorPos(&mut pt);
-                                app.drag = Some(DragKind::BuffMove {
-                                    start_pt: pt,
-                                    orig: app.bounds_buff,
-                                });
-                                SetCapture(hwnd);
-                            }
+                            SetCapture(hwnd);
                         }
                     }
                 }
@@ -880,58 +893,52 @@ unsafe extern "system" fn buff_overlay_wndproc(
             });
             if let Some(input) = open_settings {
                 if let Some(res) = open_buff_settings_dialog(hwnd, input) {
-                    APP.with(|cell| {
-                        if let Some(app) = cell.borrow_mut().as_mut() {
-                            let groups = build_buff_groups(
-                                &app.bundle.overlay_buffs,
-                                &app.bundle.monitor_buff_names,
-                                Some(&app.bundle.rdps_v49_display),
-                                true,
-                            );
-                            let compacted = compact_monitor_selection(&res.selection, &groups);
-                            let _ = save_monitor_selection(&app.data_root, &compacted);
-                            app.buff_state.configured_count = compacted.len();
-                            *app.selection.lock().unwrap() = compacted;
-                            *app.manual_subject.lock().unwrap() = res.subject;
-                            if let Some(dir) = res.new_capture_folder {
-                                let _ = CaptureLocationConfig::save(&app.data_root, &dir);
-                            }
-                            app.redraw_buff();
+                    with_app(|app| {
+                        let groups = build_buff_groups(
+                            &app.bundle.overlay_buffs,
+                            &app.bundle.monitor_buff_names,
+                            Some(&app.bundle.rdps_v49_display),
+                            true,
+                        );
+                        let compacted = compact_monitor_selection(&res.selection, &groups);
+                        let _ = save_monitor_selection(&app.data_root, &compacted);
+                        app.buff_state.configured_count = compacted.len();
+                        *app.selection.lock().unwrap_or_else(|e| e.into_inner()) = compacted;
+                        *app.manual_subject.lock().unwrap_or_else(|e| e.into_inner()) = res.subject;
+                        if let Some(dir) = res.new_capture_folder {
+                            let _ = CaptureLocationConfig::save(&app.data_root, &dir);
                         }
+                        app.redraw_buff();
                     });
                 }
             }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if let Some(DragKind::BuffMove { start_pt, orig }) = app.drag {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        app.bounds_buff.x = orig.x + (pt.x - start_pt.x);
-                        app.bounds_buff.y = orig.y + (pt.y - start_pt.y);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            app.bounds_buff.x,
-                            app.bounds_buff.y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                        );
-                    }
+            with_app(|app| {
+                if let Some(DragKind::BuffMove { start_pt, orig }) = app.drag {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    app.bounds_buff.x = orig.x + (pt.x - start_pt.x);
+                    app.bounds_buff.y = orig.y + (pt.y - start_pt.y);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        app.bounds_buff.x,
+                        app.bounds_buff.y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
                 }
             });
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.drag.take().is_some() {
-                        let _ = ReleaseCapture();
-                        app.bounds_buff.save(&app.data_root.join("buff-window.json"));
-                    }
+            with_app(|app| {
+                if app.drag.take().is_some() {
+                    let _ = ReleaseCapture();
+                    app.bounds_buff.save(&app.data_root.join("buff-window.json"));
                 }
             });
             return LRESULT(0);
@@ -954,41 +961,39 @@ unsafe extern "system" fn boss_hp_wndproc(
     match msg {
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.boss_state.locked {
-                        return;
+            with_app(|app| {
+                if app.boss_state.locked {
+                    return;
+                }
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                match hit_test_boss_hp(x, y, app.bounds_boss.width, &app.boss_state) {
+                    BossHpHit::ResizeLeft => {
+                        app.drag = Some(DragKind::BossResizeLeft {
+                            start_pt: pt,
+                            orig: app.bounds_boss,
+                        });
+                        SetCapture(hwnd);
                     }
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    match hit_test_boss_hp(x, y, app.bounds_boss.width, &app.boss_state) {
-                        BossHpHit::ResizeLeft => {
-                            app.drag = Some(DragKind::BossResizeLeft {
-                                start_pt: pt,
-                                orig: app.bounds_boss,
-                            });
-                            SetCapture(hwnd);
-                        }
-                        BossHpHit::ResizeRight => {
-                            app.drag = Some(DragKind::BossResizeRight {
-                                start_pt: pt,
-                                orig: app.bounds_boss,
-                            });
-                            SetCapture(hwnd);
-                        }
-                        BossHpHit::Marker { key, id, side } => {
-                            app.boss_state.dragging_marker_key = Some(key);
-                            app.drag = Some(DragKind::BossMarker { id, side });
-                            SetCapture(hwnd);
-                            app.redraw_boss();
-                        }
-                        BossHpHit::Track => {
-                            app.drag = Some(DragKind::BossMove {
-                                start_pt: pt,
-                                orig: app.bounds_boss,
-                            });
-                            SetCapture(hwnd);
-                        }
+                    BossHpHit::ResizeRight => {
+                        app.drag = Some(DragKind::BossResizeRight {
+                            start_pt: pt,
+                            orig: app.bounds_boss,
+                        });
+                        SetCapture(hwnd);
+                    }
+                    BossHpHit::Marker { key, id, side } => {
+                        app.boss_state.dragging_marker_key = Some(key);
+                        app.drag = Some(DragKind::BossMarker { id, side });
+                        SetCapture(hwnd);
+                        app.redraw_boss();
+                    }
+                    BossHpHit::Track => {
+                        app.drag = Some(DragKind::BossMove {
+                            start_pt: pt,
+                            orig: app.bounds_boss,
+                        });
+                        SetCapture(hwnd);
                     }
                 }
             });
@@ -996,106 +1001,102 @@ unsafe extern "system" fn boss_hp_wndproc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = lparam_point(lparam);
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if let Some(drag) = app.drag.clone() {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        match drag {
-                            DragKind::BossMove { start_pt, orig } => {
-                                app.bounds_boss = clamp_boss_hp_bounds(WindowBounds {
-                                    x: orig.x + (pt.x - start_pt.x),
-                                    y: orig.y + (pt.y - start_pt.y),
-                                    width: orig.width,
-                                    height: BOSS_HP_WIN_HEIGHT,
-                                });
-                                let _ = SetWindowPos(
-                                    hwnd,
-                                    HWND_TOPMOST,
-                                    app.bounds_boss.x,
-                                    app.bounds_boss.y,
-                                    0,
-                                    0,
-                                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                                );
-                            }
-                            DragKind::BossResizeLeft { start_pt, orig } => {
-                                let dx = pt.x - start_pt.x;
-                                let next_w = (orig.width - dx).clamp(240, 2400);
-                                let applied = orig.width - next_w;
-                                app.bounds_boss = clamp_boss_hp_bounds(WindowBounds {
-                                    x: orig.x + applied,
-                                    y: orig.y,
-                                    width: next_w,
-                                    height: BOSS_HP_WIN_HEIGHT,
-                                });
-                                app.redraw_boss();
-                            }
-                            DragKind::BossResizeRight { start_pt, orig } => {
-                                let dx = pt.x - start_pt.x;
-                                app.bounds_boss = clamp_boss_hp_bounds(WindowBounds {
-                                    x: orig.x,
-                                    y: orig.y,
-                                    width: (orig.width + dx).clamp(240, 2400),
-                                    height: BOSS_HP_WIN_HEIGHT,
-                                });
-                                app.redraw_boss();
-                            }
-                            DragKind::BossMarker { id, side } => {
-                                let split = app.boss_state.snapshot.active
-                                    && app.boss_state.snapshot.split.is_some();
-                                let snap_int = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                                let pct = percent_from_client_x(
-                                    x,
-                                    app.bounds_boss.width,
-                                    split,
-                                    Some(&side),
-                                    snap_int,
-                                );
-                                if let Some(m) = app.boss_state.markers.iter_mut().find(|m| m.id == id) {
-                                    m.percent = pct;
-                                }
-                                app.redraw_boss();
-                            }
-                            _ => {}
+            with_app(|app| {
+                if let Some(drag) = app.drag.clone() {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    match drag {
+                        DragKind::BossMove { start_pt, orig } => {
+                            app.bounds_boss = clamp_boss_hp_bounds(WindowBounds {
+                                x: orig.x + (pt.x - start_pt.x),
+                                y: orig.y + (pt.y - start_pt.y),
+                                width: orig.width,
+                                height: BOSS_HP_WIN_HEIGHT,
+                            });
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                app.bounds_boss.x,
+                                app.bounds_boss.y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                            );
                         }
-                    } else if !app.boss_state.locked {
-                        let next_hover = match hit_test_boss_hp(x, y, app.bounds_boss.width, &app.boss_state) {
-                            BossHpHit::Marker { key, .. } => Some(key),
-                            _ => None,
-                        };
-                        if app.boss_state.hover_marker_key != next_hover {
-                            app.boss_state.hover_marker_key = next_hover;
+                        DragKind::BossResizeLeft { start_pt, orig } => {
+                            let dx = pt.x - start_pt.x;
+                            let next_w = (orig.width - dx).clamp(240, 2400);
+                            let applied = orig.width - next_w;
+                            app.bounds_boss = clamp_boss_hp_bounds(WindowBounds {
+                                x: orig.x + applied,
+                                y: orig.y,
+                                width: next_w,
+                                height: BOSS_HP_WIN_HEIGHT,
+                            });
                             app.redraw_boss();
                         }
+                        DragKind::BossResizeRight { start_pt, orig } => {
+                            let dx = pt.x - start_pt.x;
+                            app.bounds_boss = clamp_boss_hp_bounds(WindowBounds {
+                                x: orig.x,
+                                y: orig.y,
+                                width: (orig.width + dx).clamp(240, 2400),
+                                height: BOSS_HP_WIN_HEIGHT,
+                            });
+                            app.redraw_boss();
+                        }
+                        DragKind::BossMarker { id, side } => {
+                            let split = app.boss_state.snapshot.active
+                                && app.boss_state.snapshot.split.is_some();
+                            let snap_int = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                            let pct = percent_from_client_x(
+                                x,
+                                app.bounds_boss.width,
+                                split,
+                                Some(&side),
+                                snap_int,
+                            );
+                            if let Some(m) = app.boss_state.markers.iter_mut().find(|m| m.id == id) {
+                                m.percent = pct;
+                            }
+                            app.redraw_boss();
+                        }
+                        _ => {}
+                    }
+                } else if !app.boss_state.locked {
+                    let next_hover = match hit_test_boss_hp(x, y, app.bounds_boss.width, &app.boss_state) {
+                        BossHpHit::Marker { key, .. } => Some(key),
+                        _ => None,
+                    };
+                    if app.boss_state.hover_marker_key != next_hover {
+                        app.boss_state.hover_marker_key = next_hover;
+                        app.redraw_boss();
                     }
                 }
             });
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if let Some(drag) = app.drag.take() {
-                        let _ = ReleaseCapture();
-                        match drag {
-                            DragKind::BossMarker { .. } => {
-                                app.boss_state.dragging_marker_key = None;
-                                if let Ok(norm) = normalize_markers(app.boss_state.markers.clone()) {
-                                    if let Ok(saved) = save_boss_hp_markers(&app.data_root, norm) {
-                                        app.boss_state.markers = saved;
-                                    }
+            with_app(|app| {
+                if let Some(drag) = app.drag.take() {
+                    let _ = ReleaseCapture();
+                    match drag {
+                        DragKind::BossMarker { .. } => {
+                            app.boss_state.dragging_marker_key = None;
+                            if let Ok(norm) = normalize_markers(app.boss_state.markers.clone()) {
+                                if let Ok(saved) = save_boss_hp_markers(&app.data_root, norm) {
+                                    app.boss_state.markers = saved;
                                 }
-                                app.redraw_boss();
                             }
-                            DragKind::BossMove { .. }
-                            | DragKind::BossResizeLeft { .. }
-                            | DragKind::BossResizeRight { .. } => {
-                                app.bounds_boss
-                                    .save(&app.data_root.join("boss-hp-window.json"));
-                            }
-                            _ => {}
+                            app.redraw_boss();
                         }
+                        DragKind::BossMove { .. }
+                        | DragKind::BossResizeLeft { .. }
+                        | DragKind::BossResizeRight { .. } => {
+                            app.bounds_boss
+                                .save(&app.data_root.join("boss-hp-window.json"));
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -1103,9 +1104,7 @@ unsafe extern "system" fn boss_hp_wndproc(
         }
         WM_RBUTTONUP => {
             let (x, y) = lparam_point(lparam);
-            let menu_action = APP.with(|cell| {
-                let guard = cell.borrow();
-                let app = guard.as_ref()?;
+            let menu = with_app(|app| {
                 if app.boss_state.locked {
                     return None;
                 }
@@ -1119,19 +1118,13 @@ unsafe extern "system" fn boss_hp_wndproc(
                 };
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                show_boss_hp_context_menu(
-                    hwnd,
-                    pt,
-                    click_pct,
-                    target_marker,
-                    app.boss_state.markers.len(),
-                )
+                Some((pt, click_pct, target_marker.cloned(), app.boss_state.markers.len()))
             });
+            let menu_action = menu.and_then(|(pt, pct, marker, count)|
+                show_boss_hp_context_menu(hwnd, pt, pct, marker.as_ref(), count));
             if let Some(act) = menu_action {
-                APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.apply_boss_hp_action(act);
-                    }
+                with_app(|app| {
+                    app.apply_boss_hp_action(act);
                 });
             }
             return LRESULT(0);
@@ -1277,18 +1270,6 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         })
     };
 
-    // Spawn background Ed25519 update checker
-    {
-        let ctx_c = install_ctx.clone();
-        let chan = bundle.update_channel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(3500));
-            if let Ok(st) = check_and_stage_update(&ctx_c, APP_VERSION, &chan) {
-                let _ = tx_up.send(st);
-            }
-        });
-    }
-
     let surf_main = d2d.create_surface(bounds_main.width as u32, bounds_main.height as u32)?;
     let surf_buff = d2d.create_surface(bounds_buff.width as u32, bounds_buff.height as u32)?;
     let surf_boss = d2d.create_surface(bounds_boss.width as u32, bounds_boss.height as u32)?;
@@ -1325,15 +1306,18 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         selection,
         manual_subject,
         subjects: Vec::new(),
-        tray: Some(tray),
+        tray: Some(Rc::new(tray)),
         rx,
+        tx_update: tx_up,
         rx_update: rx_up,
+        checking: UpdateCheck::Idle,
         update_state: None,
         stop_flag: Arc::clone(&stop_flag),
         drag: None,
         capture_active: false,
     };
 
+    state.check_update(false);
     state.redraw_main();
     state.redraw_buff();
     state.redraw_boss();
@@ -1349,7 +1333,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         SetTimer(hwnd_main, TIMER_UI_POLL, 100, None);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -1367,4 +1351,37 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     let worker_result = capture_worker.join();
     unregister_process_pid(&install_ctx.updates_root, "collector");
     worker_result.map_err(|_| anyhow!("采集线程异常退出"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_window_messages_never_panic_while_state_is_borrowed() {
+        APP.with(|cell| {
+            let _borrow = cell.borrow_mut();
+            unsafe {
+                let h = HWND::default();
+                main_overlay_wndproc(h, WM_TIMER, WPARAM(TIMER_UI_POLL), LPARAM(0));
+                main_overlay_wndproc(h, WM_TRAY_ICON, WPARAM(0), LPARAM(WM_RBUTTONUP as isize));
+                main_overlay_wndproc(h, WM_RBUTTONUP, WPARAM(0), LPARAM(0));
+                boss_hp_wndproc(h, WM_RBUTTONUP, WPARAM(0), LPARAM(0));
+                buff_overlay_wndproc(h, WM_LBUTTONDOWN, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    #[test]
+    fn manual_checks_share_in_flight_download_and_only_notify_on_request() {
+        let mut check = UpdateCheck::Idle;
+        assert!(check.request(false));
+        assert!(!check.finish());
+        assert!(check.request(false));
+        assert!(!check.request(true));
+        assert!(!check.request(true));
+        assert!(check.finish());
+        assert!(check.request(true));
+        assert!(check.finish());
+    }
 }

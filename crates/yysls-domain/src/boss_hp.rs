@@ -93,7 +93,7 @@ pub fn save_boss_hp_markers(data_dir: &Path, markers: Vec<BossHpMarker>) -> Resu
     Ok(norm)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BossQiReading {
     pub current: f64,
@@ -335,7 +335,7 @@ impl BossQiTracker {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HpBarReading {
     pub boss_actor_hash: String,
@@ -345,14 +345,14 @@ pub struct HpBarReading {
     pub observed_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SplitHpReading {
     pub real: Option<HpBarReading>,
     pub fake: Option<HpBarReading>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BossHpSnapshot {
     pub active: bool,
