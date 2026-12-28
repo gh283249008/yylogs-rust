@@ -10,15 +10,19 @@ use crate::hit_credit::{hit_credit_in_school, CreditEntry, HitCreditInput};
 use crate::kungfu::EncounterSchool;
 use crate::personal_buffs::{ActiveBuffEffect, ActorAttributes, PersonalBuffEngine};
 
+// A tick shares each actor table until the next write to that table. Keys
+// remain immutable across versions even when a write separates the tables.
+pub type SharedActorTable<T> = Arc<HashMap<Arc<str>, T>>;
+
 #[derive(Debug, Clone)]
 pub struct StatJumpSnapshot {
     pub target_state_known: bool,
     pub game_data_manifest_sha: Option<Option<String>>,
     pub schema_preset: Option<u32>,
     pub effects: Vec<Arc<ActiveBuffEffect>>,
-    pub revisions: HashMap<String, u64>,
-    pub attributes: HashMap<String, Arc<ActorAttributes>>,
-    pub weak: HashMap<String, Option<bool>>,
+    pub revisions: SharedActorTable<u64>,
+    pub attributes: SharedActorTable<Arc<ActorAttributes>>,
+    pub weak: SharedActorTable<Option<bool>>,
 }
 
 #[derive(Debug, Clone)]

@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 use yysls_config::encounters::ScopedCatalog;
 use yysls_config::rdps_policy::{ActiveBaselineProfile, RdpsRuleBundle};
@@ -15,7 +16,7 @@ use crate::effects::link_stacks_v49;
 use crate::encounter_meta::resolve_scoped_identity;
 use crate::gap_reconstruct::{
     at_or_before, gap_windows, reconstruct_gap_jump, SimpleHitRef, StatHistoryTick,
-    StatJumpSnapshot,
+    SharedActorTable, StatJumpSnapshot,
 };
 use crate::hit_credit::{
     hit_credit_in_school, simple_hit_credit, CreditEntry, HitCreditInput, HitCreditResult,
@@ -468,6 +469,20 @@ fn same_saved_encounter(
         && clock["endObservedAt"].as_str().and_then(parse_rfc3339_ms) == Some(end)
 }
 
+// A first write after a tick may separate the table. Further writes before
+// the next tick have exclusive ownership. Existing IDs reuse their backing
+// strings both here and when the table itself needs to be copied.
+fn actor_entry<'a, T: Clone + Default>(
+    table: &'a mut SharedActorTable<T>,
+    actor: &str,
+) -> &'a mut T {
+    let rows = Arc::make_mut(table);
+    if !rows.contains_key(actor) {
+        rows.insert(Arc::from(actor), T::default());
+    }
+    rows.get_mut(actor).unwrap()
+}
+
 pub struct SimpleRdpsStream {
     pub mode: String,
     pub session_id: String,
@@ -475,17 +490,19 @@ pub struct SimpleRdpsStream {
     pub is_current_v49: bool,
     huanming_regular: i64,
     challenge_buff_ids: HashSet<i64>,
-    buff_revisions: HashMap<String, u64>,
+    buff_revisions: SharedActorTable<u64>,
     // Buff order affects both floating-point accumulation and the order of
     // unresolved rules in the report. Reopening a file must reproduce both.
     // Each update publishes a new immutable effect. Hits and statistic jumps
     // retain the previous values even when the same instance is refreshed.
     buffs: BTreeMap<String, Arc<ActiveBuffEffect>>,
+    buff_prefixes: [String; 2],
+    next_buff_expiry_ms: f64,
     pub buff_history: Vec<BuffIntervalRecord>,
     open_buff_history: HashMap<String, usize>,
-    attrs: HashMap<String, Arc<ActorAttributes>>,
+    attrs: SharedActorTable<Arc<ActorAttributes>>,
     empty_attrs: Arc<ActorAttributes>,
-    weak: HashMap<String, Option<bool>>,
+    weak: SharedActorTable<Option<bool>>,
     npcs: HashSet<String>,
     pub current: Option<ActivePull>,
     pending: Vec<Arc<AdmittedHit>>,
@@ -528,13 +545,15 @@ impl SimpleRdpsStream {
             is_current_v49: bundle.is_current_v49,
             huanming_regular,
             challenge_buff_ids,
-            buff_revisions: HashMap::new(),
+            buff_revisions: Arc::default(),
             buffs: BTreeMap::new(),
+            buff_prefixes: Default::default(),
+            next_buff_expiry_ms: f64::INFINITY,
             buff_history: Vec::new(),
             open_buff_history: HashMap::new(),
-            attrs: HashMap::new(),
+            attrs: Arc::default(),
             empty_attrs: Arc::default(),
-            weak: HashMap::new(),
+            weak: Arc::default(),
             npcs: HashSet::new(),
             current: None,
             pending: Vec::new(),
@@ -557,10 +576,10 @@ impl SimpleRdpsStream {
         for k in open_keys {
             self.close_history_interval(&k, self.last_time);
         }
-        self.buffs.clear();
-        self.weak.clear();
+        self.clear_active_buffs();
+        self.weak = Arc::default();
         self.pending.clear();
-        for a in self.attrs.values_mut() {
+        for a in Arc::make_mut(&mut self.attrs).values_mut() {
             Arc::make_mut(a).attribute_resistance_with_effects.clear();
         }
         self.clear_npc_identity();
@@ -574,7 +593,7 @@ impl SimpleRdpsStream {
 
     fn clear_npc_identity(&mut self) {
         self.identity_context = None;
-        for a in self.attrs.values_mut() {
+        for a in Arc::make_mut(&mut self.attrs).values_mut() {
             let a = Arc::make_mut(a);
             a.npc_template_no = None;
             a.is_boss = None;
@@ -604,8 +623,8 @@ impl SimpleRdpsStream {
                 }
             }
         }
-        for (id, a) in self.attrs.iter_mut() {
-            if actor.is_none() || actor == Some(id.as_str()) {
+        for (id, a) in Arc::make_mut(&mut self.attrs).iter_mut() {
+            if actor.is_none() || actor == Some(id.as_ref()) {
                 let a = Arc::make_mut(a);
                 a.is_boss = None;
                 a.boss_identity_basis = None;
@@ -617,10 +636,7 @@ impl SimpleRdpsStream {
         &mut self, key: &str, buff: &ActiveBuffEffect, start_ms: f64,
         resource_change_success: Option<Option<bool>>,
     ) {
-        *self
-            .buff_revisions
-            .entry(buff.target_actor_hash.clone())
-            .or_insert(0) += 1;
+        *actor_entry(&mut self.buff_revisions, &buff.target_actor_hash) += 1;
         let idx = self.buff_history.len();
         self.buff_history.push(BuffIntervalRecord {
             key: key.to_string(),
@@ -658,13 +674,76 @@ impl SimpleRdpsStream {
     fn close_history_interval(&mut self, key: &str, end_ms: f64) {
         if let Some(idx) = self.open_buff_history.remove(key) {
             if let Some(iv) = self.buff_history.get_mut(idx) {
-                *self
-                    .buff_revisions
-                    .entry(iv.target_actor_hash.clone())
-                    .or_insert(0) += 1;
+                *actor_entry(&mut self.buff_revisions, &iv.target_actor_hash) += 1;
                 iv.end_ms = iv.end_ms.min(end_ms);
             }
         }
+    }
+
+    fn clear_active_buffs(&mut self) {
+        self.buffs.clear();
+        self.next_buff_expiry_ms = f64::INFINITY;
+    }
+
+    fn store_active_buff(&mut self, key: String, effect: ActiveBuffEffect) {
+        // Replacing or removing the previous minimum can leave an earlier
+        // deadline. It only causes one early sweep, never a missed expiry.
+        self.next_buff_expiry_ms = self.next_buff_expiry_ms.min(effect.expires_ms);
+        self.buffs.insert(key, Arc::new(effect));
+    }
+
+    fn expire_buffs(&mut self, t: f64, personal_engine: &PersonalBuffEngine) {
+        if t < self.next_buff_expiry_ms {
+            return;
+        }
+        let mut expired = Vec::new();
+        let mut next = f64::INFINITY;
+        for (key, effect) in &self.buffs {
+            if effect.expires_ms <= t {
+                expired.push(key.clone());
+            } else {
+                next = next.min(effect.expires_ms);
+            }
+        }
+        self.next_buff_expiry_ms = next;
+        // Keep the same global key order and absence bookkeeping, including
+        // effects on actors that are not involved in the triggering hit.
+        for key in expired {
+            if let Some(b) = self.buffs.remove(&key) {
+                self.note_personal_absence(
+                    personal_engine, b.buff_no, &b.target_actor_hash, b.source_actor_hash.as_deref(), t,
+                );
+            }
+        }
+    }
+
+    fn pair_effects<'a>(
+        &'a mut self,
+        source: &'a str,
+        target: &'a str,
+    ) -> impl Iterator<Item = &'a Arc<ActiveBuffEffect>> + 'a {
+        // Keys are "{actor}:{instance}". Sort the complete prefixes, not
+        // the actor labels. For example, "a0:" sorts before "a:".
+        for (prefix, actor) in self.buff_prefixes.iter_mut().zip([source, target]) {
+            prefix.clear();
+            prefix.push_str(actor);
+            prefix.push(':');
+        }
+        if self.buff_prefixes[0] > self.buff_prefixes[1] {
+            self.buff_prefixes.swap(0, 1);
+        }
+        let [first, second] = &self.buff_prefixes;
+        // Equal or nested prefixes describe a single range. Exact target
+        // checks below also exclude unrelated actors inside that range.
+        let count = if second.starts_with(first.as_str()) { 1 } else { 2 };
+        let buffs = &self.buffs;
+        self.buff_prefixes[..count].iter().flat_map(move |prefix| {
+            buffs.range::<str, _>((Included(prefix.as_str()), Unbounded))
+                .take_while(move |(key, _)| key.starts_with(prefix.as_str()))
+                .filter_map(move |(_, b)| {
+                    (b.target_actor_hash == source || b.target_actor_hash == target).then_some(b)
+                })
+        })
     }
 
     fn note_personal_absence(
@@ -676,31 +755,29 @@ impl SimpleRdpsStream {
         t: f64,
     ) {
         if personal_engine.has_own_absence_rule(buff_no) && source == Some(target) {
-            let active = self.buffs.values().any(|b| {
-                b.target_actor_hash == target
-                    && b.buff_no == buff_no
+            let active = self.pair_effects(target, target).any(|b| {
+                b.buff_no == buff_no
                     && b.source_actor_hash.as_deref() == Some(target)
                     && b.expires_ms > t
             });
-            if !active {
-                let a = self.attrs.entry(target.to_string()).or_default();
-                if !a.absent_own_personal_buffs.contains(&buff_no) {
-                    Arc::make_mut(a).absent_own_personal_buffs.push(buff_no);
-                }
+            if !active && !self.attrs.get(target)
+                .is_some_and(|a| a.absent_own_personal_buffs.contains(&buff_no))
+            {
+                let a = actor_entry(&mut self.attrs, target);
+                Arc::make_mut(a).absent_own_personal_buffs.push(buff_no);
             }
         }
         if !personal_engine.has_absence_rule(buff_no) {
             return;
         }
         let still_active = self
-            .buffs
-            .values()
-            .any(|b| b.target_actor_hash == target && b.buff_no == buff_no && b.expires_ms > t);
-        if !still_active {
-            let a = self.attrs.entry(target.to_string()).or_default();
-            if !a.absent_personal_buffs.contains(&buff_no) {
-                Arc::make_mut(a).absent_personal_buffs.push(buff_no);
-            }
+            .pair_effects(target, target)
+            .any(|b| b.buff_no == buff_no && b.expires_ms > t);
+        if !still_active && !self.attrs.get(target)
+            .is_some_and(|a| a.absent_personal_buffs.contains(&buff_no))
+        {
+            let a = actor_entry(&mut self.attrs, target);
+            Arc::make_mut(a).absent_personal_buffs.push(buff_no);
         }
     }
 
@@ -709,8 +786,8 @@ impl SimpleRdpsStream {
         let target = e.get("targetActorHash").and_then(|v| v.as_str());
         if status == "invalidated" {
             self.invalidate_boss_identity(target);
-            for (actor, a) in self.attrs.iter_mut() {
-                if target.is_none() || target == Some(actor.as_str()) {
+            for (actor, a) in Arc::make_mut(&mut self.attrs).iter_mut() {
+                if target.is_none() || target == Some(actor.as_ref()) {
                     let a = Arc::make_mut(a);
                     a.is_boss = None;
                     a.boss_identity_basis = None;
@@ -735,7 +812,7 @@ impl SimpleRdpsStream {
         let Some(target_hash) = target else {
             return;
         };
-        let a = Arc::make_mut(self.attrs.entry(target_hash.to_string()).or_default());
+        let a = Arc::make_mut(actor_entry(&mut self.attrs, target_hash));
         if let Some(sg) = e.get("saltGeneration").and_then(|v| v.as_u64()) {
             if a.attribute_salt_generation != Some(sg) {
                 a.attribute_resistance_with_effects.clear();
@@ -850,8 +927,8 @@ impl SimpleRdpsStream {
 
         if is_clear {
             self.invalidate_boss_identity(target);
-            for (actor, a) in self.attrs.iter_mut() {
-                if target.is_none() || target == Some(actor.as_str()) {
+            for (actor, a) in Arc::make_mut(&mut self.attrs).iter_mut() {
+                if target.is_none() || target == Some(actor.as_ref()) {
                     let a = Arc::make_mut(a);
                     a.self_shield_value = None;
                     a.total_shield_value = None;
@@ -913,8 +990,8 @@ impl SimpleRdpsStream {
                     self.buffs.remove(&k);
                 }
                 if let Some(tgt) = target {
-                    if let Some(a) = self.attrs.get_mut(tgt) {
-                        Arc::make_mut(a).absent_personal_buffs.clear();
+                    if self.attrs.get(tgt).is_some_and(|a| !a.absent_personal_buffs.is_empty()) {
+                        Arc::make_mut(actor_entry(&mut self.attrs, tgt)).absent_personal_buffs.clear();
                     }
                 }
             }
@@ -954,8 +1031,8 @@ impl SimpleRdpsStream {
                             .map(|s| s.to_string())
                     });
                 self.note_personal_absence(personal_engine, bno, tgt, src.as_deref(), t);
-            } else if let Some(a) = self.attrs.get_mut(tgt) {
-                Arc::make_mut(a).absent_personal_buffs.clear();
+            } else if self.attrs.get(tgt).is_some_and(|a| !a.absent_personal_buffs.is_empty()) {
+                Arc::make_mut(actor_entry(&mut self.attrs, tgt)).absent_personal_buffs.clear();
             }
             return;
         }
@@ -1065,13 +1142,13 @@ impl SimpleRdpsStream {
 
         if self.is_current_v49 {
             let rule = bundle.policy.rules.get(&bno_str);
-            let mut open_map = std::mem::take(&mut self.open_buff_history);
-            let mut bh = std::mem::take(&mut self.buff_history);
-            let mut revs = std::mem::take(&mut self.buff_revisions);
+            let open_map = &mut self.open_buff_history;
+            let bh = &mut self.buff_history;
+            let revs = &mut self.buff_revisions;
             let mut close_fn = |k: &str, end_t: f64| {
                 if let Some(idx) = open_map.remove(k) {
                     if let Some(iv) = bh.get_mut(idx) {
-                        *revs.entry(iv.target_actor_hash.clone()).or_insert(0) += 1;
+                        *actor_entry(revs, &iv.target_actor_hash) += 1;
                         iv.end_ms = iv.end_ms.min(end_t);
                     }
                 }
@@ -1086,9 +1163,6 @@ impl SimpleRdpsStream {
                 t,
                 &mut close_fn,
             );
-            self.open_buff_history = open_map;
-            self.buff_history = bh;
-            self.buff_revisions = revs;
         }
 
         let resource_success = e.get("resourceChangeSuccess").map(JsonValue::as_bool);
@@ -1118,23 +1192,21 @@ impl SimpleRdpsStream {
         if personal_engine.has_own_absence_rule(buff_no)
             && (next.source_actor_hash.as_deref() == Some(tgt) || next.source_actor_hash.is_none())
         {
-            if let Some(a) = self.attrs.get_mut(tgt)
-                .filter(|a| a.absent_own_personal_buffs.contains(&buff_no))
-            {
+            if self.attrs.get(tgt).is_some_and(|a| a.absent_own_personal_buffs.contains(&buff_no)) {
+                let a = actor_entry(&mut self.attrs, tgt);
                 Arc::make_mut(a).absent_own_personal_buffs.retain(|&id| id != buff_no);
             }
         }
         if personal_engine.has_absence_rule(buff_no) {
-            if let Some(a) = self.attrs.get_mut(tgt)
-                .filter(|a| a.absent_personal_buffs.contains(&buff_no))
-            {
+            if self.attrs.get(tgt).is_some_and(|a| a.absent_personal_buffs.contains(&buff_no)) {
+                let a = actor_entry(&mut self.attrs, tgt);
                 Arc::make_mut(a).absent_personal_buffs.retain(|&id| id != buff_no);
             }
         }
         if changed {
             self.open_history_interval(&key, &next, t, resource_success);
         }
-        self.buffs.insert(key, Arc::new(next));
+        self.store_active_buff(key, next);
     }
 
     pub fn observe_encounter(&mut self, e: &JsonValue) {
@@ -1152,7 +1224,10 @@ impl SimpleRdpsStream {
         if kind == "target-qi-state" {
             if let Some(tgt) = e.get("targetActorHash").and_then(|v| v.as_str()) {
                 let weak = e.get("weak").and_then(|v| v.as_bool());
-                self.weak.insert(tgt.to_string(), weak);
+                // An explicitly unknown state is distinct from a missing actor.
+                if self.weak.get(tgt) != Some(&weak) {
+                    *actor_entry(&mut self.weak, tgt) = weak;
+                }
             }
             return;
         }
@@ -1170,16 +1245,16 @@ impl SimpleRdpsStream {
                 for k in keys {
                     self.close_history_interval(&k, t);
                 }
-                self.buffs.clear();
+                self.clear_active_buffs();
                 self.npcs.clear();
-                self.weak.clear();
+                self.weak = Arc::default();
                 self.schema_preset = None;
                 self.clear_npc_identity();
             }
             if let Some(sh) = new_sh {
                 self.space_hash = Some(sh.to_string());
             }
-            for a in self.attrs.values_mut() {
+            for a in Arc::make_mut(&mut self.attrs).values_mut() {
                 if a.is_boss.is_none() && a.boss_identity_basis.is_none() {
                     continue;
                 }
@@ -1199,11 +1274,9 @@ impl SimpleRdpsStream {
                         if let Some(ah) = n.get("actorHash").and_then(|v| v.as_str()) {
                             self.npcs.insert(ah.to_string());
                             if let Some(tpl) = n.get("npcTemplateNo").and_then(|v| v.as_i64()) {
-                                if tpl > 0 {
-                                    let a = self.attrs.entry(ah.to_string()).or_default();
-                                    if a.npc_template_no != Some(tpl) {
-                                        Arc::make_mut(a).npc_template_no = Some(tpl);
-                                    }
+                                if tpl > 0 && self.attrs.get(ah).and_then(|a| a.npc_template_no) != Some(tpl) {
+                                    let a = actor_entry(&mut self.attrs, ah);
+                                    Arc::make_mut(a).npc_template_no = Some(tpl);
                                 }
                             }
                         }
@@ -1319,33 +1392,18 @@ impl SimpleRdpsStream {
             return None;
         }
 
-        // Prune expired buffs and collect active effects on source/target
-        let mut expired = Vec::new();
+        self.expire_buffs(t, personal_engine);
         let mut effects = Vec::new();
         let mut unsupported = BTreeSet::new();
 
-        for (k, b) in &self.buffs {
-            if b.expires_ms <= t {
-                expired.push(k.clone());
-                continue;
-            }
-            if b.target_actor_hash == source_actor_hash || b.target_actor_hash == target_actor_hash
+        for b in self.pair_effects(source_actor_hash, target_actor_hash) {
+            effects.push(b.clone());
+            let bno_str = b.buff_no.to_string();
+            if !bundle.policy.rules.contains_key(&bno_str)
+                && !personal_engine.has_personal_rule(b.buff_no)
+                && !personal_engine.has_context_rule(b.buff_no)
             {
-                effects.push(b.clone());
-                let bno_str = b.buff_no.to_string();
-                if !bundle.policy.rules.contains_key(&bno_str)
-                    && !personal_engine.has_personal_rule(b.buff_no)
-                    && !personal_engine.has_context_rule(b.buff_no)
-                {
-                    unsupported.insert(b.buff_no);
-                }
-            }
-        }
-        for k in expired {
-            if let Some(b) = self.buffs.remove(&k) {
-                self.note_personal_absence(
-                    personal_engine, b.buff_no, &b.target_actor_hash, b.source_actor_hash.as_deref(), t,
-                );
+                unsupported.insert(b.buff_no);
             }
         }
 
@@ -1512,10 +1570,11 @@ impl SimpleRdpsStream {
         if let Some(ref ctx) = self.identity_context {
             if let Some(id_match) = resolve_scoped_identity(scoped, valid_presets, ctx, snap.npc_no) {
                 if let Some(target) = id_match.boss_actor_hash {
-                    let a = self.attrs.entry(target).or_default();
                     let basis = "validated-scoped-encounter-tuple";
-                    if a.is_boss != Some(true) || a.boss_identity_basis.as_deref() != Some(basis) {
-                        let a = Arc::make_mut(a);
+                    if self.attrs.get(target.as_str()).is_none_or(|a| {
+                        a.is_boss != Some(true) || a.boss_identity_basis.as_deref() != Some(basis)
+                    }) {
+                        let a = Arc::make_mut(actor_entry(&mut self.attrs, &target));
                         a.is_boss = Some(true);
                         a.boss_identity_basis = Some(basis.into());
                     }
@@ -1534,9 +1593,9 @@ impl SimpleRdpsStream {
             game_data_manifest_sha: self.game_data_manifest_sha.clone(),
             schema_preset: self.schema_preset,
             effects: live_effects,
-            revisions: self.buff_revisions.clone(),
-            attributes: self.attrs.clone(),
-            weak: self.weak.clone(),
+            revisions: Arc::clone(&self.buff_revisions),
+            attributes: Arc::clone(&self.attrs),
+            weak: Arc::clone(&self.weak),
         };
         cur.stat_history.push(StatHistoryTick {
             t,
@@ -2172,6 +2231,252 @@ impl SettlementAuditBuffer {
             "totalActors": actors_out.len(),
             "actors": actors_out
         })
+    }
+}
+
+#[cfg(test)]
+mod active_buff_index_tests {
+    use super::*;
+    use yysls_config::AppConfigBundle;
+
+    const AT: &str = "2026-01-01T00:00:01Z";
+    const EFFECT: i64 = 9_000_010_020_001;
+
+    fn config() -> &'static AppConfigBundle {
+        static CFG: std::sync::OnceLock<AppConfigBundle> = std::sync::OnceLock::new();
+        CFG.get_or_init(|| {
+            let root = crate::tests::resolve_test_resources().expect("missing rule bundle");
+            AppConfigBundle::load(&root).unwrap()
+        })
+    }
+
+    fn stream(bundle: &RdpsRuleBundle) -> SimpleRdpsStream {
+        let manifest = bundle.is_current_v49.then(|| config().rdps_route.manifest_sha256.clone());
+        SimpleRdpsStream::new("replay".into(), "synthetic".into(), Some(manifest), bundle)
+    }
+
+    fn rules() -> PersonalBuffEngine {
+        PersonalBuffEngine::from_raw(json!({"rules":{"test":{"condition":{
+            "sourceBuffsAbsent":[EFFECT], "sourceOwnBuffsAbsent":[EFFECT]
+        }}}}))
+    }
+
+    fn apply(actor: &str, instance: &str, seconds: f64) -> JsonValue {
+        json!({
+            "kind":"apply_candidate", "observedAt":AT, "buffNo":EFFECT,
+            "targetActorHash":actor, "sourceActorHash":actor, "buffInstanceHash":instance,
+            "durationSeconds":seconds, "duration":seconds * 10.0,
+            "rawStartTimestamp":10, "level":1, "charge_level":1
+        })
+    }
+
+    // Original whole-map scan, deliberately independent of the range bounds.
+    fn full_scan(
+        s: &SimpleRdpsStream, source: &str, target: &str, t: f64,
+    ) -> Vec<Arc<ActiveBuffEffect>> {
+        s.buffs.values().filter(|b| {
+            b.expires_ms > t && (b.target_actor_hash == source || b.target_actor_hash == target)
+        }).cloned().collect()
+    }
+
+    fn check_order(actual: &[Arc<ActiveBuffEffect>], expected: &[Arc<ActiveBuffEffect>]) {
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().zip(expected).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
+
+    #[test]
+    fn prefixes_preserve_full_scan_order_even_when_equal_or_nested() {
+        let bundle = &config().rdps_v49;
+        let engine = rules();
+        let mut s = stream(bundle);
+        let actors = ["a", "a0", "a1", "a:b", "a:b:c", "aa", "z"];
+        for (i, actor) in actors.iter().enumerate().rev() {
+            s.observe_buff(&apply(actor, &format!("slot-{i}"), 5.0), bundle, &engine);
+        }
+        s.observe_buff(&apply("a", "extra", 5.0), bundle, &engine);
+        for i in 0..128 {
+            s.observe_buff(&apply(&format!("other-{i}"), "slot", 5.0), bundle, &engine);
+        }
+        assert_eq!(s.buffs.len(), actors.len() + 1 + 128);
+        for source in actors.into_iter().chain(["missing"]) {
+            for target in actors.into_iter().chain(["missing"]) {
+                let expected = full_scan(&s, source, target, 0.0);
+                let got: Vec<_> = s.pair_effects(source, target).cloned().collect();
+                check_order(&got, &expected);
+            }
+        }
+
+        // (2^53 + 1) + 1 and (1 + 1) + 2^53 differ by two. A naive
+        // source-then-target concatenation would change the result here.
+        let large = (1u64 << 53) as f64;
+        let sum = s.pair_effects("a", "a0").fold(0.0_f64, |n, b| {
+            n + if b.target_actor_hash == "a0" { large } else { 1.0 }
+        });
+        assert_eq!(sum.to_bits(), large.to_bits());
+        assert_ne!(sum.to_bits(), (large + 2.0).to_bits());
+    }
+
+    #[test]
+    fn expiry_includes_other_actors_both_absence_rules_and_out_of_order_events() {
+        let t = parse_rfc3339_ms(AT).unwrap();
+        let engine = rules();
+        for bundle in [&config().rdps_legacy, &config().rdps_v49] {
+            let mut s = stream(bundle);
+            s.observe_buff(&apply("a", "refresh", 1.0), bundle, &engine);
+            s.observe_buff(&apply("a", "refresh", 9.0), bundle, &engine);
+            s.observe_buff(&apply("b", "permanent", -1.0), bundle, &engine);
+            s.observe_buff(&apply("other", "own", 2.0), bundle, &engine);
+            let mut foreign = apply("other", "foreign", 3.0);
+            foreign["sourceActorHash"] = json!("support");
+            s.observe_buff(&foreign, bundle, &engine);
+
+            for offset in [999., 1000., 1999., 2000., 1500., 3000.] {
+                let expected = full_scan(&s, "a", "b", t + offset);
+                s.expire_buffs(t + offset, &engine);
+                let got: Vec<_> = s.pair_effects("a", "b").cloned().collect();
+                check_order(&got, &expected);
+                assert_eq!(got.len(), 2);
+                if offset == 2000.0 {
+                    assert_eq!(s.attrs["other"].absent_own_personal_buffs, [EFFECT]);
+                    assert!(s.attrs["other"].absent_personal_buffs.is_empty());
+                }
+            }
+            assert_eq!(s.attrs["other"].absent_personal_buffs, [EFFECT]);
+            assert_eq!(s.next_buff_expiry_ms, t + 9000.0);
+
+            // A later arrival can have an earlier clock and move the
+            // deadline backwards. Expired effects must not reappear.
+            let mut older = apply("z", "late", 5.0);
+            older["observedAt"] = json!("2026-01-01T00:00:00Z");
+            s.observe_buff(&older, bundle, &engine);
+            assert_eq!(s.next_buff_expiry_ms, t + 4000.0);
+            s.expire_buffs(t + 4000.0, &engine);
+            assert!(!s.buffs.contains_key("z:late"));
+            s.expire_buffs(t + 9000.0, &engine);
+            assert_eq!(s.buffs.len(), 1);
+            assert!(s.buffs.contains_key("b:permanent"));
+            s.mark_gap();
+            assert!(s.buffs.is_empty() && s.next_buff_expiry_ms.is_infinite());
+            s.observe_buff(&apply("a", "reset", 1.0), bundle, &engine);
+            assert_eq!(s.next_buff_expiry_ms, t + 1000.0);
+            s.observe_encounter(&json!({
+                "kind":"encounter-identity","initial":true,"spaceHash":"new","observedAt":AT
+            }));
+            assert!(s.buffs.is_empty() && s.next_buff_expiry_ms.is_infinite());
+        }
+    }
+
+    #[test]
+    fn frozen_actor_tables_share_unchanged_ticks_and_never_mutate_prior_state() {
+        let cfg = config();
+        let presets = cfg.schema_profiles.valid_presets();
+        let engine = rules();
+        let hp = |actor: &str, value: i64| json!({
+            "status":"decoded-observation", "targetActorHash":actor, "attribute":"HP", "value":value
+        });
+        let qi = |actor: &str, weak: Option<bool>| json!({
+            "kind":"target-qi-state", "observedAt":AT, "targetActorHash":actor, "weak":weak
+        });
+        let tick = |s: &mut SimpleRdpsStream, record: u64| {
+            let counter = CumulativeCounterSnapshot {
+                observed_at: AT.into(), transport_record_ordinal: Some(record),
+                npc_no: 1, time_cost_seconds: 1.0,
+                actors: vec![CumulativeCounterActor {
+                    id_hash: "actor-0".into(), damage: record as f64, heal: 0.0, absorb_dmg: 0.0,
+                }],
+            };
+            assert!(s.accept_statistic(&counter, &cfg.scoped_catalog, &presets, false));
+            s.current.as_ref().unwrap().stat_history.last().unwrap().jump.clone().unwrap()
+        };
+        for bundle in [&cfg.rdps_legacy, &cfg.rdps_v49] {
+            let mut s = stream(bundle);
+            s.observe_encounter(&json!({
+                "kind":"boss-battle-state", "active":true, "previousActive":false,
+                "spaceHash":"fixture", "observedAt":AT
+            }));
+            for i in 0..40 {
+                let actor = format!("actor-{i}");
+                s.observe_attribute(&hp(&actor, 100));
+                s.observe_buff(&apply(&actor, "one", 10.0), bundle, &engine);
+                s.observe_encounter(&qi(&actor, None));
+            }
+            let first = tick(&mut s, 1);
+            assert_eq!(first.attributes.len(), 40);
+            assert_eq!(first.revisions.len(), 40);
+            assert_eq!(first.weak.len(), 40);
+            for i in 2..=32 {
+                s.observe_encounter(&qi("actor-0", None));
+                let next = tick(&mut s, i);
+                assert!(Arc::ptr_eq(&next.attributes, &first.attributes));
+                assert!(Arc::ptr_eq(&next.revisions, &first.revisions));
+                assert!(Arc::ptr_eq(&next.weak, &first.weak));
+            }
+
+            s.observe_attribute(&hp("actor-0", 90));
+            let separated = Arc::as_ptr(&s.attrs);
+            s.observe_attribute(&hp("actor-0", 80));
+            assert_eq!(separated, Arc::as_ptr(&s.attrs));
+            let changed = tick(&mut s, 33);
+            assert!(!Arc::ptr_eq(&changed.attributes, &first.attributes));
+            assert!(Arc::ptr_eq(&changed.revisions, &first.revisions));
+            assert!(Arc::ptr_eq(&changed.weak, &first.weak));
+            assert!(Arc::ptr_eq(&changed.attributes["actor-1"], &first.attributes["actor-1"]));
+            assert!(Arc::ptr_eq(
+                changed.attributes.get_key_value("actor-0").unwrap().0,
+                first.attributes.get_key_value("actor-0").unwrap().0,
+            ));
+            assert_eq!(changed.attributes["actor-0"].current_hp, Some(80.0));
+
+            s.observe_buff(&apply("actor-0", "one", 20.0), bundle, &engine);
+            s.observe_encounter(&qi("actor-0", Some(false)));
+            let refreshed = tick(&mut s, 34);
+            assert!(Arc::ptr_eq(&refreshed.attributes, &changed.attributes));
+            assert!(!Arc::ptr_eq(&refreshed.revisions, &first.revisions));
+            assert!(!Arc::ptr_eq(&refreshed.weak, &first.weak));
+            assert_eq!(refreshed.weak.get("actor-0"), Some(&Some(false)));
+            assert_eq!(refreshed.revisions["actor-0"], 3);
+            s.mark_gap();
+            assert!(s.weak.is_empty());
+            assert_eq!(first.attributes["actor-0"].current_hp, Some(100.0));
+            assert_eq!(first.revisions["actor-0"], 1);
+            assert_eq!(first.weak.get("actor-0"), Some(&None));
+            assert!(!first.weak.contains_key("missing"));
+            assert_eq!(refreshed.attributes["actor-0"].current_hp, Some(80.0));
+            assert_eq!(refreshed.revisions["actor-0"], 3);
+            assert_eq!(refreshed.weak.get("actor-0"), Some(&Some(false)));
+        }
+    }
+
+    #[test]
+    fn admitted_credit_matches_the_original_full_scan_bit_for_bit() {
+        let cfg = config();
+        let bundle = &cfg.rdps_v49;
+        let engine = PersonalBuffEngine::from_raw(bundle.personal_buffs_raw.clone());
+        let context = bundle.policy.rules["404017"].attacker_buff.unwrap();
+        let mut s = stream(bundle);
+        s.npcs.insert("a0".into());
+        for (actor, owner, id) in [
+            ("a", "a", context), ("a0", "support", 404017), ("a1", "support", 404017),
+        ] {
+            let mut row = apply(actor, "one", 30.0);
+            row["buffNo"] = json!(id);
+            row["sourceActorHash"] = json!(owner);
+            s.observe_buff(&row, bundle, &engine);
+        }
+        let at = "2026-01-01T00:00:02Z";
+        let expected = full_scan(&s, "a", "a0", parse_rfc3339_ms(at).unwrap());
+        assert_eq!(expected.len(), 2);
+        let hit = s.observe_damage(
+            "a", "a0", 116.0, None, Some(2020420101), Some(0), None,
+            at, Some(1), "synthetic", None, Some(1), bundle, &cfg.baseline, &engine,
+        ).unwrap();
+        check_order(&hit.hit_input.effects, &expected);
+        let mut input = hit.hit_input.clone();
+        input.effects = expected;
+        let old = simple_hit_credit(bundle, &cfg.baseline, &engine, &input).unwrap();
+        assert_eq!(hit.result.credit.len(), 1);
+        assert_eq!(hit.result.gain.to_bits(), old.gain.to_bits());
+        assert_eq!(json!(hit.result), json!(old));
     }
 }
 
