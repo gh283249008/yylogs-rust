@@ -222,7 +222,6 @@ pub fn resolve_display_school(
     raw_calcpoint_id: Option<i64>,
     current_kungfu: Option<i64>,
 ) -> Option<OverlaySchoolEntry> {
-    let delegate_legacy = true;
     if is_current_v49 {
         if let Some(disp) = v49_display {
             let s = raw_skill_id.and_then(|id| disp.skills.get(&id.to_string()));
@@ -288,22 +287,12 @@ pub fn resolve_display_school(
         }
     }
 
-    if delegate_legacy {
-        let mut candidates = Vec::new();
-        if let Some(sid) = raw_skill_id {
-            candidates.push(sid.to_string());
-        }
-        if let Some(cp) = raw_calcpoint_id {
-            candidates.push((cp / 100).to_string());
-        }
-        for key in candidates {
-            if let Some(school_id) = overlay_schools.skills.get(&key) {
-                if let Some(meta) = overlay_schools.schools.get(&school_id.to_string()) {
-                    if !meta.placeholder {
-                        return Some(meta.clone());
-                    }
-                }
-            }
+    // As in the 0.5.12 display feed, a skill explicitly mapped to a
+    // placeholder is a terminal result, not permission to try the point prefix.
+    for key in [raw_skill_id, raw_calcpoint_id.map(|cp| cp / 100)].into_iter().flatten() {
+        if let Some(school_id) = overlay_schools.skills.get(&key.to_string()) {
+            return overlay_schools.schools.get(&school_id.to_string())
+                .filter(|meta| !meta.placeholder).cloned();
         }
     }
     None

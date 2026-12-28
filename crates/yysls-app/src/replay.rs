@@ -3,7 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+use crossbeam_channel::{bounded, Receiver, TryRecvError};
+use yysls_storage::{SourceReader, UploadFormatLimits};
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -138,6 +142,67 @@ impl HistoryReader {
         Ok(())
     }
 
+    // Older battle folders have no schools.json. Infer display colours only
+    // from events visible at this snapshot, never as rDPS input.
+    fn restore_schools(
+        &mut self, bundle: &AppConfigBundle, dir: &Path, row: &Value, cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let Some(fight) = self.model.current.as_ref() else { return Ok(()) };
+        if fight.actors.keys().all(|id| self.schools.primary_for(id).is_some()) { return Ok(()); }
+        let Some(clock) = fight.encounter_clock.as_ref() else { return Ok(()) };
+        let Some(from) = parse_rfc3339_ms(&clock.start_observed_at) else { return Ok(()) };
+        let Some(through) = parse_rfc3339_ms(&fight.last_observed_at) else { return Ok(()) };
+        let until = clock.end_observed_at.as_deref().and_then(parse_rfc3339_ms)
+            .unwrap_or(through).min(through);
+        let ordinal = row.pointer("/transport/recordOrdinal").or_else(|| row.get("transportRecordOrdinal"))
+            .and_then(Value::as_u64);
+        let mut source = dir;
+        if !dir.join("damage-events.jsonl").is_file() && !dir.join("damage-events.jsonl.gz").is_file() {
+            let Some(parent) = dir.parent().filter(|p| p.file_name().is_some_and(|s| s == "battles"))
+                .and_then(Path::parent) else { return Ok(()) };
+            source = parent;
+        }
+        let mut reader = SourceReader::open(source, true, UploadFormatLimits::from(&bundle.upload_format))?;
+        let version = fight.display_game_data_sha.as_deref();
+        let current = bundle.is_current_v49(version);
+        let mut restored = SchoolDisplayTracker::default();
+        reader.each_jsonl("damage-events.jsonl", None, |event| {
+            if cancelled.load(Ordering::Relaxed) { return Ok(false); }
+            if event.pointer("/source/sessionId").and_then(Value::as_str) != Some(fight.session_id.as_str()) {
+                return Ok(true);
+            }
+            let at = event.get("observedAt").and_then(Value::as_str).and_then(parse_rfc3339_ms);
+            if at.is_some_and(|t| t > through)
+                || ordinal.zip(event.get("transportRecordOrdinal").and_then(Value::as_u64))
+                    .is_some_and(|(cut, hit)| hit > cut)
+            { return Ok(false); }
+            if !at.is_some_and(|t| t >= from && t <= until) { return Ok(true); }
+            if let Some(marker) = event.pointer("/source/gameData/manifestSha256") {
+                if marker.as_str().is_none() || marker.as_str() != version { return Ok(true); }
+            }
+            let Some(actor) = event.get("sourceActorHash").and_then(Value::as_str)
+                .filter(|id| fight.actors.contains_key(*id)) else { return Ok(true) };
+            let Some(amount) = event.get("amount").and_then(Value::as_f64) else { return Ok(true) };
+            let number = |key: &str| event.get(key).and_then(|v| v.as_i64().or_else(|| {
+                let s = v.as_str()?;
+                let n = s.parse::<i64>().ok()?;
+                (n.to_string() == s).then_some(n)
+            }));
+            restored.observe_hit(
+                actor, event.get("targetActorHash").and_then(Value::as_str).unwrap_or(""),
+                amount, number("rawSkillId"), number("rawCalcpointId"), number("currentKungfu"),
+                current, Some(&bundle.rdps_v49_display), &bundle.overlay_schools,
+            );
+            Ok(true)
+        })?;
+        if !cancelled.load(Ordering::Relaxed) {
+            let mut combined = restored.export_primary_map();
+            combined.extend(self.schools.export_primary_map());
+            self.schools.load_primary_map(combined);
+        }
+        Ok(())
+    }
+
     fn view(&mut self, bundle: &AppConfigBundle, credit: Option<OverlayEstimate<'_>>) -> Option<OverlayEncounterView> {
         let last = self.model.current.as_ref().or_else(|| self.model.history.last())?;
         let policy = bundle.bundle_for_game_data(last.display_game_data_sha.as_deref());
@@ -214,6 +279,10 @@ fn battle_snapshot(battle: &Value) -> Result<Value> {
 }
 
 pub fn load_saved_view(bundle: &AppConfigBundle, file: &Path) -> Result<Option<OverlayEncounterView>> {
+    load_snapshot(bundle, file, &AtomicBool::new(false))
+}
+
+fn load_snapshot(bundle: &AppConfigBundle, file: &Path, cancelled: &AtomicBool) -> Result<Option<OverlayEncounterView>> {
     let dir = file.parent().context("missing capture directory")?;
     let mut reader = HistoryReader::new(dir);
     let document: Value = serde_json::from_reader(fs::File::open(file)?)?;
@@ -223,6 +292,10 @@ pub fn load_saved_view(bundle: &AppConfigBundle, file: &Path) -> Result<Option<O
     if reader.model.current.is_none() {
         return Ok(None);
     }
+
+    // The display feed is optional. A bad sidecar must not hide verified counters.
+    let _ = reader.restore_schools(bundle, dir, &row, cancelled);
+    if cancelled.load(Ordering::Relaxed) { return Ok(None); }
 
     // Prefer the atomic snapshot. Reading a sibling is only a fallback, and all
     // candidates have to match the actual observed counters.
@@ -240,6 +313,37 @@ pub fn load_saved_view(bundle: &AppConfigBundle, file: &Path) -> Result<Option<O
         }
     }
     Ok(reader.view(bundle, None))
+}
+
+/// Loading a long session on the event thread would freeze live overlays.
+/// Dropping the pending job cancels scanning and disconnects stale results.
+pub struct HistoryJob {
+    cancelled: Arc<AtomicBool>,
+    rx: Receiver<Result<Option<OverlayEncounterView>>>,
+}
+
+impl HistoryJob {
+    pub fn start(bundle: Arc<AppConfigBundle>, path: PathBuf) -> Result<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let (tx, rx) = bounded(1);
+        std::thread::Builder::new().name("history-view".into()).spawn(move || {
+            let _ = tx.send(load_snapshot(&bundle, &path, &stop));
+        })?;
+        Ok(Self { cancelled, rx })
+    }
+
+    pub fn poll(&self) -> Option<Result<Option<OverlayEncounterView>>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("读取记录中断"))),
+        }
+    }
+}
+
+impl Drop for HistoryJob {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
 }
 
 pub fn replay_statistics(bundle: &AppConfigBundle, dir: &Path) -> Result<(usize, Option<OverlayEncounterView>)> {
@@ -284,6 +388,56 @@ pub fn saved_fights(bundle: &AppConfigBundle, dir: &Path) -> Result<Vec<OverlayE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn old_school_display_obeys_clock_session_ordinal_and_placeholder() {
+        use std::io::Write;
+        let cfg = Arc::new(AppConfigBundle::load(&crate::collector_engine::resolve_resources_root()).unwrap());
+        let dir = std::env::temp_dir().join(format!("rust-school-history-{}", std::process::id()));
+        let battle = dir.join("battles/one");
+        fs::create_dir_all(&battle).unwrap();
+        let snapshot = battle.join("latest.json");
+        let sid = "legacy";
+        let start = "2026-01-01T00:00:05Z";
+        let end = "2026-01-01T00:00:09Z";
+        let time = "2026-01-01T00:00:10Z";
+        let row = json!({
+            "source":{"sessionId":sid}, "npcNo":1, "observedAt":time, "timeCostSeconds":4.0,
+            "transport":{"recordOrdinal":6},
+            "encounterClock":{"spaceHash":"map","npcNo":1,"startObservedAt":start,"endObservedAt":end},
+            "actors":[{"idHash":"a","damage":100.0},{"idHash":"b","damage":50.0}]
+        });
+        fs::write(&snapshot, row.to_string()).unwrap();
+        let file = dir.join("damage-events.jsonl");
+        let mut writer = fs::File::create(&file).unwrap();
+        for (seq,session,actor,at,skill,amount) in [
+            (1,sid,"a","2026-01-01T00:00:04Z",20301120,999),
+            (2,"other","a",start,20301120,999), (3,sid,"a",start,20601113,10),
+            (4,sid,"b",start,20601001,50), (5,sid,"a",end,20301120,2),
+            (6,sid,"a",time,20301120,999), (7,sid,"a",end,20301120,999)
+        ] {
+            writeln!(writer, "{}", json!({"source":{"sessionId":session},"observedAt":at,
+                "sourceActorHash":actor,"targetActorHash":"npc","amount":amount,
+                "rawSkillId":skill,"rawCalcpointId":2060111201,"transportRecordOrdinal":seq})).unwrap();
+        }
+        drop(writer);
+        let job = HistoryJob::start(cfg, snapshot.clone()).unwrap();
+        let result = job.rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap().unwrap();
+        let actor = |id: &str| result.actors.iter().find(|a| a.id == id).unwrap();
+        assert_eq!(actor("a").school_name.as_deref(), Some("九重春色"));
+        assert!(actor("b").school_name.is_none());
+        assert!(actor("a").rdps.is_none());
+        assert_eq!(result.total_damage, 150.0);
+        assert!(result.qi_damage.is_none());
+        let cancelled = Arc::clone(&job.cancelled);
+        drop(job);
+        assert!(cancelled.load(Ordering::Relaxed));
+        fs::remove_file(snapshot).unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(&battle).unwrap();
+        fs::remove_dir(dir.join("battles")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn history_accepts_only_the_enclosing_battle_and_resumes_the_last_live_frame() {

@@ -88,6 +88,7 @@ struct CollectorAppState {
     bounds_main: WindowBounds,
     bounds_buff: WindowBounds,
     bounds_boss: WindowBounds,
+    history_job: Option<crate::replay::HistoryJob>,
     replay: crate::replay::LiveDuringReplay,
     main_state: MainOverlayState,
     buff_state: BuffOverlayState,
@@ -410,12 +411,15 @@ impl CollectorAppState {
         out
     }
 
-    fn load_saved_latest_file(&mut self, file: &Path) {
-        let Ok(Some(view)) = crate::replay::load_saved_view(&self.bundle, file) else {
-            return;
-        };
-        self.replay.select(&mut self.main_state, view);
-        self.redraw_main();
+    fn poll_history(&mut self) -> Option<Result<()>> {
+        let result = self.history_job.as_ref()?.poll()?;
+        self.history_job = None;
+        Some(result.and_then(|view| {
+            let view = view.ok_or_else(|| anyhow!("该记录没有可用的已确认统计。"))?;
+            self.replay.select(&mut self.main_state, view);
+            if unsafe { IsWindowVisible(self.hwnd_main) }.as_bool() { self.redraw_main(); }
+            Ok(())
+        }))
     }
 
     fn apply_boss_hp_action(&mut self, action: BossHpMenuAction) {
@@ -524,6 +528,16 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction) {
         app.data_root.clone(), Arc::clone(&app.stop_flag),
     ))) else { return };
     match action {
+        TrayAction::SelectHistory(path) => {
+            let error = with_app(|app| {
+                app.history_job = None;
+                match crate::replay::HistoryJob::start(Arc::clone(&app.bundle), path) {
+                    Ok(job) => { app.history_job = Some(job); None }
+                    Err(e) => Some(e),
+                }
+            });
+            if let Some(e) = error { msg_warn(hwnd, "读取本地记录", &e.to_string()); }
+        }
         TrayAction::OpenFolder => {
             let dir = resolve_capture_root(&data_root);
             let _ = fs::create_dir_all(&dir);
@@ -596,10 +610,10 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction) {
             },
             TrayAction::ToggleBossHpLock => app.toggle_boss_lock(),
             TrayAction::LiveCapture => {
+                app.history_job = None;
                 app.replay.resume(&mut app.main_state);
                 app.redraw_main();
             }
-            TrayAction::SelectHistory(file) => app.load_saved_latest_file(&file),
             TrayAction::Quit => {
                 app.stop_flag.store(true, Ordering::SeqCst);
                 unsafe { PostQuitMessage(0) };
@@ -633,6 +647,9 @@ unsafe extern "system" fn main_overlay_wndproc(
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == TIMER_UI_POLL => {
+            if let Some(Err(e)) = with_app(CollectorAppState::poll_history) {
+                msg_warn(hwnd, "读取本地记录", &e.to_string());
+            }
             let requested = with_app(|app| {
                 let mut dirty_main = false;
                 let mut dirty_buff = false;
@@ -1351,6 +1368,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         bounds_main,
         bounds_buff,
         bounds_boss,
+        history_job: None,
         replay: Default::default(),
         main_state: MainOverlayState {
             show_given: col_prefs.show_given,
