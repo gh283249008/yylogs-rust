@@ -1,5 +1,6 @@
 //! Restore a single saved counter, never a blend of different roster snapshots.
 //! This path runs only when a user selects a completed battle.
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{ensure, Result};
@@ -26,7 +27,8 @@ fn in_battle(battle: &Value, row: &Value) -> bool {
 /// the end event. The live time limit remains unchanged. On failure the
 /// original snapshot stays intact and is still available for display.
 pub fn restore_history_settlement(
-    reader: &mut SourceReader, battle: &Value, terminal: &mut Value, cancelled: &AtomicBool,
+    dir: &Path, limits: crate::UploadFormatLimits, battle: &Value,
+    terminal: &mut Value, cancelled: &AtomicBool,
 ) -> Result<bool> {
     let saved = &battle["statistics"];
     let credit = &battle["attribution"];
@@ -46,10 +48,16 @@ pub fn restore_history_settlement(
 
     // Most battles end above. Only inspect this battle's own sidecar if the
     // last roster disagrees with the independent final damage witness.
+    let Some(parent) = dir.parent().filter(|p| p.file_name().is_some_and(|name| name == "battles"))
+        else { return Ok(false) };
+    let Some(root) = parent.parent() else { return Ok(false) };
+    let Some(key) = dir.file_name().and_then(|s| s.to_str()) else { return Ok(false) };
+    let mut reader = SourceReader::open(root, false, limits)?;
+    let sidecar = format!("battles/{key}/statistics.jsonl");
     let mut best = None;
     let mut previous: Option<(u64, u64, f64)> = None;
     let mut reached = false;
-    reader.each_jsonl("statistics.jsonl", Some(end), |row| {
+    reader.each_jsonl(&sidecar, Some(end), |row| {
         if cancelled.load(Ordering::Relaxed) { return Ok(false); }
         let stamp = row["sequence"].as_u64().zip(ordinal_of(&row))
             .zip(row["observedAt"].as_str().and_then(parse_ms));
@@ -114,15 +122,18 @@ mod tests {
 
     fn recover(battle: &Value, rows: &[Value], cancel: bool) -> Option<Value> {
         let base = package_workspace(&std::env::temp_dir().join("history"), "history").unwrap();
-        let file = base.join("statistics.jsonl");
+        let dir = base.join("battles/example");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("statistics.jsonl");
         let bytes = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
         fs::write(&file, &bytes).unwrap();
-        let mut reader = SourceReader::open(&base, false, UploadFormatLimits::default()).unwrap();
         let mut row = battle["statistics"].clone();
-        let ok = restore_history_settlement(&mut reader, battle, &mut row, &AtomicBool::new(cancel))
+        let ok = restore_history_settlement(&dir, UploadFormatLimits::default(), battle, &mut row, &AtomicBool::new(cancel))
             .unwrap_or(false);
         assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
         fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(base.join("battles")).unwrap();
         fs::remove_dir(base).unwrap();
         if ok { Some(row) } else {
             assert_eq!(row, battle["statistics"]);

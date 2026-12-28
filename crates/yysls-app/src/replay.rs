@@ -338,10 +338,9 @@ fn load_snapshot(bundle: &AppConfigBundle, file: &Path, cancelled: &AtomicBool) 
     {
         if battle.is_none() { battle = read_optional(&dir.join("battle.json")); }
         if let Some(doc) = &battle {
-            let mut source = SourceReader::open(dir, false, UploadFormatLimits::from(&bundle.upload_format))?;
             // A missing or broken optional stream must not hide the original.
             witnessed = yysls_storage::preparser::restore_history_settlement(
-                &mut source, doc, &mut row, cancelled,
+                dir, UploadFormatLimits::from(&bundle.upload_format), doc, &mut row, cancelled,
             ).unwrap_or(false);
         }
     }
