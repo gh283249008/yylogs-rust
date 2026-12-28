@@ -60,7 +60,7 @@ function Test-AllowedRustRelPath([string]$rel) {
     }
     $parts = $rel.Split('/')
     foreach ($segment in $parts) {
-        if (-not $segment -or $segment -match '[ .]$|^(node_modules|runtime|__pycache__|commander(\.|$)|tide-forecast\.json$)|-callouts\.json$') {
+        if (-not $segment -or $segment -match '[ .]$|^(node_modules|runtime|__pycache__|tide-forecast\.json)$|^commander(\.|$)|-callouts\.json$') {
             return $false
         }
     }
