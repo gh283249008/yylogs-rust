@@ -209,7 +209,7 @@ impl TrayHost {
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(hlbl.as_ptr()));
 
             add_item(CMD_OPEN_FOLDER, "打开记录文件夹", Default::default());
-            add_item(CMD_STATUS, "状态与版本", Default::default());
+            add_item(CMD_STATUS, "首页 · 状态与版本", Default::default());
             if let Some(ref dv) = state.update_downloading_version {
                 add_item(
                     CMD_CHECK_UPDATE,

@@ -15,6 +15,10 @@ use crate::ledger::{atomic_write_json, read_json_value};
 use crate::upload_resume::{self, PreparseStamp, ResumeKeys};
 use crate::yylogs_pkg::{inspect_package, UploadFormatLimits};
 
+#[path = "report_library.rs"]
+mod report_library;
+pub use report_library::{ReportDetail, ReportFight, ReportLibrary, ReportSummary};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadClientConfig {
@@ -74,6 +78,8 @@ impl UploadClientConfig {
 pub struct UploadUser {
     pub id: Value,
     #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
@@ -108,18 +114,19 @@ pub struct ServerImportTask {
     pub error: Option<String>,
 }
 
-// A create response only includes status for an already completed report.
-// Resume and polling responses must always include the server's status.
+fn valid_path_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
 impl ServerImportTask {
     fn check_id(id: &str) -> Result<()> {
-        anyhow::ensure!(
-            !id.is_empty() && id.len() <= 128
-                && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
-            "服务器任务编号无效"
-        );
+        anyhow::ensure!(valid_path_id(id), "服务器任务编号无效");
         Ok(())
     }
 
+    // A create response only includes status for an already completed report.
+    // Resume and polling responses must always include the server's status.
     fn decode(mut value: Value, existing: Option<&str>) -> Result<Self> {
         if existing.is_none() {
             if let Some(row) = value.as_object_mut() {
@@ -214,6 +221,8 @@ pub struct UploadProgress {
 #[derive(Debug, Clone)]
 pub struct UploadComplete {
     pub id: String,
+    /// Only the server's canonical code can identify a web report.
+    pub report_code: Option<String>,
     pub url: String,
     pub mode: Option<String>,
 }
@@ -275,7 +284,22 @@ impl UploadClient {
         method: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Value)> {
-        let url = format!("{}{}", self.config.origin, route);
+        // A stop must not abort the DELETE itself. Once POST has started,
+        // read the new id so we can either cancel or resume it.
+        let cancellable = method == "GET" && self.is_active();
+        let resp = self.send_json(route, method, body, cancellable.then_some(&self.cancel), &[])?;
+        Self::response(resp)
+    }
+
+    fn send_json(
+        &self,
+        route: &str,
+        method: &str,
+        body: Option<&Value>,
+        cancel: Option<&Arc<AtomicBool>>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<HttpResponse> {
+        let url = format!("{}{}", self.config.origin.trim_end_matches('/'), route);
         let payload = body.map(serde_json::to_vec).transpose()?;
         let csrf = self.csrf.lock().unwrap().clone();
         let mut headers: Vec<(&str, &str)> = vec![
@@ -285,17 +309,8 @@ impl UploadClient {
         if !csrf.is_empty() {
             headers.push(("x-csrf-token", csrf.as_str()));
         }
-        // A stop must not abort the DELETE itself. Once POST has started,
-        // read the new id so we can either cancel or resume it.
-        let cancellable = method == "GET" && self.is_active();
-        let resp = self.http.send(
-            method,
-            &url,
-            &headers,
-            payload.as_deref(),
-            cancellable.then_some(&self.cancel),
-        )?;
-        Self::response(resp)
+        headers.extend_from_slice(extra_headers);
+        self.http.send(method, &url, &headers, payload.as_deref(), cancel)
     }
 
     fn response(resp: HttpResponse) -> Result<(u16, Value)> {
@@ -721,10 +736,13 @@ impl UploadClient {
                 let _ = self.save_state(&state);
             }
             emit("complete", Some(job.id.clone()));
-            let code_or_id = job.code.clone().unwrap_or_else(|| job.id.clone());
+            let report_code = job.code.filter(|code| valid_path_id(code));
+            let url = report_code.as_deref().and_then(|code| self.report_url(code).ok())
+                .unwrap_or_default();
             Ok(UploadComplete {
-                id: code_or_id,
-                url: format!("{}/?report={}", self.config.origin, job.id),
+                id: report_code.clone().unwrap_or(job.id),
+                report_code,
+                url,
                 mode: pack.mode,
             })
         })();

@@ -3,6 +3,8 @@
 mod driver_setup;
 mod collector_engine;
 mod collector_ui;
+mod home;
+mod home_reports;
 mod uploader_ui;
 mod package_jobs;
 mod replay;
@@ -39,6 +41,7 @@ fn relaunch_for_update(
     detail: &str,
 ) -> bool {
     let can_restart = || {
+        if !uploader && !collector_ui::can_exit(hwnd) { return false; }
         if yysls_storage::updater::has_active_sibling_or_capture(ctx, std::process::id()).0 {
             yysls_overlay::msg_info(hwnd, "更新已就绪",
                 "采集器或上传器仍在运行。请先完成当前操作，两个程序都退出后，下次启动时会应用更新。");

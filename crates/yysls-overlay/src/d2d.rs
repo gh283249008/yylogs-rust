@@ -558,6 +558,23 @@ impl LayeredSurface {
         }
     }
 
+    pub fn fill_polygon(&self, points: &[(f32, f32)], color: D2D1_COLOR_F) -> Result<()> {
+        if points.len() < 3 { return Ok(()); }
+        let brush = self.solid_brush(color)?;
+        unsafe {
+            let path = self.d2d_factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(D2D_POINT_2F { x: points[0].0, y: points[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+            for &(x, y) in &points[1..] {
+                sink.AddLine(D2D_POINT_2F { x, y });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.rt.FillGeometry(&path, &brush, None);
+        }
+        Ok(())
+    }
+
     /// Fills a clockwise pie wedge starting from 12 o'clock (`fraction` in `0.0..=1.0`).
     pub fn fill_pie_clockwise(&self, cx: f32, cy: f32, r: f32, fraction: f32, color: D2D1_COLOR_F) {
         let f = fraction.clamp(0.0, 1.0);
@@ -741,6 +758,14 @@ impl LayeredSurface {
             self.bitmap.CopyPixels(&rc, stride, pixels)?;
         }
         Ok(pixels)
+    }
+
+    /// Blit a previously prepared opaque frame, including clipped button regions.
+    /// The UI thread refreshes it via copy_pixels only after a state change.
+    pub fn paint_cached(&self, dc: HDC, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
+        unsafe { BitBlt(dc, 0, 0, w, h, self.buffer.dc, x, y, SRCCOPY)?; }
+        Ok(())
     }
 
     /// Presents premultiplied BGRA pixels to a Win32 layered HWND (`UpdateLayeredWindow`).

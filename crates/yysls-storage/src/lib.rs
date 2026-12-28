@@ -34,8 +34,9 @@ pub use updater::{
 };
 pub use upload_client::{
     cleanup_after_completed_upload, is_pid_alive, is_session_active_in_collector,
-    lookup_package_lineage, record_package_lineage, CleanupOutcome, ServerImportTask, UploadClient,
-    UploadClientConfig, UploadComplete, UploadProgress, UploadUser, UploaderSettings,
+    lookup_package_lineage, record_package_lineage, CleanupOutcome, ReportDetail, ReportFight,
+    ReportLibrary, ReportSummary, ServerImportTask, UploadClient, UploadClientConfig, UploadComplete,
+    UploadProgress, UploadUser, UploaderSettings,
 };
 pub use yylogs_pkg::{
     create_upload_package, default_upload_path, export_filtered_package, inspect_package,

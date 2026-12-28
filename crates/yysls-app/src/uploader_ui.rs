@@ -3,29 +3,33 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use crossbeam_channel::{unbounded, Receiver, Sender};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, FillRect, InvalidateRect, SetBkColor, SetTextColor, UpdateWindow,
     DT_RIGHT, HDC, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetDlgItem, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PeekMessageW, PostQuitMessage,
+    FindWindowW, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW,
+    PeekMessageW, PostMessageW, PostQuitMessage, SetForegroundWindow,
     RegisterClassW, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, BS_OWNERDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
     ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, HMENU, IDC_ARROW, LB_GETCARETINDEX, LB_GETSELCOUNT, LB_GETSELITEMS,
     LBS_EXTENDEDSEL, LBS_HASSTRINGS, LBS_MULTIPLESEL, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
     LB_ADDSTRING,
     LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETITEMHEIGHT, LB_SETSEL, MSG, PM_REMOVE,
-    SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_NCDESTROY,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
     WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
     WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -57,7 +61,9 @@ use yysls_storage::{
 use crate::package_jobs::{self, Choice, Input, package_key};
 use crate::collector_engine::resolve_capture_root;
 
-const TIMER_UPLOADER_POLL: usize = 2;
+const WM_WORKER_READY: u32 = WM_APP + 102;
+const TIMER_RETRY_DISPATCH: usize = 2;
+const UPLOADER_CLASS: &str = "YyslsUploaderDarkCls";
 
 const ID_REFRESH_SESSIONS: i32 = 201;
 const ID_CHANGE_SOURCE: i32 = 202;
@@ -128,7 +134,69 @@ enum WorkerMsg {
     UpdateCheck(Result<UpdateState, String>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Host {
+    Standalone,
+    Integrated,
+    Preview,
+}
+
+// The named object guards the shared upload queue and resume file. Keeping it
+// alive only while the window exists also permits reopening in the same process.
+struct UploaderMutex(HANDLE);
+
+impl UploaderMutex {
+    fn acquire() -> Result<Option<Self>> {
+        let name = to_wide("Local\\YyslsLogsRustUploaderSingleton");
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr()))? };
+        let already_open = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let guard = Self(handle);
+        if already_open {
+            let class = to_wide(UPLOADER_CLASS);
+            if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
+                activate_workbench(hwnd);
+            }
+            return Ok(None);
+        }
+        Ok(Some(guard))
+    }
+}
+
+impl Drop for UploaderMutex {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
+    }
+}
+
+// One queued wake per batch. Rapid progress reports replace the last progress
+// text while terminal events and package selections keep their exact order.
+struct WorkerMailbox {
+    window: usize,
+    messages: Mutex<Vec<WorkerMsg>>,
+}
+
+impl WorkerMailbox {
+    fn send(&self, message: WorkerMsg) -> Result<()> {
+        let mut messages = self.messages.lock().unwrap();
+        if messages.is_empty() {
+            unsafe { PostMessageW(HWND(self.window as _), WM_WORKER_READY, WPARAM(0), LPARAM(0))?; }
+        }
+        Self::push(&mut messages, message);
+        Ok(())
+    }
+
+    fn push(messages: &mut Vec<WorkerMsg>, message: WorkerMsg) {
+        match (messages.last_mut(), message) {
+            (Some(WorkerMsg::UploadProgress(old)), WorkerMsg::UploadProgress(next))
+            | (Some(WorkerMsg::StatusLog(old)), WorkerMsg::StatusLog(next)) => *old = next,
+            (_, next) => messages.push(next),
+        }
+    }
+}
+
 struct UploaderState {
+    host: Host,
+    _instance: Option<UploaderMutex>,
     bundle: Arc<AppConfigBundle>,
     resources_root: PathBuf,
     data_root: PathBuf,
@@ -145,6 +213,7 @@ struct UploaderState {
     scanning: bool,
     load_request: u64,
     loading_fights: bool,
+    inspecting: Option<u64>,
     close_pending: bool,
     batch_stop: Arc<AtomicBool>,
     current_session_idx: Option<usize>,
@@ -153,8 +222,7 @@ struct UploaderState {
     packages: Vec<PathBuf>,
     tasks: Vec<ServerImportTask>,
     client: Arc<UploadClient>,
-    tx: Sender<WorkerMsg>,
-    rx: Receiver<WorkerMsg>,
+    tx: Arc<WorkerMailbox>,
     busy_update: bool,
     update_ready: Option<String>,
     busy_account: bool,
@@ -231,6 +299,37 @@ fn ui_repaint() {
 }
 
 impl UploaderState {
+    fn busy(&self) -> bool {
+        self.busy_upload || self.busy_generate || self.busy_account || self.busy_update
+            || self.scanning || self.loading_fights || self.inspecting.is_some()
+    }
+
+    fn next_inspection(&mut self) -> Option<(Input, u64)> {
+        if self.inspecting.is_some() || !self.loading_fights || self.host == Host::Preview {
+            return None;
+        }
+        if self.close_pending {
+            self.loading_fights = false;
+            return None;
+        }
+        let Some(input) = self.focused() else {
+            self.loading_fights = false;
+            return None;
+        };
+        self.inspecting = Some(self.load_request);
+        Some((input, self.load_request))
+    }
+
+    fn finish_inspection(&mut self, request: u64, key: &str) -> bool {
+        if self.inspecting != Some(request) { return false; }
+        self.inspecting = None;
+        if request != self.load_request || self.focused().is_none_or(|focus| focus.key() != key) {
+            return false;
+        }
+        self.loading_fights = false;
+        true
+    }
+
     fn session_root(&self, session: &ScannedSession) -> Option<(usize, &Path)> {
         let parent = session.session_dir.parent()?;
         self.source_roots.iter().enumerate().find(|(_, root)| root.as_path() == parent)
@@ -252,7 +351,7 @@ impl UploaderState {
 }
 
 fn update_allowed(a: &UploaderState) -> bool {
-    !a.busy_upload && !a.busy_generate && !a.busy_account && !a.close_pending && !a.busy_update
+    a.host == Host::Standalone && !a.close_pending && !a.busy()
 }
 
 fn prompt_ready_update() {
@@ -374,6 +473,7 @@ fn ui_refresh_sessions() {
     let job = UP_APP.with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
         let a = guard.as_mut()?;
+        if a.close_pending || a.scanning || a.host == Host::Preview { return None; }
         a.sessions.clear();
         a.current_session_idx = None;
         if a.focused_package.is_none() {
@@ -457,15 +557,15 @@ fn ui_load_fights(idx: Option<usize>, package: Option<PathBuf>) {
     let job = UP_APP.with(|cell| {
         let mut state = cell.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
+        if app.close_pending || app.host == Host::Preview { return None; }
+        if package.is_none() && idx.is_none_or(|i| i >= app.sessions.len()) { return None; }
         app.focused_package = package;
         app.current_session_idx = idx;
-        let source = app.focused()?;
         app.load_request += 1;
         app.loading_fights = true;
-        Some((source, app.load_request, app.hwnd_fights, app.hwnd_status_log,
-            app.hwnd_sessions, Arc::clone(&app.bundle), app.tx.clone()))
+        Some((app.hwnd_fights, app.hwnd_status_log, app.hwnd_sessions))
     });
-    let Some((input, request, hf, log, hs, cfg, tx)) = job else { return };
+    let Some((hf, log, hs)) = job else { return };
     unsafe {
         if idx.is_none() {
             SendMessageW(hs, LB_SETSEL, WPARAM(0), LPARAM(-1));
@@ -475,10 +575,26 @@ fn ui_load_fights(idx: Option<usize>, package: Option<PathBuf>) {
     ui_sync_button_states();
     ui_repaint();
     set_text(log, "正在读取场次…");
-    std::thread::spawn(move || {
+    start_fight_inspection();
+}
+
+// Rapid list navigation keeps one running inspection and the latest selection.
+fn start_fight_inspection() {
+    let job = UP_APP.with(|cell| {
+        let mut state = cell.try_borrow_mut().ok()?;
+        let app = state.as_mut()?;
+        let (input, request) = app.next_inspection()?;
+        Some((input, request, Arc::clone(&app.bundle), app.tx.clone()))
+    });
+    let Some((input, request, cfg, tx)) = job else { return };
+    let errors = tx.clone();
+    let key = input.key();
+    if let Err(e) = std::thread::Builder::new().name("fight-list".into()).spawn(move || {
         let result = package_jobs::inspect(&input, &cfg).map_err(|err| format!("{err:#}"));
         let _ = tx.send(WorkerMsg::FightsLoaded {request, key: input.key(), result});
-    });
+    }) {
+        let _ = errors.send(WorkerMsg::FightsLoaded {request, key, result: Err(e.to_string())});
+    }
 }
 
 fn ui_current_packages() -> Vec<PathBuf> {
@@ -563,7 +679,8 @@ fn ui_load_tasks(cancel: Option<String>) {
     let info = UP_APP.with(|cell| {
         let mut g = cell.try_borrow_mut().ok()?;
         let a = g.as_mut()?;
-        if a.busy_account || a.busy_upload || a.client.current_user().is_none() {
+        if a.close_pending || a.host == Host::Preview || a.busy_account || a.busy_upload
+            || a.client.current_user().is_none() {
             return None;
         }
         a.busy_account = true;
@@ -783,9 +900,10 @@ fn ui_start_upload() {
             let partial = prepared.partial;
             match up_res {
                 Ok(done) => {
-                    if !done.url.trim().is_empty() {
-                        last_url = Some(done.url.clone());
-                    }
+                    // A completed legacy job can lack a report code. Never leave
+                    // the previous package's link attached to that result.
+                    last_url = done.report_code.as_deref()
+                        .and_then(|code| client.report_url(code).ok());
                     let clean = if settings.auto_clean_packages && !prepared.unchanged(&bundle) {
                         yysls_storage::CleanupOutcome {
                             note: Some("上传期间源包已变化，已保留本地文件与原始记录".into()),
@@ -801,7 +919,12 @@ fn ui_start_upload() {
                             &settings,
                         )
                     };
-                    let mut line = format!("上传成功：{} -> {}", pkg.display(), done.url);
+                    let mut line = format!("已上传 {}", pkg.display());
+                    if let Some(url) = last_url.as_deref() {
+                        line.push_str(&format!(" → {url}"));
+                    } else {
+                        line.push_str("，网站没有返回报告编号，可在网页报告库查看");
+                    }
                     if clean.package_deleted {
                         line.push_str(" [已清理本地包]");
                     }
@@ -1777,28 +1900,22 @@ unsafe extern "system" fn uploader_wndproc(
                 return LRESULT(br);
             }
         }
-        WM_TIMER if wparam.0 == TIMER_UPLOADER_POLL => {
-            let msgs: Vec<WorkerMsg> = UP_APP.with(|cell| {
-                let Ok(g) = cell.try_borrow() else {
-                    return Vec::new();
-                };
-                let Some(app) = g.as_ref() else {
-                    return Vec::new();
-                };
-                let mut out = Vec::new();
-                while let Ok(m) = app.rx.try_recv() {
-                    out.push(m);
+        WM_WORKER_READY | WM_TIMER if msg == WM_WORKER_READY || wparam.0 == TIMER_RETRY_DISPATCH => {
+            let batch = UP_APP.with(|cell| {
+                let guard = cell.try_borrow_mut().ok()?;
+                let a = guard.as_ref().filter(|a| a.hwnd_main == hwnd)?;
+                let msgs = std::mem::take(&mut *a.tx.messages.lock().unwrap());
+                Some((msgs, a.hwnd_main, a.hwnd_status_log, a.hwnd_password,
+                    a.hwnd_upload_status, a.close_pending))
+            });
+            let Some((msgs, h_main, h_log, h_pass, h_up_status, closing)) = batch else {
+                // Retry only when a nested Windows callback currently owns UP_APP.
+                if msg == WM_WORKER_READY && hwnd != HWND::default() {
+                    SetTimer(hwnd, TIMER_RETRY_DISPATCH, 100, None);
                 }
-                out
-            });
-            let handles = UP_APP.with(|cell| {
-                let g = cell.try_borrow().ok()?;
-                let a = g.as_ref()?;
-                Some((a.hwnd_main, a.hwnd_status_log, a.hwnd_password, a.hwnd_upload_status))
-            });
-            let Some((h_main, h_log, h_pass, h_up_status)) = handles else {
                 return LRESULT(0);
             };
+            if msg == WM_TIMER { let _ = KillTimer(hwnd, TIMER_RETRY_DISPATCH); }
             for m in msgs {
                 match m {
                     WorkerMsg::SessionsLoaded {request, result} => {
@@ -1831,8 +1948,7 @@ unsafe extern "system" fn uploader_wndproc(
                         let message = UP_APP.with(|cell| {
                             let mut g = cell.try_borrow_mut().ok()?;
                             let app = g.as_mut()?;
-                            if request != app.load_request || app.focused()?.key() != key { return None; }
-                            app.loading_fights = false;
+                            if !app.finish_inspection(request, &key) { return None; }
                             match result {
                                 Ok((summaries, fingerprint)) => {
                                     let mut paths: HashSet<_> = summaries.iter().map(|v|v.path.clone()).collect();
@@ -1878,6 +1994,9 @@ unsafe extern "system" fn uploader_wndproc(
                             }
                             ui_sync_button_states();
                             ui_repaint();
+                        } else {
+                            start_fight_inspection();
+                            ui_sync_button_states();
                         }
                     }
                     WorkerMsg::StatusLog(s) => set_text(h_log, &s),
@@ -1911,27 +2030,29 @@ unsafe extern "system" fn uploader_wndproc(
                         set_text(h_log, &res);
                     }
                     WorkerMsg::LoginResult(res) => {
+                        crate::home::changed();
                         UP_APP.with(|cell| {
                             if let Some(a) = cell.borrow_mut().as_mut() { a.busy_account = false; }
                         });
                         match res {
                             Ok(u) => {
-                                let name = u.display_name.clone().or_else(|| u.username.clone())
-                                    .unwrap_or_else(|| u.id_key());
+                                let label = account_label(&u);
                                 UP_APP.with(|cell| {
                                     if let Some(a) = cell.borrow_mut().as_mut() {
-                                        a.account_text = format!("已登录：{name}");
+                                        a.account_text = label;
                                     }
                                 });
                                 set_text(h_pass, "");
                                 ui_load_tasks(None);
                             }
-                            Err(e) => msg_error(h_main, "登录失败", &e),
+                            Err(e) if !closing => msg_error(h_main, "登录失败", &e),
+                            Err(_) => {}
                         }
                         ui_repaint();
                         ui_sync_button_states();
                     }
                     WorkerMsg::LogoutDone => {
+                        crate::home::changed();
                         UP_APP.with(|cell| {
                             if let Some(a) = cell.borrow_mut().as_mut() {
                                 a.account_text = "燕云 LOGS 账号 · 未登录".into();
@@ -1961,13 +2082,15 @@ unsafe extern "system" fn uploader_wndproc(
                         ui_refresh_tasks_list();
                         ui_sync_button_states();
                     }
-                    WorkerMsg::UploadProgress(s) => set_text(h_up_status, &s),
+                    WorkerMsg::UploadProgress(s) => {
+                        if !closing { set_text(h_up_status, &s); }
+                    }
                     WorkerMsg::UploadDone { summary, url, completed } => {
                         let succeeded = !completed.is_empty();
                         UP_APP.with(|cell| {
                             if let Some(a) = cell.borrow_mut().as_mut() {
                                 a.busy_upload = false;
-                                if url.is_some() { a.last_report_url = url; }
+                                if succeeded { a.last_report_url = url; }
                                 for p in completed {
                                     if p.exists() {
                                         a.unchecked_packages.insert(p);
@@ -1984,7 +2107,7 @@ unsafe extern "system" fn uploader_wndproc(
                         });
                         set_text(h_up_status, &summary);
                         ui_refresh_packages_list();
-                        if succeeded { ui_refresh_sessions(); }
+                        if succeeded && !closing { ui_refresh_sessions(); }
                         ui_sync_button_states();
                     }
                     WorkerMsg::UpdateCheck(res) => {
@@ -2010,7 +2133,7 @@ unsafe extern "system" fn uploader_wndproc(
                 }
             }
             let close = UP_APP.with(|cell| cell.try_borrow().ok()
-                .and_then(|g| g.as_ref().map(|a| a.close_pending && !a.busy_upload && !a.busy_generate))
+                .and_then(|g| g.as_ref().map(|a| a.hwnd_main == hwnd && a.close_pending && !a.busy()))
                 .unwrap_or(false));
             if close { let _ = DestroyWindow(hwnd); }
             return LRESULT(0);
@@ -2018,6 +2141,12 @@ unsafe extern "system" fn uploader_wndproc(
         WM_COMMAND => {
             let id = (wparam.0 & 0xffff) as i32;
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
+            let allowed = UP_APP.with(|cell| cell.try_borrow().ok().is_some_and(|g| {
+                g.as_ref().is_some_and(|a| a.hwnd_main == hwnd && !a.close_pending
+                    && (a.host != Host::Preview || matches!(id, ID_FIGHTS_LIST | ID_PACKAGES_LIST
+                        | ID_REMOVE_PACKAGE | ID_CLEAR_FIGHTS | ID_SELECT_ALL_FIGHTS | ID_SELECT_KILLS)))
+            }));
+            if !allowed { return LRESULT(0); }
             if (id == ID_USERNAME || id == ID_PASSWORD)
                 && (code == EN_SETFOCUS || code == EN_KILLFOCUS)
             {
@@ -2185,6 +2314,7 @@ unsafe extern "system" fn uploader_wndproc(
                     let info = UP_APP.with(|cell| {
                         let g = cell.try_borrow().ok()?;
                         let a = g.as_ref()?;
+                        if a.busy_account || a.busy_upload || a.client.current_user().is_none() { return None; }
                         Some((Arc::clone(&a.client), a.tx.clone()))
                     });
                     if let Some((c, tx)) = info {
@@ -2332,18 +2462,36 @@ unsafe extern "system" fn uploader_wndproc(
                     app.batch_stop.store(true, Ordering::SeqCst);
                     app.client.stop();
                 }
-                Some((app.busy_upload || app.busy_generate, app.hwnd_upload_status))
+                Some((app.busy(), app.busy_upload, app.hwnd_upload_status))
             });
-            if let Some((true, status)) = working {
-                set_text(status, "正在完成本地写入或停止上传，完成后将自动关闭。");
+            let Some((busy, uploading, status)) = working else { return LRESULT(0) };
+            if busy {
+                let text = if uploading {
+                    "已请求停止上传。等待服务器确认和本地写入完成后自动关闭。"
+                } else {
+                    "正在等待当前任务结束，完成后自动关闭。"
+                };
+                set_text(status, text);
                 return LRESULT(0);
             }
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
-            PostQuitMessage(0);
+            let standalone = UP_APP.with(|cell| cell.try_borrow().ok().is_some_and(|g| {
+                g.as_ref().is_some_and(|a| a.hwnd_main == hwnd && a.host == Host::Standalone)
+            }));
+            if standalone { PostQuitMessage(0); } else { crate::home::changed(); }
             return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            UP_APP.with(|cell| {
+                if let Ok(mut g) = cell.try_borrow_mut() {
+                    if g.as_ref().is_some_and(|a| a.hwnd_main == hwnd) {
+                        g.take();
+                    }
+                }
+            });
         }
         _ => {}
     }
@@ -2359,9 +2507,11 @@ fn create_uploader_hwnd(
     output_dir: PathBuf,
     settings: UploaderSettings,
     client: Arc<UploadClient>,
+    host: Host,
+    instance: Option<UploaderMutex>,
 ) -> Result<HWND> {
     let hinst = unsafe { GetModuleHandleW(None)? };
-    let cls = to_wide("YyslsUploaderDarkCls");
+    let cls = to_wide(UPLOADER_CLASS);
     unsafe {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(uploader_wndproc),
@@ -2441,6 +2591,9 @@ fn create_uploader_hwnd(
 
         // Top header update button (fits cleanly inside 964px client width even on 1024x768 displays)
         let hwnd_update_btn = ctrl("BUTTON", "检查更新", btn, 856, 14, 92, 28, ID_CHECK_UPDATE, true);
+        if host == Host::Integrated {
+            let _ = ShowWindow(hwnd_update_btn, SW_HIDE);
+        }
 
         // Card 01: Sessions & Fights (x=16..556, inner x=30..542)
         ctrl("BUTTON", "刷新列表", btn, 382, 74, 74, 26, ID_REFRESH_SESSIONS, true);
@@ -2604,8 +2757,11 @@ fn create_uploader_hwnd(
         apply_dark_control_theme(hwnd_tasks, "DarkMode_Explorer");
         SendMessageW(hwnd_tasks, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(26) as isize));
 
-        let (tx, rx_chan) = unbounded();
+        let account_text = client.current_user().as_ref().map(account_label)
+            .unwrap_or_else(|| "燕云 LOGS 账号 · 未登录".into());
         let st = UploaderState {
+            host,
+            _instance: instance,
             bundle,
             resources_root,
             data_root,
@@ -2622,6 +2778,7 @@ fn create_uploader_hwnd(
             scanning: false,
             load_request: 0,
             loading_fights: false,
+            inspecting: None,
             close_pending: false,
             batch_stop: Arc::new(AtomicBool::new(false)),
             current_session_idx: None,
@@ -2630,8 +2787,7 @@ fn create_uploader_hwnd(
             packages: Vec::new(),
             tasks: Vec::new(),
             client,
-            tx,
-            rx: rx_chan,
+            tx: Arc::new(WorkerMailbox { window: hwnd.0 as usize, messages: Mutex::new(Vec::new()) }),
             busy_update: false,
             update_ready: None,
             busy_account: false,
@@ -2639,7 +2795,7 @@ fn create_uploader_hwnd(
             busy_upload: false,
             dpi_scale,
             gdi,
-            account_text: "燕云 LOGS 账号 · 未登录".into(),
+            account_text,
             update_btn_text: "检查更新".into(),
             hwnd_main: hwnd,
             hwnd_sessions,
@@ -2670,72 +2826,148 @@ fn create_uploader_hwnd(
     }
 }
 
-pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<()> {
-    fs::create_dir_all(&data_root)?;
-    // Different EXE names still use the same queue, resume file and cleanup ledger.
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
-    let name = to_wide("Local\\YyslsLogsRustUploaderSingleton");
-    let _mutex = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr()))? };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return Ok(()); }
-    let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
-    let user_data_dir = data_root.join("uploader");
-    fs::create_dir_all(&user_data_dir)?;
+fn account_label(user: &UploadUser) -> String {
+    let name = user.display_name.clone().or_else(|| user.username.clone())
+        .unwrap_or_else(|| user.id_key());
+    format!("已登录：{name}")
+}
 
-    let product_dir = resources_root
-        .parent()
-        .unwrap_or(&resources_root)
-        .to_path_buf();
-    let install_ctx = InstallContext::resolve(product_dir.clone(), data_root.clone());
-    register_process_pid(&install_ctx.updates_root, "uploader");
-
-    let source_root = resolve_capture_root(&data_root);
-    let output_dir = product_dir.clone();
-    let settings = UploaderSettings::load(&user_data_dir);
-    let upload_cfg = UploadClientConfig {
-        schema_version: bundle.upload_client.schema_version,
-        origin: bundle.upload_client.origin.clone(),
-        concurrency: bundle.upload_client.concurrency,
-        attempts: bundle.upload_client.attempts,
-        request_timeout_ms: bundle.upload_client.request_timeout_ms as i32,
-        poll_ms: bundle.upload_client.poll_ms,
-    };
-    let client = Arc::new(UploadClient::new(
-        upload_cfg,
+pub fn home_client(bundle: &AppConfigBundle, data_root: &Path) -> Result<Arc<UploadClient>> {
+    let folder = data_root.join("uploader");
+    fs::create_dir_all(&folder)?;
+    let cfg = &bundle.upload_client;
+    Ok(Arc::new(UploadClient::new(
+        UploadClientConfig {
+            schema_version: cfg.schema_version,
+            origin: cfg.origin.clone(),
+            concurrency: cfg.concurrency,
+            attempts: cfg.attempts,
+            request_timeout_ms: cfg.request_timeout_ms as i32,
+            poll_ms: cfg.poll_ms,
+        },
         UploadFormatLimits::from(&bundle.upload_format),
-        user_data_dir.join("upload-state.json"),
-    ));
+        folder.join("upload-state.json"),
+    )))
+}
 
+fn activate_workbench(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn open_workbench(
+    bundle: Arc<AppConfigBundle>,
+    resources_root: PathBuf,
+    data_root: PathBuf,
+    client: Arc<UploadClient>,
+    host: Host,
+    instance: UploaderMutex,
+) -> Result<()> {
+    let user_data_dir = data_root.join("uploader");
+    let source_root = resolve_capture_root(&data_root);
+    let output_dir = resources_root.parent().unwrap_or(&resources_root).to_owned();
+    let settings = UploaderSettings::load(&user_data_dir);
     let hwnd = create_uploader_hwnd(
-        bundle,
-        resources_root,
-        data_root,
-        user_data_dir,
-        source_root,
-        output_dir,
-        settings,
-        client,
+        bundle, resources_root, data_root, user_data_dir, source_root, output_dir,
+        settings, client, host, Some(instance),
     )?;
-
     ui_refresh_sessions();
     ui_sync_button_states();
-
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
-        SetTimer(hwnd, TIMER_UPLOADER_POLL, 150, None);
+    }
+    Ok(())
+}
 
+pub fn integrated_open() -> bool {
+    UP_APP.with(|cell| cell.try_borrow().map(|g| {
+        g.as_ref().is_some_and(|a| a.host == Host::Integrated)
+    }).unwrap_or(true))
+}
+
+pub fn integrated_busy() -> bool {
+    UP_APP.with(|cell| cell.try_borrow().map(|g| {
+        g.as_ref().is_some_and(|a| a.host == Host::Integrated && a.busy())
+    }).unwrap_or(true))
+}
+
+/// Called on the collector UI thread before exit. An exit check must never
+/// interrupt a write, login or upload. The workbench's own Close button stops uploads.
+pub fn close_integrated() -> bool {
+    let target = UP_APP.with(|cell| {
+        let g = cell.try_borrow_mut().ok()?;
+        let app = g.as_ref().filter(|a| a.host == Host::Integrated);
+        if app.is_some_and(UploaderState::busy) { return None; }
+        Some(app.map(|a| a.hwnd_main))
+    });
+    match target {
+        None => false,
+        Some(None) => true,
+        Some(Some(hwnd)) => unsafe { DestroyWindow(hwnd).is_ok() },
+    }
+}
+
+fn existing_workbench() -> Result<Option<HWND>> {
+    let existing = UP_APP.with(|cell| -> Result<_> {
+        let mut g = cell.try_borrow_mut().map_err(|_| anyhow!("工作台正在处理当前操作"))?;
+        let Some(app) = g.as_mut() else { return Ok(None) };
+        anyhow::ensure!(app.host == Host::Integrated, "上传工作台已打开");
+        let closing = std::mem::take(&mut app.close_pending);
+        Ok(Some((app.hwnd_main, app.hwnd_upload_status, closing, app.busy_upload)))
+    })?;
+    let Some((hwnd, status, closing, stopping)) = existing else { return Ok(None) };
+    if closing {
+        set_text(status, if stopping { "正在停止上传，结束后可手动续传。" } else { "正在完成当前任务。" });
+        ui_sync_button_states();
+    }
+    Ok(Some(hwnd))
+}
+
+pub fn show_integrated(
+    bundle: Arc<AppConfigBundle>,
+    resources_root: PathBuf,
+    data_root: PathBuf,
+    client: Arc<UploadClient>,
+) -> Result<()> {
+    if let Some(hwnd) = existing_workbench()? {
+        activate_workbench(hwnd);
+        return Ok(());
+    }
+    let Some(instance) = UploaderMutex::acquire()? else { return Ok(()) };
+    open_workbench(bundle, resources_root, data_root, client, Host::Integrated, instance)
+}
+
+pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<()> {
+    let Some(instance) = UploaderMutex::acquire()? else { return Ok(()) };
+    let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
+    let client = home_client(&bundle, &data_root)?;
+    let product = resources_root.parent().unwrap_or(&resources_root).to_owned();
+    let install_ctx = InstallContext::resolve(product, data_root.clone());
+    open_workbench(bundle, resources_root, data_root, client, Host::Standalone, instance)?;
+    register_process_pid(&install_ctx.updates_root, "uploader");
+    unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-
-    UP_APP.with(|cell| {
-        let _ = cell.borrow_mut().take();
-    });
+    UP_APP.with(|cell| { cell.borrow_mut().take(); });
     unregister_process_pid(&install_ctx.updates_root, "uploader");
+    Ok(())
+}
+
+fn dispatch_preview_worker(hwnd: HWND) -> Result<()> {
+    let mut msg = MSG::default();
+    unsafe {
+        anyhow::ensure!(PeekMessageW(
+            &mut msg, hwnd, WM_WORKER_READY, WM_WORKER_READY, PM_REMOVE,
+        ).as_bool() && msg.message == WM_WORKER_READY, "missing worker notification");
+        DispatchMessageW(&msg);
+    }
     Ok(())
 }
 
@@ -2782,7 +3014,7 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
     command(ID_CHECK_UPDATE);
     tx.send(WorkerMsg::UpdateCheck(Err("offline check".into())))
         .map_err(|_| anyhow!("preview worker channel closed"))?;
-    unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_UPLOADER_POLL), LPARAM(0)); }
+    dispatch_preview_worker(hwnd)?;
     let blocked = UP_APP.with(|cell| {
         let mut g = cell.borrow_mut();
         let app = g.as_mut().unwrap();
@@ -2810,12 +3042,12 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
     let derived = original.with_file_name("selected.yylogs");
     tx.send(WorkerMsg::PackageGenerated {path: derived.clone(), source: Some(original)})
         .map_err(|_| anyhow!("preview worker channel closed"))?;
-    unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_UPLOADER_POLL), LPARAM(0)); }
+    dispatch_preview_worker(hwnd)?;
     anyhow::ensure!(ui_current_packages() == [derived], "only the derived package should be selected");
     command(ID_REMOVE_PACKAGE);
     tx.send(WorkerMsg::SessionsLoaded {request: 2, result: Ok(SessionListing {roots: Vec::new(), sessions: Vec::new()})})
         .map_err(|_| anyhow!("preview worker channel closed"))?;
-    unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_UPLOADER_POLL), LPARAM(0)); }
+    dispatch_preview_worker(hwnd)?;
     anyhow::ensure!(UP_APP.with(|cell| cell.borrow().as_ref()
         .is_some_and(|a| !a.scanning && a.sessions.is_empty())), "missing latest directory response");
     anyhow::ensure!(ui_current_packages().is_empty(), "removal expanded the upload queue");
@@ -2835,7 +3067,7 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
     let client = Arc::new(UploadClient::new(
         UploadClientConfig {
             schema_version: 1,
-            origin: bundle.upload_client.origin.clone(),
+            origin: "https://offline.invalid".into(),
             concurrency: 2,
             attempts: 2,
             request_timeout_ms: 5000,
@@ -2853,6 +3085,8 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
         PathBuf::from(r"D:\yylogs123\exports"),
         settings,
         client,
+        Host::Preview,
+        None,
     )?;
 
     let sid = "2026-12-28T19-30-00-000Z-8120".to_string();
@@ -2946,7 +3180,7 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = UpdateWindow(hwnd);
         let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+        while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -2954,11 +3188,6 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
     let res = capture_hwnd_to_png(hwnd, out_path).and_then(|_| verify_preview_selection(hwnd));
     unsafe {
         let _ = DestroyWindow(hwnd);
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
     }
     UP_APP.with(|cell| {
         let _ = cell.borrow_mut().take();
@@ -2970,6 +3199,87 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+
+    #[test]
+    fn progress_bursts_keep_only_the_latest_text_between_results() {
+        let mut batch = Vec::new();
+        for i in 0..5000 {
+            WorkerMailbox::push(&mut batch, WorkerMsg::UploadProgress(i.to_string()));
+        }
+        WorkerMailbox::push(&mut batch, WorkerMsg::GenerateFinished("done".into()));
+        WorkerMailbox::push(&mut batch, WorkerMsg::StatusLog("a".into()));
+        WorkerMailbox::push(&mut batch, WorkerMsg::StatusLog("b".into()));
+        assert!(matches!(&batch[..], [
+            WorkerMsg::UploadProgress(first), WorkerMsg::GenerateFinished(done), WorkerMsg::StatusLog(last),
+        ] if first == "4999" && done == "done" && last == "b"));
+    }
+
+    #[test]
+    fn integrated_close_waits_for_work_reuses_selection_and_never_quits_collector() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, WM_QUIT};
+        let resources = crate::collector_engine::resolve_resources_root();
+        let bundle = Arc::new(AppConfigBundle::load(&resources)?);
+        let dir = std::env::temp_dir().join("yylogs-synthetic-uploader");
+        let client = Arc::new(UploadClient::new(
+            UploadClientConfig { origin: "https://offline.invalid".into(), ..Default::default() },
+            UploadFormatLimits::from(&bundle.upload_format), dir.join("state.json"),
+        ));
+        // Hidden window and scripted completions only. No scanning, user input,
+        // process-wide mutex, remote requests, file generation or upload.
+        let hwnd = create_uploader_hwnd(
+            bundle, resources, dir.clone(), dir.clone(), dir.clone(), dir.clone(),
+            UploaderSettings::default(), Arc::clone(&client), Host::Integrated, None,
+        )?;
+        let selected = dir.join("chosen.yylogs");
+        let (tx, stop) = UP_APP.with(|cell| {
+            let mut g = cell.borrow_mut();
+            let a = g.as_mut().unwrap();
+            assert!(Arc::ptr_eq(&a.client, &client));
+            assert!(!update_allowed(a));
+            a.loading_fights = true;
+            a.focused_package = Some(dir.join("first.yylogs"));
+            let (first, number) = a.next_inspection().unwrap();
+            for i in 1..=100 {
+                a.load_request = i;
+                a.focused_package = Some(dir.join(format!("{i}.yylogs")));
+                assert!(a.next_inspection().is_none());
+            }
+            assert!(!a.finish_inspection(number, &first.key()));
+            let (latest, number) = a.next_inspection().unwrap();
+            assert_eq!(number, 100);
+            assert_eq!(latest.key(), package_key(&dir.join("100.yylogs")));
+            assert!(a.finish_inspection(number, &latest.key()) && !a.busy());
+            a.focused_package = None;
+            a.packages.push(selected.clone());
+            a.busy_upload = true;
+            (a.tx.clone(), Arc::clone(&a.batch_stop))
+        });
+        ui_refresh_packages_list();
+        assert!(integrated_open() && integrated_busy());
+        assert!(!close_integrated() && !stop.load(Ordering::Acquire));
+        unsafe { SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)); }
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(existing_workbench()?, Some(hwnd));
+        assert_eq!(ui_current_packages(), [selected]);
+        tx.send(WorkerMsg::UploadDone {
+            summary: "已停止上传".into(), url: None, completed: vec![],
+        })?;
+        dispatch_preview_worker(hwnd)?;
+        assert!(integrated_open() && !integrated_busy());
+        UP_APP.with(|cell| cell.borrow_mut().as_mut().unwrap().busy_account = true);
+        assert!(!close_integrated());
+        tx.send(WorkerMsg::TasksLoaded(Ok(vec![])))?;
+        dispatch_preview_worker(hwnd)?;
+        UP_APP.with(|cell| cell.borrow_mut().as_mut().unwrap().busy_generate = true);
+        unsafe { SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)); }
+        assert!(integrated_open() && !close_integrated());
+        tx.send(WorkerMsg::GenerateFinished("写入完成".into()))?;
+        dispatch_preview_worker(hwnd)?;
+        assert!(!integrated_open() && !integrated_busy() && close_integrated());
+        let mut msg = MSG::default();
+        assert!(!unsafe { PeekMessageW(&mut msg, HWND::default(), WM_QUIT, WM_QUIT, PM_NOREMOVE) }.as_bool());
+        Ok(())
+    }
 
     #[test]
     fn configured_directories_are_combined_but_manual_choice_and_selection_are_scoped() {

@@ -138,7 +138,13 @@ $expectedPngs = @(
     'boss-hp-normal.png',
     'boss-hp-split.png',
     'buff-settings.png',
-    'uploader-workbench.png'
+    'uploader-workbench.png',
+    'home-overview.png',
+    'home-history.png',
+    'home-login.png',
+    'home-reports.png',
+    'home-detail.png',
+    'home-settings.png'
 )
 foreach ($png in $expectedPngs) {
     $p = Join-Path $uiDir $png

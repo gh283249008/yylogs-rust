@@ -103,6 +103,7 @@ impl HistoryMenuCache {
             Ok(_) => {}
         }
         self.pending = None;
+        crate::home::changed();
         std::mem::take(&mut self.queued)
     }
 }
@@ -195,6 +196,7 @@ fn fit_saved_main(bounds: WindowBounds) -> WindowBounds {
 
 impl CollectorAppState {
     fn set_window_visible(&self, hwnd: HWND, visible: bool) {
+        crate::home::changed();
         unsafe {
             let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             self.display.set_visible(
@@ -280,6 +282,7 @@ impl CollectorAppState {
                 }
             }
             self.update_state = Some(st.clone());
+            crate::home::changed();
         }
         self.checking.finish().then_some(result)
     }
@@ -347,6 +350,7 @@ impl CollectorAppState {
     fn toggle_main_lock(&mut self) {
         self.finish_drag(self.hwnd_main);
         self.main_state.locked = !self.main_state.locked;
+        crate::home::changed();
         set_click_through(self.hwnd_main, self.main_state.locked);
         self.redraw_main();
     }
@@ -374,6 +378,7 @@ impl CollectorAppState {
     fn toggle_buff_lock(&mut self) {
         self.finish_drag(self.hwnd_buff);
         self.buff_state.locked = !self.buff_state.locked;
+        crate::home::changed();
         set_click_through(self.hwnd_buff, self.buff_state.locked);
         self.redraw_buff();
     }
@@ -381,6 +386,7 @@ impl CollectorAppState {
     fn toggle_boss_lock(&mut self) {
         self.finish_drag(self.hwnd_boss);
         self.boss_state.locked = !self.boss_state.locked;
+        crate::home::changed();
         set_click_through(self.hwnd_boss, self.boss_state.locked);
         self.redraw_boss();
     }
@@ -416,6 +422,7 @@ impl CollectorAppState {
             display.notify();
         }).is_ok() {
             self.history_menu.pending = Some(receive);
+            crate::home::changed();
         }
     }
 
@@ -474,6 +481,7 @@ impl CollectorAppState {
         Some(result.and_then(|view| {
             let view = view.ok_or_else(|| anyhow!("该记录没有可用的已确认统计。"))?;
             self.replay.select(&mut self.main_state, view);
+            crate::home::changed();
             self.redraw_main();
             Ok(())
         }))
@@ -559,6 +567,130 @@ impl CollectorAppState {
     }
 }
 
+
+pub(crate) fn home_info() -> Option<crate::home::Info> {
+    with_app(|app| Some(crate::home::Info {
+        message: app.main_state.service_message.clone(),
+        detail: app.main_state.service_detail.clone(),
+        active: app.capture_active,
+        replay: app.main_state.mode != "live",
+        ready_update: app.update_state.as_ref().is_some_and(|st| st.status == "ready"),
+        driver_busy: app.driver_job.is_some(),
+        history_pending: app.history_menu.pending.is_some(),
+        history: app.history_menu.entries.clone(),
+        folder: resolve_capture_root(&app.data_root).display().to_string(),
+        locked: [app.main_state.locked, app.buff_state.locked, app.boss_state.locked],
+        visible: [app.hwnd_main, app.hwnd_buff, app.hwnd_boss]
+            .map(|h| unsafe { IsWindowVisible(h).as_bool() }),
+        upload_open: crate::uploader_ui::integrated_open(),
+    }))
+}
+
+fn buff_settings(app: &CollectorAppState) -> BuffSettingsInput {
+    BuffSettingsInput {
+        catalog: app.build_buff_catalog(),
+        selection: app.selection.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        subjects: app.subjects.clone(),
+        current_subject: app.manual_subject.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        capture_folder: resolve_capture_root(&app.data_root),
+    }
+}
+
+fn save_folder(app: &mut CollectorAppState, dir: &std::path::Path) -> Option<String> {
+    if let Err(e) = CaptureLocationConfig::save(&app.data_root, dir) {
+        return Some(format!("无法保存记录目录：{e}"));
+    }
+    app.history_menu.entries.clear();
+    app.request_history_menu();
+    crate::home::changed();
+    None
+}
+
+fn configure_buffs(hwnd: HWND, input: BuffSettingsInput) {
+    let Some(res) = open_buff_settings_dialog(hwnd, input) else { return };
+    let error = with_app(|app| {
+        let groups = build_buff_groups(
+            &app.bundle.overlay_buffs,
+            &app.bundle.monitor_buff_names,
+            Some(&app.bundle.rdps_v49_display),
+            true,
+        );
+        let compacted = compact_monitor_selection(&res.selection, &groups);
+        if let Err(e) = save_monitor_selection(&app.data_root, &compacted) {
+            return Some(format!("无法保存增益设置：{e}"));
+        }
+        app.buff_state.configured_count = compacted.len();
+        *app.selection.lock().unwrap_or_else(|e| e.into_inner()) = compacted;
+        *app.manual_subject.lock().unwrap_or_else(|e| e.into_inner()) = res.subject;
+        app.redraw_buff();
+        res.new_capture_folder.and_then(|dir| save_folder(app, &dir))
+    });
+    if let Some(detail) = error { msg_warn(hwnd, "保存设置", &detail); }
+}
+
+pub(crate) fn home_action(hwnd: HWND, action: crate::home::Action) {
+    use crate::home::Action;
+    let Some(main) = with_app(|app| Some(app.hwnd_main)) else { return };
+    let forward = |act| handle_tray_action(main, act);
+    match action {
+        Action::View(file) => {
+            forward(TrayAction::ShowMain);
+            forward(TrayAction::SelectHistory(file));
+        }
+        Action::Live => forward(TrayAction::LiveCapture),
+        Action::Status => msg_info(hwnd, "燕云 Logs", &with_app(|app| app.status_text())),
+        Action::Lock(0) => forward(TrayAction::ToggleMainLock),
+        Action::Lock(1) => forward(TrayAction::ToggleBuffLock),
+        Action::Lock(2) => forward(TrayAction::ToggleBossHpLock),
+        Action::Visible(0) => with_app(|app| {
+            let show = !unsafe { IsWindowVisible(main).as_bool() };
+            app.set_window_visible(main, show);
+            if show { app.redraw_main(); }
+        }),
+        Action::Visible(1) => forward(TrayAction::ToggleBuffWindow),
+        Action::Visible(2) => forward(TrayAction::ToggleBossHpWindow),
+        Action::Folder => forward(TrayAction::OpenFolder),
+        Action::ChangeFolder => {
+            if let Some(dir) = yysls_overlay::pick_folder(hwnd, "选择战斗记录保存目录") {
+                if let Some(e) = with_app(|app| save_folder(app, &dir)) {
+                    msg_warn(hwnd, "记录目录", &e);
+                }
+            }
+        }
+        Action::Buff => {
+            if let Some(input) = with_app(|app| Some(buff_settings(app))) {
+                configure_buffs(hwnd, input);
+            }
+        }
+        Action::Runtime => start_driver_job(hwnd, DriverAction::Check),
+        Action::Logs => start_driver_job(hwnd, DriverAction::Logs),
+        Action::Update => {
+            if with_app(|app| app.update_state.as_ref().is_some_and(|s| s.status == "ready")) {
+                forward(TrayAction::ApplyUpdate);
+            } else {
+                forward(TrayAction::CheckUpdate);
+            }
+        }
+        Action::Rescan => with_app(|app| {
+            if app.history_menu.pending.is_none() { app.request_history_menu(); }
+        }),
+        Action::Quit => forward(TrayAction::Quit),
+        _ => {}
+    }
+}
+
+pub(crate) fn can_exit(hwnd: HWND) -> bool {
+    if crate::uploader_ui::integrated_busy() {
+        msg_info(hwnd, "上传工作台仍有任务", "请等待工作台任务完成，或先停止上传再退出。");
+        return false;
+    }
+    if with_app(|app| app.driver_job.is_some()) {
+        msg_info(hwnd, "采集环境", "请等待采集环境检查或安装向导结束。");
+        return false;
+    }
+    true
+}
+
 // All blocking menus, prompts and shell calls run after releasing APP.
 fn confirm_restart(hwnd: HWND, detail: &str) {
     let Some(ctx) = with_app(|app| {
@@ -570,7 +702,8 @@ fn confirm_restart(hwnd: HWND, detail: &str) {
     unsafe { PostQuitMessage(0) };
 }
 
-fn restart_after_confirmation(stop: &AtomicBool) {
+fn restart_after_confirmation(hwnd: HWND, stop: &AtomicBool) {
+    if !can_exit(hwnd) { return; }
     let args = format!("--wait-pid {}", std::process::id());
     if std::env::current_exe().is_ok_and(|exe| shell_restart_elevated(&exe, &args)) {
         stop.store(true, Ordering::SeqCst);
@@ -580,11 +713,12 @@ fn restart_after_confirmation(stop: &AtomicBool) {
 
 enum DriverResult {
     Checked(crate::collector_engine::RuntimeEnvCheck, String),
+    Logs(String),
     Installed(crate::driver_setup::DriverSetupReport),
 }
 
 #[derive(Clone, Copy)]
-enum DriverAction { Check, Install }
+enum DriverAction { Check, Logs, Install }
 
 fn start_driver_job(hwnd: HWND, action: DriverAction) {
     let result = with_app(|app| -> Option<Result<()>> {
@@ -612,6 +746,7 @@ fn start_driver_job(hwnd: HWND, action: DriverAction) {
                         };
                         DriverResult::Checked(env, logs)
                     }
+                    DriverAction::Logs => DriverResult::Logs(crate::driver_setup::diagnose_recent_install()),
                     DriverAction::Install => DriverResult::Installed(
                         crate::driver_setup::install_and_check(&data_root, &stop),
                     ),
@@ -621,6 +756,7 @@ fn start_driver_job(hwnd: HWND, action: DriverAction) {
         });
         if let Err(err) = work { return Some(Err(err.into())); }
         app.driver_job = Some(recv);
+        crate::home::changed();
         Some(Ok(()))
     });
     if let Some(Err(e)) = result { msg_warn(hwnd, "采集环境", &e.to_string()); }
@@ -631,16 +767,18 @@ fn show_driver_result(hwnd: HWND) {
         let item = app.driver_job.as_ref()?.try_recv();
         if matches!(item, Err(crossbeam_channel::TryRecvError::Empty)) { return None; }
         app.driver_job = None;
+        crate::home::changed();
         if app.stop_flag.load(Ordering::Acquire) { return None; }
         Some((item, Arc::clone(&app.stop_flag)))
     }) else { return };
     match result.0 {
+        Ok(DriverResult::Logs(logs)) => msg_info(hwnd, "Npcap 安装诊断", &logs),
         Ok(DriverResult::Checked(env, _)) if env.ready() => msg_info(hwnd, "采集环境检查", &env.detail),
         Ok(DriverResult::Checked(env, _)) if env.needs_elevation => {
             if msg_confirm(hwnd, "采集驱动访问被拒绝",
                 &format!("{}\n\n是否以管理员权限重新启动采集器？", env.detail))
             {
-                restart_after_confirmation(&result.1);
+                restart_after_confirmation(hwnd, &result.1);
             }
         }
         Ok(DriverResult::Checked(env, logs)) => {
@@ -684,18 +822,16 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction) {
                 Err(e) => msg_warn(hwnd, "无法打开记录目录", &e.to_string()),
             }
         }
-        TrayAction::StatusAndVersion => {
-            let detail = with_app(|app| app.status_text());
-            msg_info(hwnd, "燕云 Logs", &detail);
-        }
+        TrayAction::StatusAndVersion => crate::home::reveal(),
         TrayAction::CheckUpdate => with_app(|app| app.check_update(true)),
         TrayAction::ApplyUpdate => confirm_restart(
             hwnd, "增量更新已完成 Ed25519 签名与完整性校验。是否立即保存并重启生效？",
         ),
         TrayAction::CheckRuntime => start_driver_job(hwnd, DriverAction::Check),
         TrayAction::RestartElevated => {
-            restart_after_confirmation(&stop_flag);
+            restart_after_confirmation(hwnd, &stop_flag);
         }
+        TrayAction::Quit if !can_exit(hwnd) => {}
         other => with_app(|app| match other {
             TrayAction::ShowMain => {
                 app.set_window_visible(app.hwnd_main, true);
@@ -723,6 +859,7 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction) {
             TrayAction::LiveCapture => {
                 app.history_job = None;
                 app.replay.resume(&mut app.main_state);
+                crate::home::changed();
                 app.redraw_main();
             }
             TrayAction::Quit => {
@@ -793,6 +930,7 @@ unsafe extern "system" fn main_overlay_wndproc(
                                 && app.main_state.service_detail == detail
                             { continue; }
                             app.capture_active = capture_active;
+                            crate::home::changed();
                             app.main_state.service_message = message.clone();
                             app.main_state.service_detail = detail;
                             if let Some(ref tray) = app.tray {
@@ -850,6 +988,7 @@ unsafe extern "system" fn main_overlay_wndproc(
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
+            if id == HOTKEY_QUIT && !can_exit(hwnd) { return LRESULT(0); }
             with_app(|app| {
                 match id {
                     HOTKEY_TOGGLE_LOCK => app.toggle_main_lock(),
@@ -1092,13 +1231,7 @@ unsafe extern "system" fn buff_overlay_wndproc(
             let open_settings = with_app(|app| {
                 match hit_test_buff_overlay(x, y, app.bounds_buff.width, app.buff_state.locked) {
                     BuffOverlayHit::SettingsButton => {
-                        return Some(BuffSettingsInput {
-                            catalog: app.build_buff_catalog(),
-                            selection: app.selection.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                            subjects: app.subjects.clone(),
-                            current_subject: app.manual_subject.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-                            capture_folder: resolve_capture_root(&app.data_root),
-                        });
+                        return Some(buff_settings(app));
                     }
                     BuffOverlayHit::DragArea => {
                         if !app.buff_state.locked {
@@ -1114,34 +1247,7 @@ unsafe extern "system" fn buff_overlay_wndproc(
                 }
                 None
             });
-            if let Some(input) = open_settings {
-                if let Some(res) = open_buff_settings_dialog(hwnd, input) {
-                    let error = with_app(|app| {
-                        let groups = build_buff_groups(
-                            &app.bundle.overlay_buffs,
-                            &app.bundle.monitor_buff_names,
-                            Some(&app.bundle.rdps_v49_display),
-                            true,
-                        );
-                        let compacted = compact_monitor_selection(&res.selection, &groups);
-                        if let Err(e) = save_monitor_selection(&app.data_root, &compacted) {
-                            return Some(format!("无法保存增益设置：{e}"));
-                        }
-                        app.buff_state.configured_count = compacted.len();
-                        *app.selection.lock().unwrap_or_else(|e| e.into_inner()) = compacted;
-                        *app.manual_subject.lock().unwrap_or_else(|e| e.into_inner()) = res.subject;
-                        app.redraw_buff();
-                        if let Some(dir) = res.new_capture_folder {
-                            if let Err(e) = CaptureLocationConfig::save(&app.data_root, &dir) {
-                                return Some(format!("无法保存记录目录：{e}"));
-                            }
-                            app.request_history_menu();
-                        }
-                        None
-                    });
-                    if let Some(detail) = error { msg_warn(hwnd, "保存设置", &detail); }
-                }
-            }
+            if let Some(input) = open_settings { configure_buffs(hwnd, input); }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -1367,6 +1473,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     let mutex_name = to_wide("Local\\YyslsLogsRustCollectorSingleton");
     let _mutex = unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr()))? };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        crate::home::show_existing();
         return Ok(());
     }
 
@@ -1512,6 +1619,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     };
 
     let col_prefs = MainOverlayColumnPrefs::load(&data_root.join("overlay-columns.json"));
+    let home_args = (Arc::clone(&bundle), resources_root.clone(), data_root.clone());
     let mut state = CollectorAppState {
         bundle,
         resources_root,
@@ -1574,13 +1682,20 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         app.redraw_boss();
     });
 
+    if let Err(e) = crate::home::open(home_args.0, home_args.1, home_args.2) {
+        msg_warn(hwnd_main, "首页未能启动，采集器仍在运行", &format!("{e:#}"));
+    }
+
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            if crate::home::pretranslate(&msg) { continue; }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        crate::home::shutdown();
+        let _ = crate::uploader_ui::close_integrated();
         unregister_global_hotkeys(hwnd_main);
         let _ = DestroyWindow(hwnd_boss);
         let _ = DestroyWindow(hwnd_buff);

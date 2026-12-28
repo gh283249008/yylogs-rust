@@ -338,6 +338,7 @@ pub fn run_verify_ui(out_dir: &Path) -> Result<()> {
     eprintln!("verify-ui: rendering uploader-workbench.png...");
     let res_root = resolve_resources_root();
     render_uploader_preview_png(&res_root, &out_dir.join("uploader-workbench.png"))?;
+    crate::home::render_previews(&res_root,out_dir)?;
     eprintln!("verify-ui: all previews rendered.");
 
     let report = json!({
@@ -352,7 +353,13 @@ pub fn run_verify_ui(out_dir: &Path) -> Result<()> {
             "boss-hp-normal.png",
             "boss-hp-split.png",
             "buff-settings.png",
-            "uploader-workbench.png"
+            "uploader-workbench.png",
+            "home-overview.png",
+            "home-history.png",
+            "home-login.png",
+            "home-reports.png",
+            "home-detail.png",
+            "home-settings.png"
         ]
     });
     fs::write(

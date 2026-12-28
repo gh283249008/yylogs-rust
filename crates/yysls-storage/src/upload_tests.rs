@@ -48,6 +48,7 @@ type Reply = (&'static str, &'static str, u16, Value);
 struct Script {
     replies: Mutex<VecDeque<Reply>>,
     bytes: Mutex<Vec<u8>>,
+    cancel_report: AtomicBool,
 }
 
 impl UploadHttp for Script {
@@ -63,8 +64,24 @@ impl UploadHttp for Script {
         let (verb, route, status, value) = self.replies.lock().unwrap().pop_front()
             .expect("unexpected request");
         assert_eq!(verb, method);
-        assert_eq!(url, format!("https://offline.invalid/api/imports{route}"));
-        assert!(headers.contains(&("x-csrf-token", "test")));
+        let path = if route.starts_with("/api/") { route.to_owned() } else { format!("/api/imports{route}") };
+        assert_eq!(url, format!("https://offline.invalid{path}"));
+        if route == "/api/auth/login" {
+            assert!(!headers.iter().any(|(key, _)| *key == "x-csrf-token"));
+        } else {
+            assert!(headers.contains(&("x-csrf-token", "test")));
+        }
+        if route.starts_with("/api/report") {
+            assert_eq!(method, "GET");
+            assert!(body.is_none());
+            assert!(headers.contains(&("Origin", "https://offline.invalid")));
+            assert_eq!(headers.contains(&("X-YYSLS-Report-State", "1")), route.starts_with("/api/report/"));
+            let token = cancel.expect("report requests have an independent cancellation token");
+            if self.cancel_report.load(Ordering::Relaxed) {
+                token.store(true, Ordering::Release);
+            }
+            if status == 0 { bail!("模拟网络断开"); }
+        }
         if method == "PUT" {
             self.bytes.lock().unwrap().extend_from_slice(body.unwrap());
         }
@@ -88,9 +105,14 @@ impl UploadHttp for Script {
 }
 
 fn client(dir: &Sandbox, replies: Vec<Reply>) -> (UploadClient, Arc<Script>) {
+    scripted_client(dir.0.join("state.json"), replies)
+}
+
+fn scripted_client(state_file: PathBuf, replies: Vec<Reply>) -> (UploadClient, Arc<Script>) {
     let script = Arc::new(Script {
         replies: Mutex::new(replies.into()),
         bytes: Mutex::new(Vec::new()),
+        cancel_report: AtomicBool::new(false),
     });
     let mut c = UploadClient::new(
         UploadClientConfig {
@@ -99,16 +121,133 @@ fn client(dir: &Sandbox, replies: Vec<Reply>) -> (UploadClient, Arc<Script>) {
             ..Default::default()
         },
         Default::default(),
-        dir.0.join("state.json"),
+        state_file,
     );
     c.http = script.clone();
-    *c.user.lock().unwrap() = Some(serde_json::from_value(json!({"id": 7})).unwrap());
+    *c.user.lock().unwrap() = Some(serde_json::from_value(json!({"id": 7, "role":"user"})).unwrap());
     *c.csrf.lock().unwrap() = "test".to_owned();
     (c, script)
 }
 
 fn create_job() -> Reply {
     ("POST", "", 201, json!({"id":"abc","chunkBytes":24,"chunks":[],"files":1}))
+}
+
+#[test]
+fn reports_share_login_page_locally_and_read_only_the_selected_overview() {
+    let (c, script) = scripted_client(PathBuf::new(), vec![
+        ("POST", "/api/auth/login", 200, json!({"user":{"id":"7","role":"user"},"csrf":"test"})),
+        ("GET", "/api/reports", 200, json!({"reports":[
+            {"code":"old","startTime":12,"encounters":[null]},
+            {"code":"new_1","startTime":1234,"endTime":2345,"players":6,"archived":true,
+             "encounters":["首领"],"fightCount":2,"mode":"live","url":"https://ignored.invalid"}
+        ]})),
+        ("GET", "/api/report/new_1", 200, json!({"code":"new_1","actors":[{"name":"unused"}],
+            "fights":[
+                {"id":1,"name":"首领","startTime":0,"endTime":8000,"serverDurationSec":7.5,
+                 "players":6,"outcome":{"result":"kill"}},
+                {"id":2,"startTime":500,"endTime":2750}
+            ]
+        })),
+    ]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    *c.user.lock().unwrap() = None;
+    c.csrf.lock().unwrap().clear();
+    assert!(c.report_library(&cancel).unwrap_err().to_string().contains("登录"));
+    assert!(c.report_detail_from_link("new_1", &cancel).is_err());
+    c.login("offline-user", "fixture").unwrap();
+    let library = c.report_library(&cancel).unwrap();
+    assert_eq!(library.len(), 2);
+    let row = &library.page(0, 1)[0];
+    assert_eq!(row.url, "https://offline.invalid/reports/new_1");
+    assert_eq!((row.start_time, row.end_time), (Some(1234), Some(2345)));
+    assert_eq!((row.players, row.fight_count, row.archived), (Some(6), Some(2), true));
+    let old = &library.page(1, 1)[0];
+    assert_eq!(old.encounters[0], "未命名首领");
+    assert!(!old.archived && old.players.is_none());
+    assert!(library.page(0, 0).is_empty());
+    assert!(library.page(usize::MAX, 5).is_empty());
+    assert_eq!(script.replies.lock().unwrap().len(), 1);
+    let detail = c.report_detail(row, &cancel).unwrap();
+    assert_eq!(detail.url, row.url);
+    assert_eq!(detail.fights[0].duration_seconds, Some(7.5));
+    assert_eq!(detail.fights[0].outcome.as_deref(), Some("kill"));
+    assert_eq!(detail.fights[1].duration_seconds, Some(2.25));
+    assert!(detail.fights[1].outcome.is_none());
+    assert!(script.replies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn admin_reads_explicit_same_site_reports_without_asking_for_a_site_index() {
+    let (c, script) = scripted_client(PathBuf::new(), vec![
+        ("GET", "/api/report/one-1", 200, json!({"code":"one-1","fights":[]})),
+        ("GET", "/api/report/two", 200, json!({"code":"two","fights":[]})),
+        ("GET", "/api/report/three", 200, json!({"code":"three","fights":[]})),
+    ]);
+    c.user.lock().unwrap().as_mut().unwrap().role = Some("admin".into());
+    let cancel = Arc::new(AtomicBool::new(false));
+    assert!(c.report_library(&cancel).is_err());
+    assert_eq!(c.library_url(), "https://offline.invalid/library");
+    for invalid in ["", "../abc", "/reports/%2Fabc", "/reports/a/shares/b",
+        "https://another.invalid/reports/a", "https://offline.invalid.other.invalid/reports/a"]
+    {
+        assert!(c.report_detail_from_link(invalid, &cancel).is_err());
+    }
+    let detail = c.report_detail_from_link(
+        "https://offline.invalid/reports/one-1?fight=42&type=damage-done", &cancel,
+    ).unwrap();
+    assert_eq!(detail.url, "https://offline.invalid/reports/one-1");
+    assert_eq!(c.report_detail_from_link("two", &cancel).unwrap().code, "two");
+    assert_eq!(c.report_detail_from_link("/r/three/2/summary", &cancel).unwrap().code, "three");
+    assert!(script.replies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn report_read_handles_empty_old_pending_offline_and_denied_without_retrying() {
+    let (c, script) = scripted_client(PathBuf::new(), vec![
+        ("GET", "/api/reports", 200, json!({"reports":[]})),
+        ("GET", "/api/reports", 200, json!({"legacy":true})),
+        ("GET", "/api/reports", 404, json!({})),
+        ("GET", "/api/reports", 401, json!({"error":"expired"})),
+        ("GET", "/api/reports", 0, json!(null)),
+        ("GET", "/api/report/x", 403, json!({})),
+        ("GET", "/api/report/x", 202, json!({"pending":true,"state":"running","message":"报告处理中"})),
+        ("GET", "/api/report/x", 503, json!({"error":"暂时不可用"})),
+        ("GET", "/api/report/x", 200, json!({"code":"other","fights":[]})),
+    ]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    assert!(c.report_library(&cancel).unwrap().is_empty());
+    assert!(c.report_library(&cancel).unwrap_err().to_string().contains("格式"));
+    assert_eq!(status_code(&c.report_library(&cancel).unwrap_err()), Some(404));
+    assert_eq!(status_code(&c.report_library(&cancel).unwrap_err()), Some(401));
+    assert!(c.report_library(&cancel).unwrap_err().to_string().contains("网络"));
+    for expected in [403, 202, 503] {
+        let err = c.report_detail_from_link("x", &cancel).unwrap_err();
+        assert_eq!(status_code(&err), Some(expected));
+        if expected == 202 { assert!(err.to_string().contains("报告处理中")); }
+    }
+    assert!(c.report_detail_from_link("x", &cancel).unwrap_err().to_string().contains("不匹配"));
+    assert!(script.replies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn report_cancellation_is_independent_of_an_active_upload() {
+    let (c, script) = scripted_client(PathBuf::new(), vec![
+        ("GET", "/api/reports", 200, json!({"reports":[]})),
+        ("GET", "/api/report/x", 200, json!({"code":"x","fights":[]})),
+    ]);
+    let cancel = Arc::new(AtomicBool::new(true));
+    assert!(c.report_library(&cancel).unwrap_err().to_string().contains("取消"));
+    cancel.store(false, Ordering::Release);
+    c.active.store(true, Ordering::Release);
+    c.cancel.store(true, Ordering::Release);
+    assert!(c.report_library(&cancel).unwrap().is_empty());
+    assert!(c.cancel.load(Ordering::Acquire));
+    c.cancel.store(false, Ordering::Release);
+    script.cancel_report.store(true, Ordering::Release);
+    assert!(c.report_detail_from_link("x", &cancel).unwrap_err().to_string().contains("取消"));
+    assert!(!c.cancel.load(Ordering::Acquire));
+    assert!(script.replies.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -123,7 +262,8 @@ fn new_task_without_status_uploads_exact_payload_and_commits() {
         ("GET", "/abc", 200, json!({"id":"abc","status":"complete","code":"abc"})),
     ]);
     let done = c.upload_file(&file, |_| {}).unwrap();
-    assert_eq!(done.url, "https://offline.invalid/?report=abc");
+    assert_eq!(done.report_code.as_deref(), Some("abc"));
+    assert_eq!(done.url, "https://offline.invalid/reports/abc");
     assert_eq!(fs::read(dir.0.join("payload")).unwrap(), *script.bytes.lock().unwrap());
     assert!(script.replies.lock().unwrap().is_empty());
     assert!(c.load_state().unwrap().is_empty());
@@ -138,7 +278,7 @@ fn resume_retains_state_on_transient_errors_and_skips_acknowledged_chunks() {
         ("GET", "/abc", 200, json!({"id":"abc","status":"uploading","chunkBytes":24,"chunks":[0,0]})),
         ("PUT", "/abc/chunks/1", 200, json!({"chunks":[0,1]})),
         ("POST", "/abc/commit", 202, json!({"id":"abc","status":"committing"})),
-        ("GET", "/abc", 200, json!({"id":"original","status":"complete","deduplicated":true})),
+        ("GET", "/abc", 200, json!({"id":"original","code":"original","status":"complete","deduplicated":true})),
     ]);
     let pack = inspect_package(&file, &c.limits).unwrap();
     let state = HashMap::from([(format!("7:{}", pack.fingerprint), "abc".to_owned())]);
@@ -148,6 +288,8 @@ fn resume_retains_state_on_transient_errors_and_skips_acknowledged_chunks() {
     assert_eq!(c.load_state().unwrap(), state);
     let done = c.upload_file(&file, |p| assert!(p.done <= p.total)).unwrap();
     assert_eq!(done.id, "original");
+    assert_eq!(done.report_code.as_deref(), Some("original"));
+    assert_eq!(done.url, "https://offline.invalid/reports/original");
     assert_eq!(fs::read(dir.0.join("payload")).unwrap()[24..], script.bytes.lock().unwrap()[..]);
     assert!(script.replies.lock().unwrap().is_empty());
     assert!(c.load_state().unwrap().is_empty());
@@ -164,11 +306,12 @@ fn duplicate_has_full_progress_and_missing_resume_can_be_replaced() {
     let hash = inspect_package(&file, &c.limits).unwrap().fingerprint;
     c.save_state(&HashMap::from([(format!("7:{hash}"), "old".into())])).unwrap();
     let count = AtomicUsize::new(0);
-    c.upload_file(&file, |p| {
+    let done = c.upload_file(&file, |p| {
         assert_eq!(p.stage, "complete");
         assert!(p.total > 0 && p.done == p.total && p.speed_bps == 0.0);
         count.fetch_add(1, Ordering::Relaxed);
     }).unwrap();
+    assert!(done.report_code.is_none() && done.url.is_empty());
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert!(script.replies.lock().unwrap().is_empty());
     assert!(c.load_state().unwrap().is_empty());
