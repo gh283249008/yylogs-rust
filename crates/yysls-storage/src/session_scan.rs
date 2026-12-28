@@ -558,6 +558,10 @@ pub fn find_battle_capture(original_capture: &Path) -> Option<PathBuf> {
     if original_capture.join("battles/index.jsonl").is_file() {
         return Some(original_capture.to_path_buf());
     }
+    let settled = original_capture.join("statistics-only");
+    if settled.join("battles/index.jsonl").is_file() {
+        return Some(settled);
+    }
     let recovered = original_capture
         .parent()
         .map(|p| p.join("recovered-capture"));
@@ -570,8 +574,10 @@ pub fn find_battle_capture(original_capture: &Path) -> Option<PathBuf> {
 }
 
 pub fn can_recover_statistics_only(original_capture: &Path) -> bool {
-    original_capture.join("statistics.jsonl").is_file()
+    original_capture.join("completion.json").is_file() && (
+        original_capture.join("statistics.jsonl").is_file()
         || original_capture.join("latest.json").is_file()
+    )
 }
 
 fn estimate_capture_bytes(dir: &Path) -> u64 {

@@ -287,7 +287,9 @@ impl UploadClient {
         if self.user.lock().unwrap().is_none() {
             bail!("请先登录");
         }
-        self.cancel.store(false, Ordering::Relaxed);
+        if !self.is_active() {
+            self.cancel.store(false, Ordering::Relaxed);
+        }
         let (_, val) = self.api_json("/api/imports", "GET", None)?;
         let uploads: Vec<ServerImportTask> = val
             .get("uploads")
@@ -341,6 +343,13 @@ impl UploadClient {
     where
         F: Fn(UploadProgress) + Send + Sync,
     {
+        self.upload_in_batch(file, &AtomicBool::new(false), progress)
+    }
+
+    pub fn upload_in_batch<F>(&self, file: &Path, stop: &AtomicBool, progress: F) -> Result<UploadComplete>
+    where
+        F: Fn(UploadProgress) + Send + Sync,
+    {
         let user = self
             .user
             .lock()
@@ -354,8 +363,9 @@ impl UploadClient {
         self.cancel.store(false, Ordering::SeqCst);
 
         let result = (|| -> Result<UploadComplete> {
+            if stop.load(Ordering::SeqCst) { bail!("已停止上传"); }
             let pack = inspect_package(file, &self.limits)?;
-            pack.verify_members(|| self.cancel.load(Ordering::Relaxed))?;
+            pack.verify_members(|| stop.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed))?;
             let meta = fs::metadata(file)?;
             if meta.len() != pack.file_size || meta.modified().ok() != pack.modified {
                 bail!("压缩包发生变化，请重新选择");

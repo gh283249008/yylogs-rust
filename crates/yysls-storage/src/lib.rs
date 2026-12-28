@@ -1,6 +1,8 @@
 pub mod http_win;
 pub mod ledger;
 pub mod preparser;
+mod recovery;
+pub use recovery::SessionInput;
 mod selection;
 pub mod session_scan;
 pub mod updater;

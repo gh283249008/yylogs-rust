@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -20,9 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PeekMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, BS_OWNERDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
-    ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, HMENU, IDC_ARROW, LBS_EXTENDEDSEL,
+    ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, HMENU, IDC_ARROW, LB_SETCURSEL,
     LBS_HASSTRINGS, LBS_MULTIPLESEL, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
-    LB_ADDSTRING, LB_GETCOUNT,
+    LB_ADDSTRING,
     LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETITEMHEIGHT, LB_SETSEL, MSG, PM_REMOVE,
     SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
@@ -48,13 +49,12 @@ use yysls_overlay::{
 };
 use yysls_storage::updater::{register_process_pid, unregister_process_pid};
 use yysls_storage::{
-    challenge_buff_ids, check_and_stage_update, cleanup_after_completed_upload,
-    create_parsed_from_source, create_upload_package, export_filtered_package,
-    inspect_source_battles, record_package_lineage, scan_sessions, BattleSummary, InstallContext,
-    PreparserContext, ScannedSession, ServerImportTask, UpdateState, UploadClient,
+    check_and_stage_update, cleanup_after_completed_upload, record_package_lineage, scan_sessions,
+    BattleSummary, InstallContext, ScannedSession, ServerImportTask, UpdateState, UploadClient,
     UploadClientConfig, UploadFormatLimits, UploadUser, UploaderSettings,
 };
 
+use crate::package_jobs::{self, Choice, Input, package_key};
 use crate::collector_engine::resolve_capture_root;
 
 const TIMER_UPLOADER_POLL: usize = 2;
@@ -85,10 +85,13 @@ const ID_TASKS_LIST: i32 = 223;
 const ID_REFRESH_TASKS: i32 = 224;
 const ID_CANCEL_TASK: i32 = 225;
 const ID_CHECK_UPDATE: i32 = 226;
+const ID_SELECT_KILLS: i32 = 228;
+const ID_PACKAGE_FIGHTS: i32 = 229;
 const ID_OPEN_REPORT: i32 = 227;
 
 #[derive(Debug, Clone)]
 enum WorkerMsg {
+    FightsLoaded { request: u64, key: String, result: Result<(Vec<BattleSummary>, Option<String>), String> },
     StatusLog(String),
     PackageGenerated { path: PathBuf, summary: String },
     GenerateFinished(Result<String, String>),
@@ -109,6 +112,13 @@ struct UploaderState {
     output_dir: PathBuf,
     settings: UploaderSettings,
     sessions: Vec<ScannedSession>,
+    focused_package: Option<PathBuf>,
+    fingerprints: HashMap<String, String>,
+    unchecked_packages: HashSet<PathBuf>,
+    load_request: u64,
+    loading_fights: bool,
+    close_pending: bool,
+    batch_stop: Arc<AtomicBool>,
     current_session_idx: Option<usize>,
     session_battles: HashMap<String, Vec<BattleSummary>>,
     selected_fight_paths: HashMap<String, HashSet<String>>,
@@ -189,6 +199,21 @@ fn ui_repaint() {
     }
 }
 
+impl UploaderState {
+    fn focused(&self) -> Option<Input> {
+        if let Some(file) = &self.focused_package {
+            return Some(Input::Package(file.clone()));
+        }
+        self.sessions.get(self.current_session_idx?).cloned().map(Input::Session)
+    }
+
+    fn selection(&self, key: &str) -> Result<Choice> {
+        let rows = self.session_battles.get(key).ok_or_else(|| anyhow!("请先读取战斗场次"))?;
+        let chosen = self.selected_fight_paths.get(key).ok_or_else(|| anyhow!("请先选择战斗场次"))?;
+        Choice::new(rows, chosen, self.fingerprints.get(key).cloned())
+    }
+}
+
 fn ui_sync_button_states() {
     let snap = UP_APP.with(|cell| {
         let g = cell.try_borrow().ok()?;
@@ -196,13 +221,13 @@ fn ui_sync_button_states() {
         let logged_in = a.client.current_user().is_some();
         Some((
             a.hwnd_gen_btn,
-            !a.busy_generate,
+            !a.busy_generate && !a.loading_fights,
             a.hwnd_login_btn,
             !logged_in && !a.busy_upload,
             a.hwnd_logout_btn,
             logged_in && !a.busy_upload,
             a.hwnd_upload_btn,
-            logged_in && !a.busy_upload && !a.packages.is_empty(),
+            logged_in && !a.busy_upload && !a.loading_fights && !a.packages.is_empty(),
             a.hwnd_stop_btn,
             a.busy_upload,
             a.hwnd_chk_clean_sess,
@@ -272,11 +297,17 @@ fn ui_refresh_sessions() {
             if let Ok(mut g) = cell.try_borrow_mut() {
                 if let Some(a) = g.as_mut() {
                     a.sessions = sessions;
+                    a.focused_package = None;
                     a.current_session_idx = None;
+                    a.load_request += 1;
+                    a.loading_fights = false;
+                    a.session_battles.retain(|k, _| k.starts_with("package:"));
+                    a.selected_fight_paths.retain(|k, _| k.starts_with("package:"));
                 }
             }
         });
         ui_sync_sessions_listbox();
+        ui_sync_button_states();
     }
 }
 
@@ -314,65 +345,60 @@ fn ui_redraw_fights_list(session_id: &str) {
     }
 }
 
-fn ui_load_fights_for_session(idx: usize) {
-    let info = UP_APP.with(|cell| {
-        let g = cell.try_borrow().ok()?;
-        let a = g.as_ref()?;
-        let sess = a.sessions.get(idx)?.clone();
-        let cached = a.session_battles.contains_key(&sess.id);
-        Some((sess, cached, Arc::clone(&a.bundle)))
+fn ui_load_fights(idx: Option<usize>, package: Option<PathBuf>) {
+    let job = UP_APP.with(|cell| {
+        let mut state = cell.try_borrow_mut().ok()?;
+        let app = state.as_mut()?;
+        app.focused_package = package;
+        app.current_session_idx = idx;
+        let source = app.focused()?;
+        app.load_request += 1;
+        app.loading_fights = true;
+        Some((source, app.load_request, app.hwnd_fights, app.hwnd_status_log,
+            app.hwnd_sessions, Arc::clone(&app.bundle), app.tx.clone()))
     });
-    let Some((sess, cached, bundle)) = info else {
-        return;
-    };
-    let fetched = if !cached {
-        let limits = UploadFormatLimits::default();
-        let cids = challenge_buff_ids(&bundle.rdps_legacy);
-        inspect_source_battles(
-            &sess.capture,
-            true,
-            &limits,
-            &bundle.schema_profiles,
-            &bundle.scoped_catalog,
-            &bundle.encounter_display_names,
-            &cids,
-        )
-        .ok()
-        .map(|insp| insp.summaries)
-    } else {
-        None
-    };
-    UP_APP.with(|cell| {
-        if let Ok(mut g) = cell.try_borrow_mut() {
-            if let Some(a) = g.as_mut() {
-                a.current_session_idx = Some(idx);
-                if let Some(summaries) = fetched {
-                    let all_paths: HashSet<String> =
-                        summaries.iter().map(|b| b.path.clone()).collect();
-                    a.selected_fight_paths
-                        .entry(sess.id.clone())
-                        .or_insert(all_paths);
-                    a.session_battles.insert(sess.id.clone(), summaries);
-                }
-            }
+    let Some((input, request, hf, log, hs, cfg, tx)) = job else { return };
+    unsafe {
+        if idx.is_none() {
+            SendMessageW(hs, LB_SETCURSEL, WPARAM(usize::MAX), LPARAM(0));
         }
+        SendMessageW(hf, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+    }
+    ui_sync_button_states();
+    ui_repaint();
+    set_text(log, "正在读取场次…");
+    std::thread::spawn(move || {
+        let result = package_jobs::inspect(&input, &cfg).map_err(|err| format!("{err:#}"));
+        let _ = tx.send(WorkerMsg::FightsLoaded {request, key: input.key(), result});
     });
-    ui_redraw_fights_list(&sess.id);
+}
+
+fn ui_current_packages() -> Vec<PathBuf> {
+    let data = UP_APP.with(|cell| {
+        let state = cell.try_borrow().ok()?;
+        let a = state.as_ref()?;
+        Some((a.hwnd_packages, a.packages.clone()))
+    });
+    let Some((list, paths)) = data else {return Vec::new()};
+    paths.into_iter().enumerate().filter_map(|(idx,p)| {
+        let selected = unsafe {SendMessageW(list, LB_GETSEL, WPARAM(idx), LPARAM(0)).0 > 0};
+        selected.then_some(p)
+    }).collect()
 }
 
 fn ui_sync_current_fight_selection() {
     let snap = UP_APP.with(|cell| {
         let g = cell.try_borrow().ok()?;
         let a = g.as_ref()?;
-        let idx = a.current_session_idx?;
-        let sess = a.sessions.get(idx)?;
+        if a.loading_fights { return None; }
+        let key = a.focused()?.key();
         let paths: Vec<String> = a
             .session_battles
-            .get(&sess.id)?
+            .get(&key)?
             .iter()
             .map(|b| b.path.clone())
             .collect();
-        Some((a.hwnd_fights, sess.id.clone(), paths))
+        Some((a.hwnd_fights, key, paths))
     });
     let Some((hf, sid, paths)) = snap else {
         return;
@@ -406,18 +432,18 @@ fn ui_refresh_packages_list() {
                     .unwrap_or_else(|| p.to_string_lossy().into_owned())
             })
             .collect();
-        Some((a.hwnd_packages, names))
+        let flags: Vec<_> = a.packages.iter().map(|p| !a.unchecked_packages.contains(p)).collect();
+        Some((a.hwnd_packages, names, flags))
     });
-    if let Some((hp, names)) = snap {
+    if let Some((hp, names, flags)) = snap {
         unsafe {
             SendMessageW(hp, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
             for name in names {
                 let w = to_wide(&name);
                 SendMessageW(hp, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
             }
-            let count = SendMessageW(hp, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
-            for i in 0..count {
-                SendMessageW(hp, LB_SETSEL, WPARAM(1), LPARAM(i));
+            for (i, selected) in flags.into_iter().enumerate() {
+                SendMessageW(hp, LB_SETSEL, WPARAM(selected as usize), LPARAM(i as isize));
             }
         }
     }
@@ -447,122 +473,54 @@ fn ui_start_generate() {
     let prep = UP_APP.with(|cell| {
         let mut g = cell.try_borrow_mut().ok()?;
         let a = g.as_mut()?;
-        let Some(idx) = a.current_session_idx else {
-            return Some(Err(a.hwnd_main));
+        if a.busy_generate || a.loading_fights { return None; }
+        let Some(input) = a.focused() else {
+            return Some(Err((a.hwnd_main, "请先选择会话或打开已有包的场次。".to_string())));
         };
-        let sess = a.sessions.get(idx)?.clone();
-        let local_preparse = a.settings.local_preparse;
-        let selected_paths: Option<Vec<String>> = a.selected_fight_paths.get(&sess.id).map(|s| {
-            let mut v: Vec<String> = s.iter().cloned().collect();
-            v.sort();
-            v
-        });
-        let total_battles = a.session_battles.get(&sess.id).map(|v| v.len()).unwrap_or(0);
-        let full_session = selected_paths
-            .as_ref()
-            .map(|v| v.len() >= total_battles)
-            .unwrap_or(true);
-
-        let ext = if local_preparse { ".parsed.yylogs" } else { ".yylogs" };
-        let mut dest = a.output_dir.join(format!("{}{}", sess.id, ext));
+        let choice = match a.selection(&input.key()) {
+            Ok(c) => c,
+            Err(e) => return Some(Err((a.hwnd_main,e.to_string()))),
+        };
+        let parsed = a.settings.local_preparse;
+        let ext = if parsed {".parsed.yylogs"} else {".yylogs"};
+        let stem = input.output_stem();
+        let mut dest = a.output_dir.join(format!("{stem}{ext}"));
         let mut suffix = 1u32;
         while dest.exists() {
-            dest = a.output_dir.join(format!("{}-{}{}", sess.id, suffix, ext));
+            dest = a.output_dir.join(format!("{stem}-{suffix}{ext}"));
             suffix += 1;
         }
         a.busy_generate = true;
-        Some(Ok((
-            a.hwnd_status_log,
-            sess,
-            local_preparse,
-            selected_paths,
-            full_session,
-            dest,
-            Arc::clone(&a.bundle),
-            a.tx.clone(),
-            a.user_data_dir.clone(),
-        )))
+        Some(Ok((a.hwnd_status_log, input, choice, parsed, dest,
+            Arc::clone(&a.bundle), a.tx.clone(), a.user_data_dir.clone())))
     });
-    let Some(res) = prep else {
-        return;
+    let Some(result) = prep else { return };
+    let (log, input, choice, parsed, dest, bundle, tx, user_data_dir) = match result {
+        Ok(v) => v,
+        Err((hwnd,message)) => { msg_warn(hwnd, "生成上传包", &message); return; }
     };
-    let (h_log, sess, local_preparse, selected_paths, full_session, dest, bundle, tx, user_data_dir) =
-        match res {
-            Ok(v) => v,
-            Err(h_main) => {
-                msg_warn(h_main, "生成上传包", "请先在左侧列表选择一个战斗会话。");
-                return;
-            }
-        };
     ui_sync_button_states();
-    set_text(h_log, "正在生成上传包，请稍候…");
-
+    set_text(log, "正在生成所选战斗的上传包…");
     std::thread::spawn(move || {
-        let limits = UploadFormatLimits::default();
-        let res = if local_preparse {
-            let ctx = PreparserContext {
-                schemas: &bundle.schema_profiles,
-                scoped: &bundle.scoped_catalog,
-                display_names: &bundle.encounter_display_names,
-                activity_lead_ins: &bundle.activity_lead_ins,
-                rdps_legacy: &bundle.rdps_legacy,
-                rdps_v49: &bundle.rdps_v49,
-                baseline: &bundle.baseline,
-                limits,
-            };
-            create_parsed_from_source(
-                &sess.capture,
-                &dest,
-                selected_paths.as_deref(),
-                true,
-                &ctx,
-                |p| {
-                    let _ = tx.send(WorkerMsg::StatusLog(format!(
-                        "预解析 [{}/{}] {}",
-                        p.done, p.total, p.file
-                    )));
-                },
-            )
-        } else if !full_session {
-            if let Some(ref sel) = selected_paths {
-                match yysls_storage::SourceReader::open(&sess.capture, true, limits.clone()) {
-                    Ok(mut r) => export_filtered_package(&mut r, &dest, sel, &limits, |p| {
-                        let _ = tx.send(WorkerMsg::StatusLog(format!(
-                            "筛选打包 [{}/{}] {}",
-                            p.done, p.total, p.file
-                        )));
-                    }),
-                    Err(e) => Err(e),
-                }
-            } else {
-                create_upload_package(&sess.capture, &dest, true, &limits, |p| {
-                    let _ = tx.send(WorkerMsg::StatusLog(format!(
-                        "打包 [{}/{}] {}",
-                        p.done, p.total, p.file
-                    )));
-                })
-            }
-        } else {
-            create_upload_package(&sess.capture, &dest, true, &limits, |p| {
-                let _ = tx.send(WorkerMsg::StatusLog(format!(
-                    "打包 [{}/{}] {}",
-                    p.done, p.total, p.file
-                )));
-            })
-        };
-
+        let res = package_jobs::generate(&input, &choice, &dest, parsed, &bundle, |p| {
+            let _ = tx.send(WorkerMsg::StatusLog(format!("处理中 [{}/{}] {}",p.done,p.total,p.file)));
+        });
         match res {
             Ok(built) => {
-                record_package_lineage(
-                    &user_data_dir,
-                    &built.path,
-                    &sess.id,
-                    &sess.session_dir,
-                    &sess.original_capture,
-                    full_session,
-                );
+                if let Input::Session(sess) = &input {
+                    let full = choice.full && !sess.interrupted && !sess.statistics_only
+                        && !sess.requires_schema_repair && built.warnings.is_empty();
+                    record_package_lineage(
+                        &user_data_dir, &built.path, &sess.id, &sess.session_dir, &sess.original_capture, full,
+                    );
+                }
+                let note = match &input {
+                    Input::Session(s) if s.requires_schema_repair || s.statistics_only => "（仅结算统计）",
+                    _ if !built.warnings.is_empty() => "（忽略了未完整写入的末行，原记录已保留）",
+                    _ => "",
+                };
                 let msg = format!(
-                    "生成完成：{}（{}，原始 {}，共 {} 个文件）",
+                    "生成完成{note}：{}（{}，原始 {}，共 {} 个文件）",
                     built.path.display(),
                     format_size(built.bytes),
                     format_size(built.raw_bytes),
@@ -582,84 +540,61 @@ fn ui_start_generate() {
 }
 
 fn ui_start_upload() {
-    let pkg_snap = UP_APP.with(|cell| {
-        let g = cell.try_borrow().ok()?;
-        let a = g.as_ref()?;
-        Some((a.hwnd_main, a.hwnd_packages, a.packages.clone()))
-    });
-    let Some((h_main, h_pkgs, pkgs)) = pkg_snap else {
-        return;
-    };
-    let mut chosen = Vec::new();
-    for (i, p) in pkgs.into_iter().enumerate() {
-        let sel = unsafe { SendMessageW(h_pkgs, LB_GETSEL, WPARAM(i), LPARAM(0)).0 };
-        if sel > 0 {
-            chosen.push(p);
-        }
-    }
-    if chosen.is_empty() {
-        msg_warn(h_main, "上传", "请在右侧列表中选择至少一个 .yylogs 文件。");
-        return;
-    }
-    let work = UP_APP.with(|cell| {
+    ui_sync_current_fight_selection();
+    let selected = ui_current_packages();
+    let prep = UP_APP.with(|cell| {
         let mut g = cell.try_borrow_mut().ok()?;
         let a = g.as_mut()?;
+        if a.busy_upload || a.loading_fights { return None; }
+        if selected.is_empty() {
+            return Some(Err((a.hwnd_main,"请先选择至少一个 .yylogs 文件。".to_string())));
+        }
+        let mut chosen = Vec::new();
+        for pkg in selected {
+            let key = package_key(&pkg);
+            let choice = if a.fingerprints.contains_key(&key) {
+                match a.selection(&key) {
+                    Ok(choice) => Some(choice),
+                    Err(e) => return Some(Err((a.hwnd_main,format!("{}：{e}",pkg.display())))),
+                }
+            } else { None };
+            chosen.push((pkg,choice));
+        }
         a.busy_upload = true;
-        Some((
-            a.hwnd_upload_status,
-            Arc::clone(&a.client),
-            Arc::clone(&a.bundle),
-            a.settings.clone(),
-            a.user_data_dir.clone(),
-            a.data_root.clone(),
-            vec![a.source_root.clone(), resolve_capture_root(&a.data_root)],
-            a.tx.clone(),
-        ))
+        a.batch_stop = Arc::new(AtomicBool::new(false));
+        let mut roots = yysls_storage::CaptureLocationConfig::load_roots(&a.data_root);
+        roots.push(a.source_root.clone());
+        Some(Ok((a.hwnd_upload_status, Arc::clone(&a.client), Arc::clone(&a.bundle),
+            a.settings.clone(), a.user_data_dir.clone(), a.data_root.clone(), roots,
+            a.tx.clone(), chosen, Arc::clone(&a.batch_stop))))
     });
-    let Some((h_status, client, bundle, settings, user_data_dir, data_root, valid_roots, tx)) =
-        work
-    else {
-        return;
-    };
+    let Some(result) = prep else { return };
+    let (h_status, client, bundle, settings, user_data_dir, data_root, valid_roots, tx, chosen, stop) =
+        match result {
+            Ok(v) => v,
+            Err((hwnd,message)) => { msg_warn(hwnd, "上传", &message); return; }
+        };
     ui_sync_button_states();
     set_text(h_status, "准备上传所选包…");
 
     std::thread::spawn(move || {
-        let limits = UploadFormatLimits::default();
         let mut results = Vec::new();
         let mut last_url: Option<String> = None;
-        for pkg in chosen {
-            let mut target_file = pkg.clone();
-            let mut temp_parsed: Option<PathBuf> = None;
-            if settings.upload_preparse {
-                if let Ok(info) = yysls_storage::inspect_package(&pkg, &limits) {
-                    if info.mode.is_none() {
-                        let tmp = pkg.with_extension(format!(
-                            "preparse-{}.parsed.yylogs",
-                            std::process::id()
-                        ));
-                        let _ = fs::remove_file(&tmp);
-                        let ctx = PreparserContext {
-                            schemas: &bundle.schema_profiles,
-                            scoped: &bundle.scoped_catalog,
-                            display_names: &bundle.encounter_display_names,
-                            activity_lead_ins: &bundle.activity_lead_ins,
-                            rdps_legacy: &bundle.rdps_legacy,
-                            rdps_v49: &bundle.rdps_v49,
-                            baseline: &bundle.baseline,
-                            limits: limits.clone(),
-                        };
-                        let _ = tx.send(WorkerMsg::UploadProgress("正在上传前本地预解析…".into()));
-                        if create_parsed_from_source(&pkg, &tmp, None, true, &ctx, |_| {}).is_ok() {
-                            target_file = tmp.clone();
-                            temp_parsed = Some(tmp);
-                        }
-                    }
+        for (pkg,choice) in chosen {
+            let _ = tx.send(WorkerMsg::UploadProgress("正在核对上传包与所选场次…".into()));
+            let prepared = match package_jobs::prepare_upload(
+                &pkg, choice.as_ref(), settings.upload_preparse, &bundle, &stop, |p| {
+                    let _ = tx.send(WorkerMsg::UploadProgress(format!("本地处理 [{}/{}] {}",p.done,p.total,p.file)));
+                },
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::UploadDone(Err(format!("未上传 {}：{e}",pkg.display()))));
+                    return;
                 }
-            }
-
+            };
             let tx_p = tx.clone();
-            let up_res = client.upload_file(&target_file, move |p| {
+            let up_res = client.upload_in_batch(&prepared.path, &stop, move |p| {
                 let pct = if p.total > 0 {
                     (p.done as f64 / p.total as f64 * 100.0).min(100.0)
                 } else {
@@ -679,10 +614,8 @@ fn ui_start_upload() {
                 )));
             });
 
-            if let Some(tmp) = temp_parsed {
-                let _ = fs::remove_file(&tmp);
-            }
-
+            let partial = prepared.partial;
+            drop(prepared);
             match up_res {
                 Ok(done) => {
                     if !done.url.trim().is_empty() {
@@ -690,7 +623,7 @@ fn ui_start_upload() {
                     }
                     let clean = cleanup_after_completed_upload(
                         &pkg,
-                        false,
+                        partial,
                         &user_data_dir,
                         &data_root,
                         &valid_roots,
@@ -892,10 +825,12 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         RECT {
             left: lx + sx(14),
             top: sx(278),
-            right: sx(376),
+            right: sx(300),
             bottom: sx(298),
         },
-        "会话内战斗场次（点击可多选精确勾选单场战斗）",
+        if app.loading_fights { "正在读取场次…" }
+        else if app.focused_package.is_some() { "已有包场次（仅上传勾选项）" }
+        else { "会话战斗场次（可多选）" },
         0,
     );
     // Fights listbox frame
@@ -1041,7 +976,7 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
             right: rr - sx(14),
             bottom: sx(98),
         },
-        "ONLINE",
+        if app.client.current_user().is_some() {"已登录"} else {"未登录"},
         DT_RIGHT.0,
     );
 
@@ -1220,6 +1155,14 @@ fn draw_uploader_item(dis: &DRAWITEMSTRUCT, app: &UploaderState) -> bool {
             draw_dark_button(dis, "更换目录", ButtonVariant::Secondary, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
             true
         }
+        ID_SELECT_KILLS => {
+            draw_dark_button(dis, "仅击杀", ButtonVariant::Quiet, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_PACKAGE_FIGHTS => {
+            draw_dark_button(dis, "选场", ButtonVariant::Quiet, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
         ID_SELECT_ALL_FIGHTS => {
             draw_dark_button(dis, "全选场次", ButtonVariant::Quiet, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
             true
@@ -1360,7 +1303,7 @@ fn draw_uploader_item(dis: &DRAWITEMSTRUCT, app: &UploaderState) -> bool {
                     pill_h,
                     sx(6),
                     sx(4),
-                    "采集中",
+                    "未完整",
                     COL_BOSS_BG,
                     COL_BOSS_BORDER,
                     COL_BOSS_TEXT,
@@ -1396,10 +1339,7 @@ fn draw_uploader_item(dis: &DRAWITEMSTRUCT, app: &UploaderState) -> bool {
         }
         ID_FIGHTS_LIST => {
             let idx = dis.itemID as usize;
-            let battles = app
-                .current_session_idx
-                .and_then(|si| app.sessions.get(si))
-                .and_then(|s| app.session_battles.get(&s.id));
+            let battles = app.focused().and_then(|source| app.session_battles.get(&source.key()));
             let Some(b) = battles.and_then(|v| v.get(idx)) else {
                 return true;
             };
@@ -1471,7 +1411,12 @@ fn draw_uploader_item(dis: &DRAWITEMSTRUCT, app: &UploaderState) -> bool {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.to_string_lossy().into_owned());
-            let size = fs::metadata(p).map(|m| format_size(m.len())).unwrap_or_default();
+            let key = package_key(p);
+            let size = if let Some(chosen) = app.selected_fight_paths.get(&key) {
+                format!("{}/{} 场",chosen.len(),app.session_battles.get(&key).map_or(0, Vec::len))
+            } else {
+                fs::metadata(p).map(|m| format_size(m.len())).unwrap_or_default()
+            };
             draw_list_row_right_tag(
                 dis.hDC,
                 app.gdi.font_small,
@@ -1670,6 +1615,50 @@ unsafe extern "system" fn uploader_wndproc(
             };
             for m in msgs {
                 match m {
+                    WorkerMsg::FightsLoaded {request, key, result} => {
+                        let message = UP_APP.with(|cell| {
+                            let mut g = cell.try_borrow_mut().ok()?;
+                            let app = g.as_mut()?;
+                            if request != app.load_request || app.focused()?.key() != key { return None; }
+                            app.loading_fights = false;
+                            match result {
+                                Ok((summaries, fingerprint)) => {
+                                    let mut paths: HashSet<_> = summaries.iter().map(|v|v.path.clone()).collect();
+                                    if let Some(old) = app.selected_fight_paths.get(&key) {
+                                        paths.retain(|p| old.contains(p));
+                                    }
+                                    if let Some(hash) = fingerprint {
+                                        if app.fingerprints.get(&key).is_some_and(|old| old != &hash) {
+                                            paths.clear();
+                                        }
+                                        app.fingerprints.insert(key.clone(),hash);
+                                    }
+                                    let message = match app.focused()? {
+                                        Input::Package(file) => format!("正在选择已有包的场次：{}。上传时只发送勾选的场次。", file.display()),
+                                        Input::Session(s) if s.requires_schema_repair =>
+                                            "字段字典版本不匹配，仅恢复已结算统计。原记录会保留。".into(),
+                                        Input::Session(s) if s.statistics_only =>
+                                            "仅恢复已有结算统计，开始时间为估算值，原记录会保留。".into(),
+                                        _ => format!("已读取 {} 场战斗。可选择场次生成上传包。",summaries.len()),
+                                    };
+                                    app.selected_fight_paths.insert(key.clone(),paths);
+                                    app.session_battles.insert(key.clone(),summaries);
+                                    Some(message)
+                                }
+                                Err(err) => {
+                                    app.current_session_idx = None;
+                                    app.focused_package = None;
+                                    Some(format!("场次读取失败：{err}"))
+                                }
+                            }
+                        });
+                        if let Some(msg) = message {
+                            set_text(h_log,&msg);
+                            ui_redraw_fights_list(&key);
+                            ui_sync_button_states();
+                            ui_repaint();
+                        }
+                    }
                     WorkerMsg::StatusLog(s) => set_text(h_log, &s),
                     WorkerMsg::PackageGenerated { path, summary } => {
                         UP_APP.with(|cell| {
@@ -1817,6 +1806,10 @@ unsafe extern "system" fn uploader_wndproc(
                     },
                 }
             }
+            let close = UP_APP.with(|cell| cell.try_borrow().ok()
+                .and_then(|g| g.as_ref().map(|a| a.close_pending && !a.busy_upload && !a.busy_generate))
+                .unwrap_or(false));
+            if close { let _ = DestroyWindow(hwnd); }
             return LRESULT(0);
         }
         WM_COMMAND => {
@@ -1828,6 +1821,22 @@ unsafe extern "system" fn uploader_wndproc(
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
+            if id == ID_FIGHTS_LIST && code == 1 {
+                ui_sync_current_fight_selection();
+                ui_repaint();
+                return LRESULT(0);
+            }
+            if id == ID_PACKAGES_LIST && code == 1 {
+                let picked = ui_current_packages();
+                UP_APP.with(|cell| {
+                    if let Ok(mut g) = cell.try_borrow_mut() {
+                        if let Some(a) = g.as_mut() {
+                            a.unchecked_packages = a.packages.iter().filter(|p| !picked.contains(p)).cloned().collect();
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
             if id == ID_SESSIONS_LIST && code == 1 {
                 ui_sync_current_fight_selection();
                 let hs = UP_APP.with(|cell| {
@@ -1836,7 +1845,7 @@ unsafe extern "system" fn uploader_wndproc(
                 if let Some(hs) = hs {
                     let sel = SendMessageW(hs, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                     if sel >= 0 {
-                        ui_load_fights_for_session(sel as usize);
+                        ui_load_fights(Some(sel as usize), None);
                     }
                 }
                 return LRESULT(0);
@@ -1855,17 +1864,33 @@ unsafe extern "system" fn uploader_wndproc(
                         ui_refresh_sessions();
                     }
                 }
-                ID_SELECT_ALL_FIGHTS | ID_CLEAR_FIGHTS => {
-                    let hf = UP_APP.with(|cell| {
-                        cell.try_borrow().ok().and_then(|g| g.as_ref().map(|a| a.hwnd_fights))
+                ID_PACKAGE_FIGHTS => {
+                    ui_sync_current_fight_selection();
+                    let mut selected = ui_current_packages();
+                    if selected.len() != 1 {
+                        msg_warn(hwnd, "已有包选场", "请在队列中只勾选一个原始 .yylogs 包，再点击选场。");
+                    } else {
+                        ui_load_fights(None, selected.pop());
+                    }
+                }
+                ID_SELECT_ALL_FIGHTS | ID_CLEAR_FIGHTS | ID_SELECT_KILLS => {
+                    let data = UP_APP.with(|cell| {
+                        let g = cell.try_borrow().ok()?;
+                        let a = g.as_ref()?;
+                        if a.loading_fights { return None; }
+                        let source = a.focused()?;
+                        let rows = a.session_battles.get(&source.key())?;
+                        let selected: Vec<bool> = rows.iter().map(|r|
+                            id == ID_SELECT_ALL_FIGHTS || (id == ID_SELECT_KILLS && r.result == "kill")
+                        ).collect();
+                        Some((a.hwnd_fights, selected))
                     });
-                    if let Some(hf) = hf {
-                        let cnt = SendMessageW(hf, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
-                        let val = if id == ID_SELECT_ALL_FIGHTS { 1 } else { 0 };
-                        for i in 0..cnt {
-                            SendMessageW(hf, LB_SETSEL, WPARAM(val), LPARAM(i));
+                    if let Some((hf, selected)) = data {
+                        for (idx,on) in selected.into_iter().enumerate() {
+                            SendMessageW(hf, LB_SETSEL, WPARAM(on as usize), LPARAM(idx as isize));
                         }
                         ui_sync_current_fight_selection();
+                        ui_repaint();
                     }
                 }
                 ID_CHANGE_DEST => {
@@ -1989,6 +2014,18 @@ unsafe extern "system" fn uploader_wndproc(
                         UP_APP.with(|cell| {
                             if let Ok(mut g) = cell.try_borrow_mut() {
                                 if let Some(a) = g.as_mut() {
+                                    a.unchecked_packages.retain(|p| keep.contains(p));
+                                    for removed in a.packages.iter().filter(|p| !keep.contains(p)) {
+                                        let key = package_key(removed);
+                                        a.selected_fight_paths.remove(&key);
+                                        a.fingerprints.remove(&key);
+                                        a.session_battles.remove(&key);
+                                    }
+                                    if a.focused_package.as_ref().is_some_and(|p| !keep.contains(p)) {
+                                        a.focused_package = None;
+                                        a.load_request += 1;
+                                        a.loading_fights = false;
+                                    }
                                     a.packages = keep;
                                 }
                             }
@@ -2001,11 +2038,12 @@ unsafe extern "system" fn uploader_wndproc(
                     let info = UP_APP.with(|cell| {
                         let g = cell.try_borrow().ok()?;
                         let a = g.as_ref()?;
+                        a.batch_stop.store(true, Ordering::SeqCst);
                         Some((Arc::clone(&a.client), a.hwnd_upload_status))
                     });
                     if let Some((c, hs)) = info {
                         c.stop();
-                        set_text(hs, "正在停止上传并清理暂存…");
+                        set_text(hs, "正在停止上传。已提交的报告将等待服务器确认。");
                     }
                 }
                 ID_REFRESH_TASKS => {
@@ -2080,6 +2118,20 @@ unsafe extern "system" fn uploader_wndproc(
             return LRESULT(0);
         }
         WM_CLOSE => {
+            let working = UP_APP.with(|cell| {
+                let mut g = cell.try_borrow_mut().ok()?;
+                let app = g.as_mut()?;
+                app.close_pending = true;
+                if app.busy_upload {
+                    app.batch_stop.store(true, Ordering::SeqCst);
+                    app.client.stop();
+                }
+                Some((app.busy_upload || app.busy_generate, app.hwnd_upload_status))
+            });
+            if let Some((true, status)) = working {
+                set_text(status, "正在完成本地写入或停止上传，完成后将自动关闭。");
+                return LRESULT(0);
+            }
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -2206,6 +2258,7 @@ fn create_uploader_hwnd(
         apply_dark_control_theme(hwnd_sessions, "DarkMode_Explorer");
         SendMessageW(hwnd_sessions, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(30) as isize));
 
+        ctrl("BUTTON", "仅击杀", btn, 310, 275, 65, 24, ID_SELECT_KILLS, true);
         ctrl("BUTTON", "全选场次", btn, 382, 275, 74, 24, ID_SELECT_ALL_FIGHTS, true);
         ctrl("BUTTON", "清空勾选", btn, 462, 275, 80, 24, ID_CLEAR_FIGHTS, true);
         let hwnd_fights = ctrl(
@@ -2214,7 +2267,6 @@ fn create_uploader_hwnd(
             base
                 | WS_VSCROLL.0
                 | LBS_MULTIPLESEL as u32
-                | LBS_EXTENDEDSEL as u32
                 | LBS_NOINTEGRALHEIGHT as u32
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
@@ -2279,6 +2331,7 @@ fn create_uploader_hwnd(
 
         let hwnd_login_btn = ctrl("BUTTON", "登录账号", btn, rx + 24, 185, 330, 26, ID_LOGIN, false);
 
+        ctrl("BUTTON", "选场", btn, rx + 140, 224, 56, 24, ID_PACKAGE_FIGHTS, true);
         ctrl("BUTTON", "选择已有包 +", btn, rx + 202, 224, 96, 24, ID_SELECT_PACKAGES, true);
         ctrl("BUTTON", "移除", btn, rx + 304, 224, 60, 24, ID_REMOVE_PACKAGE, true);
         let hwnd_packages = ctrl(
@@ -2287,7 +2340,6 @@ fn create_uploader_hwnd(
             base
                 | WS_VSCROLL.0
                 | LBS_MULTIPLESEL as u32
-                | LBS_EXTENDEDSEL as u32
                 | LBS_NOINTEGRALHEIGHT as u32
                 | LBS_OWNERDRAWFIXED as u32
                 | LBS_HASSTRINGS as u32,
@@ -2353,6 +2405,13 @@ fn create_uploader_hwnd(
             output_dir,
             settings,
             sessions: Vec::new(),
+            focused_package: None,
+            fingerprints: HashMap::new(),
+            unchecked_packages: HashSet::new(),
+            load_request: 0,
+            loading_fights: false,
+            close_pending: false,
+            batch_stop: Arc::new(AtomicBool::new(false)),
             current_session_idx: None,
             session_battles: HashMap::new(),
             selected_fight_paths: HashMap::new(),

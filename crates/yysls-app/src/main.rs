@@ -3,6 +3,7 @@
 mod collector_engine;
 mod collector_ui;
 mod uploader_ui;
+mod package_jobs;
 mod replay;
 mod verify;
 

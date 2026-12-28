@@ -21,13 +21,13 @@ fn write_row(writer: &mut GzipMemberWriter, row: &Value) -> Result<()> {
     writer.write_chunk(b"\n")
 }
 
-fn emit_pending(writer: &mut GzipMemberWriter, pending: &mut HashMap<(String, String), Value>) -> Result<()> {
+type Pending = HashMap<(String, String), (usize, Value)>;
+
+fn emit_pending(writer: &mut GzipMemberWriter, pending: &mut Pending) -> Result<()> {
     let mut cache: Vec<_> = pending.drain().map(|(_, value)| value).collect();
-    cache.sort_by(|a, b| ordinal(a).cmp(&ordinal(b))
-        .then_with(|| millis(&a["observedAt"]).cmp(&millis(&b["observedAt"])))
-        .then_with(|| a["targetActorHash"].as_str().cmp(&b["targetActorHash"].as_str()))
-        .then_with(|| a["attribute"].as_str().cmp(&b["attribute"].as_str())));
-    for previous in cache { write_row(writer, &previous)?; }
+    // Multiple attributes from one transport record must keep their wire order.
+    cache.sort_by_key(|(index, row)| (ordinal(row), *index));
+    for (_, previous) in cache { write_row(writer, &previous)?; }
     Ok(())
 }
 
@@ -117,7 +117,9 @@ impl Selection {
         let mut active_space: Option<String> = None;
         let mut last_target = HashMap::<String, String>::new();
         let mut emitted = HashSet::new();
+        let mut order = 0;
         reader.each_jsonl(rel, None, |mut row| {
+            order += 1;
             let kind = row["kind"].as_str().unwrap_or("");
             let t = millis(&row["observedAt"]);
             let in_hits = t.is_some_and(|t| self.overlaps(t, t, 10_000));
@@ -133,7 +135,7 @@ impl Selection {
                         true
                     } else {
                         if let (Some(actor), Some(attr)) = (row["targetActorHash"].as_str(), row["attribute"].as_str()) {
-                            pending.insert((actor.into(), attr.into()), row);
+                            pending.insert((actor.into(), attr.into()), (order, row));
                         }
                         return Ok(true);
                     }
@@ -157,7 +159,7 @@ impl Selection {
                     }
                     "target-qi-state" if !in_hits => {
                         if let Some(actor) = row["targetActorHash"].as_str() {
-                            pending.insert((actor.into(), String::new()), row);
+                            pending.insert((actor.into(), String::new()), (order, row));
                         }
                         return Ok(true);
                     }
@@ -237,7 +239,7 @@ mod tests {
         states.push(json!({"kind":"dungeon-completed","initial":false,"source":source,"spaceHash":"space",
             "observedAt":at(125),"identityContext":ctx,"transportRecordOrdinal":125}));
         rows("encounter-events.jsonl", states);
-        rows("attribute-events.jsonl", [(1,"HP"),(2,"HP_MAX"),(3,"HP"),(101,"HP")].into_iter()
+        rows("attribute-events.jsonl", [(1,"HP"),(2,"HP_MAX"),(2,"HP_EXTRA"),(3,"HP"),(101,"HP")].into_iter()
             .map(|(i,k)|json!({"attribute":k,"targetActorHash":"t","observedAt":at(i),"transportRecordOrdinal":i})).collect());
         rows("buff-events.jsonl", vec![
             json!({"buffInstanceHash":"i","targetActorHash":"t","observedAt":at(1)}),
@@ -273,7 +275,8 @@ mod tests {
         assert_eq!(damage[0]["amount"],90);
         assert_eq!(damage[1]["amount"],115);
         let attrs = read("attribute-events.jsonl");
-        assert_eq!(attrs.iter().map(ordinal).collect::<Vec<_>>(),vec![2,3,101]);
+        assert_eq!(attrs.iter().map(ordinal).collect::<Vec<_>>(),vec![2,2,3,101]);
+        assert_eq!(attrs[0]["attribute"], "HP_MAX");
         let buffs = read("buff-events.jsonl");
         assert_eq!(buffs.len(),2);
         assert_eq!(buffs[0]["targetActorHash"],"t");
