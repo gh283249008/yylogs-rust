@@ -10,17 +10,21 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use serde_json::Value;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    MA_NOACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_MOUSEACTIVATE,
     WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
@@ -134,7 +138,57 @@ impl UpdateCheck {
     }
 }
 
+fn fit_main(mut bounds: WindowBounds, area: RECT) -> WindowBounds {
+    bounds.width = bounds.width.clamp(460, 1600).min((area.right - area.left).max(1));
+    bounds.height = bounds.height.clamp(180, 1000).min((area.bottom - area.top).max(1));
+    bounds.x = bounds.x.clamp(area.left, (area.right - bounds.width).max(area.left));
+    bounds.y = bounds.y.clamp(area.top, (area.bottom - bounds.height).max(area.top));
+    bounds
+}
+
+fn fit_saved_main(bounds: WindowBounds) -> WindowBounds {
+    fit_main(bounds, work_area_near(bounds.x, bounds.y))
+}
+
 impl CollectorAppState {
+    fn drag_owner(&self) -> Option<HWND> {
+        Some(match self.drag.as_ref()? {
+            DragKind::MainMove { .. } | DragKind::MainResize { .. } => self.hwnd_main,
+            DragKind::BuffMove { .. } => self.hwnd_buff,
+            _ => self.hwnd_boss,
+        })
+    }
+
+    fn finish_drag(&mut self, hwnd: HWND) {
+        if self.drag_owner() != Some(hwnd) { return; }
+        let Some(drag) = self.drag.take() else { return };
+        unsafe {
+            if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+        }
+        match drag {
+            DragKind::MainMove { .. } | DragKind::MainResize { .. } => {
+                self.bounds_main = fit_saved_main(self.bounds_main);
+                self.bounds_main.save(&self.data_root.join("window.json"));
+                self.redraw_main();
+            }
+            DragKind::BuffMove { .. } => {
+                self.redraw_buff();
+                self.bounds_buff.save(&self.data_root.join("buff-window.json"));
+            }
+            DragKind::BossMarker { .. } => {
+                self.boss_state.dragging_marker_key = None;
+                self.boss_state.hover_marker_key = None;
+                if let Ok(norm) = normalize_markers(self.boss_state.markers.clone()) {
+                    if let Ok(saved) = save_boss_hp_markers(&self.data_root, norm) {
+                        self.boss_state.markers = saved;
+                    }
+                }
+                self.redraw_boss();
+            }
+            _ => self.bounds_boss.save(&self.data_root.join("boss-hp-window.json")),
+        }
+    }
+
     fn check_update(&mut self, manual: bool) {
         if !self.checking.request(manual) { return; }
         let product = self.resources_root.parent().unwrap_or(&self.resources_root).to_path_buf();
@@ -191,8 +245,7 @@ impl CollectorAppState {
             self.buff_state.snapshot.buffs.len(),
             self.buff_state.locked,
         );
-        self.bounds_buff.width = next.width;
-        self.bounds_buff.height = next.height;
+        self.bounds_buff = next;
         if render_buff_overlay(
             &self.d2d,
             &mut self.surf_buff,
@@ -225,6 +278,7 @@ impl CollectorAppState {
     }
 
     fn toggle_main_lock(&mut self) {
+        self.finish_drag(self.hwnd_main);
         self.main_state.locked = !self.main_state.locked;
         set_click_through(self.hwnd_main, self.main_state.locked);
         self.redraw_main();
@@ -251,12 +305,14 @@ impl CollectorAppState {
     }
 
     fn toggle_buff_lock(&mut self) {
+        self.finish_drag(self.hwnd_buff);
         self.buff_state.locked = !self.buff_state.locked;
         set_click_through(self.hwnd_buff, self.buff_state.locked);
         self.redraw_buff();
     }
 
     fn toggle_boss_lock(&mut self) {
+        self.finish_drag(self.hwnd_boss);
         self.boss_state.locked = !self.boss_state.locked;
         set_click_through(self.hwnd_boss, self.boss_state.locked);
         self.redraw_boss();
@@ -446,15 +502,11 @@ impl CollectorAppState {
 
 // All blocking menus, prompts and shell calls run after releasing APP.
 fn confirm_restart(hwnd: HWND, detail: &str) {
-    if !msg_confirm(hwnd, "重启完成更新", detail) { return; }
-    let result = std::env::current_exe().and_then(|exe| {
-        std::process::Command::new(exe)
-            .args(["--wait-pid", &std::process::id().to_string()]).spawn()
-    });
-    if let Err(e) = result {
-        msg_warn(hwnd, "重启失败", &e.to_string());
-        return;
-    }
+    let Some(ctx) = with_app(|app| {
+        let dir = app.resources_root.parent().unwrap_or(&app.resources_root);
+        Some(InstallContext::resolve(dir.to_owned(), app.data_root.clone()))
+    }) else { return };
+    if !crate::relaunch_for_update(hwnd, &ctx, false, detail) { return; }
     with_app(|app| app.stop_flag.store(true, Ordering::SeqCst));
     unsafe { PostQuitMessage(0) };
 }
@@ -564,6 +616,22 @@ unsafe extern "system" fn main_overlay_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => {
+            with_app(|app| app.finish_drag(hwnd));
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE => {
+            with_app(|app| {
+                if let Some(h) = app.drag_owner() { app.finish_drag(h); }
+                app.bounds_main = fit_saved_main(app.bounds_main);
+                app.bounds_boss = clamp_boss_hp_bounds(app.bounds_boss);
+                if IsWindowVisible(app.hwnd_main).as_bool() { app.redraw_main(); }
+                if IsWindowVisible(app.hwnd_buff).as_bool() { app.redraw_buff(); }
+                if IsWindowVisible(app.hwnd_boss).as_bool() { app.redraw_boss(); }
+            });
+            return LRESULT(0);
+        }
         WM_TIMER if wparam.0 == TIMER_UI_POLL => {
             let requested = with_app(|app| {
                 let mut dirty_main = false;
@@ -693,6 +761,7 @@ unsafe extern "system" fn main_overlay_wndproc(
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
             with_app(|app| {
+                if app.main_state.locked { return; }
                 let hit = hit_test_main_overlay(
                     x,
                     y,
@@ -743,6 +812,7 @@ unsafe extern "system" fn main_overlay_wndproc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            if GetCapture() != hwnd { with_app(|app| app.finish_drag(hwnd)); }
             with_app(|app| {
                 let Some(drag) = app.drag.clone() else {
                     return;
@@ -771,15 +841,6 @@ unsafe extern "system" fn main_overlay_wndproc(
                         app.redraw_main();
                     }
                     _ => {}
-                }
-            });
-            return LRESULT(0);
-        }
-        WM_LBUTTONUP => {
-            with_app(|app| {
-                if app.drag.take().is_some() {
-                    let _ = ReleaseCapture();
-                    app.bounds_main.save(&app.data_root.join("window.json"));
                 }
             });
             return LRESULT(0);
@@ -845,6 +906,7 @@ unsafe extern "system" fn main_overlay_wndproc(
             return LRESULT(0);
         }
         WM_CLOSE => {
+            with_app(|app| app.finish_drag(hwnd));
             let _ = ShowWindow(hwnd, SW_HIDE);
             return LRESULT(0);
         }
@@ -864,6 +926,11 @@ unsafe extern "system" fn buff_overlay_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => {
+            with_app(|app| app.finish_drag(hwnd));
+            return LRESULT(0);
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
             let open_settings = with_app(|app| {
@@ -915,6 +982,7 @@ unsafe extern "system" fn buff_overlay_wndproc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            if GetCapture() != hwnd { with_app(|app| app.finish_drag(hwnd)); }
             with_app(|app| {
                 if let Some(DragKind::BuffMove { start_pt, orig }) = app.drag {
                     let mut pt = POINT::default();
@@ -934,16 +1002,8 @@ unsafe extern "system" fn buff_overlay_wndproc(
             });
             return LRESULT(0);
         }
-        WM_LBUTTONUP => {
-            with_app(|app| {
-                if app.drag.take().is_some() {
-                    let _ = ReleaseCapture();
-                    app.bounds_buff.save(&app.data_root.join("buff-window.json"));
-                }
-            });
-            return LRESULT(0);
-        }
         WM_CLOSE => {
+            with_app(|app| app.finish_drag(hwnd));
             let _ = ShowWindow(hwnd, SW_HIDE);
             return LRESULT(0);
         }
@@ -959,6 +1019,11 @@ unsafe extern "system" fn boss_hp_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => {
+            with_app(|app| app.finish_drag(hwnd));
+            return LRESULT(0);
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_point(lparam);
             with_app(|app| {
@@ -999,9 +1064,17 @@ unsafe extern "system" fn boss_hp_wndproc(
             });
             return LRESULT(0);
         }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                if app.boss_state.hover_marker_key.take().is_some() { app.redraw_boss(); }
+            });
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
+            if GetCapture() != hwnd { with_app(|app| app.finish_drag(hwnd)); }
             let (x, y) = lparam_point(lparam);
             with_app(|app| {
+                if app.boss_state.locked { return; }
                 if let Some(drag) = app.drag.clone() {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
@@ -1069,34 +1142,17 @@ unsafe extern "system" fn boss_hp_wndproc(
                         _ => None,
                     };
                     if app.boss_state.hover_marker_key != next_hover {
+                        if next_hover.is_some() {
+                            let mut tracking = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                ..Default::default()
+                            };
+                            let _ = TrackMouseEvent(&mut tracking);
+                        }
                         app.boss_state.hover_marker_key = next_hover;
                         app.redraw_boss();
-                    }
-                }
-            });
-            return LRESULT(0);
-        }
-        WM_LBUTTONUP => {
-            with_app(|app| {
-                if let Some(drag) = app.drag.take() {
-                    let _ = ReleaseCapture();
-                    match drag {
-                        DragKind::BossMarker { .. } => {
-                            app.boss_state.dragging_marker_key = None;
-                            if let Ok(norm) = normalize_markers(app.boss_state.markers.clone()) {
-                                if let Ok(saved) = save_boss_hp_markers(&app.data_root, norm) {
-                                    app.boss_state.markers = saved;
-                                }
-                            }
-                            app.redraw_boss();
-                        }
-                        DragKind::BossMove { .. }
-                        | DragKind::BossResizeLeft { .. }
-                        | DragKind::BossResizeRight { .. } => {
-                            app.bounds_boss
-                                .save(&app.data_root.join("boss-hp-window.json"));
-                        }
-                        _ => {}
                     }
                 }
             });
@@ -1130,6 +1186,7 @@ unsafe extern "system" fn boss_hp_wndproc(
             return LRESULT(0);
         }
         WM_CLOSE => {
+            with_app(|app| app.finish_drag(hwnd));
             let _ = ShowWindow(hwnd, SW_HIDE);
             return LRESULT(0);
         }
@@ -1199,6 +1256,11 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         &data_root.join("boss-hp-window.json"),
         default_boss_hp_bounds(),
     ));
+
+    let bounds_main = fit_saved_main(bounds_main);
+    let bounds_buff = compute_buff_bounds(
+        bounds_buff.x, bounds_buff.y, work_area_near(bounds_buff.x, bounds_buff.y), 0, false,
+    );
 
     let make_overlay = |cls: &[u16], title: &str, b: WindowBounds, skip_taskbar: bool| -> Result<HWND> {
         let tw = to_wide(title);
@@ -1358,11 +1420,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_geometry_fits_smaller_and_left_hand_monitors() {
+        let area = RECT { left: -1280, right: 0, top: 0, bottom: 720 };
+        let stale = WindowBounds { x: i32::MAX, y: i32::MIN, width: i32::MAX, height: 5000 };
+        let out = fit_main(stale, area);
+        assert_eq!((out.x, out.y, out.width, out.height), (-1280, 0, 1280, 720));
+        let old = WindowBounds { x: -700, y: 300, width: 500, height: 251 };
+        let out = fit_main(old, area);
+        assert_eq!((out.x, out.y, out.width, out.height), (-700, 300, 500, 251));
+        let buff = compute_buff_bounds(2000, 5000, area, 9, false);
+        assert!(buff.x + buff.width <= 0 && buff.y + buff.height <= 720);
+    }
+
+    #[test]
     fn nested_window_messages_never_panic_while_state_is_borrowed() {
         APP.with(|cell| {
             let _borrow = cell.borrow_mut();
             unsafe {
                 let h = HWND::default();
+                let result = main_overlay_wndproc(h, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0));
+                assert_eq!(result.0, MA_NOACTIVATE as isize);
+                main_overlay_wndproc(h, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
                 main_overlay_wndproc(h, WM_TIMER, WPARAM(TIMER_UI_POLL), LPARAM(0));
                 main_overlay_wndproc(h, WM_TRAY_ICON, WPARAM(0), LPARAM(WM_RBUTTONUP as isize));
                 main_overlay_wndproc(h, WM_RBUTTONUP, WPARAM(0), LPARAM(0));

@@ -28,6 +28,39 @@ fn main() {
     }
 }
 
+/// Called only on the UI thread after an explicitly requested update.
+/// If the sibling is open the startup guard would skip the swap, so keep both
+/// processes alive and leave the staged version for the next normal launch.
+fn relaunch_for_update(
+    hwnd: windows::Win32::Foundation::HWND,
+    ctx: &yysls_storage::InstallContext,
+    uploader: bool,
+    detail: &str,
+) -> bool {
+    let can_restart = || {
+        if yysls_storage::updater::has_active_sibling_or_capture(ctx, std::process::id()).0 {
+            yysls_overlay::msg_info(hwnd, "更新已就绪",
+                "采集器或上传器仍在运行。请先完成当前操作，两个程序都退出后，下次启动时会应用更新。");
+            return false;
+        }
+        true
+    };
+    if !can_restart() || !yysls_overlay::msg_confirm(hwnd, "重启完成更新", detail) || !can_restart() {
+        return false;
+    }
+    let result = std::env::current_exe().and_then(|exe| {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--wait-pid").arg(std::process::id().to_string());
+        if uploader { cmd.arg("--generate-yylogs"); }
+        cmd.spawn()
+    });
+    if let Err(e) = result {
+        yysls_overlay::msg_warn(hwnd, "重启失败", &e.to_string());
+        return false;
+    }
+    true
+}
+
 fn wait_for_parent_exit(args: &[String]) {
     if let Some(pos) = args.iter().position(|a| a == "--wait-pid") {
         if let Some(pid_str) = args.get(pos + 1) {

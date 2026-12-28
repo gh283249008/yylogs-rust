@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS,
+    DIB_RGB_COLORS, GdiFlush, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
@@ -170,6 +170,77 @@ impl D2dContext {
     }
 }
 
+// One top-down BGRA DIB per surface. Direct copies from WIC avoid allocating
+// a DC, GDI bitmap and a second frame-sized buffer on every timer tick.
+struct PresentationBuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+impl PresentationBuffer {
+    fn new(width: u32, height: u32) -> Result<Self> {
+        let len = width.checked_mul(4).and_then(|stride| stride.checked_mul(height))
+            .filter(|n| *n > 0 && (*n as usize) <= isize::MAX as usize)
+            .ok_or_else(|| anyhow!("invalid overlay size"))? as usize;
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(HDC::default(), &info, DIB_RGB_COLORS, &mut raw, None, 0)?;
+            let Some(bits) = std::ptr::NonNull::new(raw.cast::<u8>()) else {
+                let _ = DeleteObject(bitmap);
+                return Err(anyhow!("DIB has no pixel buffer"));
+            };
+            let dc = CreateCompatibleDC(HDC::default());
+            if dc.is_invalid() {
+                let _ = DeleteObject(bitmap);
+                return Err(anyhow!("cannot create overlay DC"));
+            }
+            let previous = SelectObject(dc, bitmap);
+            if previous.is_invalid() {
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(bitmap);
+                return Err(anyhow!("cannot select overlay bitmap"));
+            }
+            std::ptr::write_bytes(bits.as_ptr(), 0, len);
+            Ok(Self { dc, bitmap, previous, bits, len })
+        }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: 32bpp DIB rows have stride width * 4. The pointer and length
+        // originate from the same allocation. Only this owner can delete the
+        // bitmap, and this exclusive borrow ends before presentation.
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits.as_ptr(), self.len)
+        }
+    }
+}
+
+impl Drop for PresentationBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
 pub struct LayeredSurface {
     pub width: u32,
     pub height: u32,
@@ -178,11 +249,12 @@ pub struct LayeredSurface {
     d2d_factory: ID2D1Factory,
     round_stroke: Option<ID2D1StrokeStyle>,
     wic_factory: IWICImagingFactory,
-    pixels: Vec<u8>,
+    buffer: PresentationBuffer,
 }
 
 impl LayeredSurface {
     pub fn new(ctx: &D2dContext, width: u32, height: u32) -> Result<Self> {
+        let buffer = PresentationBuffer::new(width, height)?;
         let bitmap = unsafe {
             ctx.wic_factory.CreateBitmap(
                 width,
@@ -225,7 +297,7 @@ impl LayeredSurface {
             d2d_factory: ctx.d2d_factory.clone(),
             round_stroke,
             wic_factory: ctx.wic_factory.clone(),
-            pixels: vec![0u8; (width * height * 4) as usize],
+            buffer,
         })
     }
 
@@ -591,8 +663,8 @@ impl LayeredSurface {
     }
 
     pub fn copy_pixels(&mut self) -> Result<&[u8]> {
-        let stride = self.width * 4;
-        self.pixels.resize((stride * self.height) as usize, 0);
+        let stride = self.width.checked_mul(4).ok_or_else(|| anyhow!("invalid overlay stride"))?;
+        let pixels = self.buffer.bytes_mut();
         let rc = WICRect {
             X: 0,
             Y: 0,
@@ -600,37 +672,18 @@ impl LayeredSurface {
             Height: self.height as i32,
         };
         unsafe {
-            self.bitmap.CopyPixels(&rc, stride, &mut self.pixels)?;
+            self.bitmap.CopyPixels(&rc, stride, pixels)?;
         }
-        Ok(&self.pixels)
+        Ok(pixels)
     }
 
     /// Presents premultiplied BGRA pixels to a Win32 layered HWND (`UpdateLayeredWindow`).
     pub fn present_to_hwnd(&mut self, hwnd: HWND, x: i32, y: i32) -> Result<()> {
         let w = self.width as i32;
         let h = self.height as i32;
-        let pixels = self.copy_pixels()?;
+        self.copy_pixels()?;
         unsafe {
             let screen_dc = GetDC(HWND::default());
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            if !bits.is_null() {
-                std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-            }
-            let old = SelectObject(mem_dc, hbmp);
             let pt_dst = POINT { x, y };
             let sz = SIZE { cx: w, cy: h };
             let pt_src = POINT { x: 0, y: 0 };
@@ -645,15 +698,12 @@ impl LayeredSurface {
                 screen_dc,
                 Some(&pt_dst),
                 Some(&sz),
-                mem_dc,
+                self.buffer.dc,
                 Some(&pt_src),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
             );
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(hbmp);
-            let _ = DeleteDC(mem_dc);
             ReleaseDC(HWND::default(), screen_dc);
             res.map_err(|e| anyhow!("UpdateLayeredWindow failed: {e}"))?;
         }
@@ -709,4 +759,50 @@ pub fn align_center() -> DWRITE_TEXT_ALIGNMENT {
 }
 pub fn align_right() -> DWRITE_TEXT_ALIGNMENT {
     DWRITE_TEXT_ALIGNMENT_TRAILING
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_layered_window_reuses_pixels_across_frames_and_resizes() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsWindowVisible, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        let ctx = D2dContext::new().unwrap();
+        let mut surface = ctx.create_surface(127, 39).unwrap();
+        let h = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(crate::window_util::overlay_ex_style(true, true)),
+                w!("STATIC"), w!(""), WS_POPUP, 0, 0, 127, 39, HWND::default(),
+                None, windows::Win32::Foundation::HINSTANCE::default(), None).unwrap()
+        };
+        let rect = D2D_RECT_F { left: 0.0, top: 0.0, right: 127.0, bottom: 39.0 };
+        let original_dc = surface.buffer.dc;
+        let original_bitmap = surface.buffer.bitmap;
+        for frame in 0..100 {
+            surface.begin();
+            if frame % 2 == 0 { surface.fill_rect(rect, rgba(255, 0, 0, 1.0)); }
+            surface.end().unwrap();
+            surface.present_to_hwnd(h, 0, 0).unwrap();
+            assert_eq!(surface.buffer.dc, original_dc);
+            assert_eq!(surface.buffer.bitmap, original_bitmap);
+            let data = surface.copy_pixels().unwrap();
+            assert_eq!(data.len(), 127 * 39 * 4);
+            let expected = if frame % 2 == 0 { [0, 0, 255, 255] } else { [0; 4] };
+            assert_eq!(data[..4], expected);
+            assert_eq!(data[data.len() - 4..], expected);
+        }
+        surface.ensure_size(&ctx, 79, 53).unwrap();
+        surface.begin();
+        surface.end().unwrap();
+        surface.present_to_hwnd(h, 0, 0).unwrap();
+        assert_eq!(surface.copy_pixels().unwrap().len(), 79 * 53 * 4);
+        assert!(PresentationBuffer::new(u32::MAX, 1).is_err());
+        unsafe {
+            assert!(!IsWindowVisible(h).as_bool());
+            DestroyWindow(h).unwrap();
+        }
+    }
 }

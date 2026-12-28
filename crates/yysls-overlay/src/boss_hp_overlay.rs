@@ -71,13 +71,13 @@ pub fn clamp_boss_hp_bounds(raw: WindowBounds) -> WindowBounds {
     let rect = RECT {
         left: raw.x,
         top: raw.y,
-        right: raw.x + width,
-        bottom: raw.y + BOSS_HP_WIN_HEIGHT,
+        right: raw.x.saturating_add(width),
+        bottom: raw.y.saturating_add(BOSS_HP_WIN_HEIGHT),
     };
     let d = monitor_bounds_matching(rect);
     let dw = (d.right - d.left).max(240);
     let clamped_w = width.clamp(240, dw);
-    let x = raw.x.clamp(d.left, d.right - clamped_w);
+    let x = raw.x.clamp(d.left, (d.right - clamped_w).max(d.left));
     let y = raw.y.clamp(d.top, (d.bottom - BOSS_HP_WIN_HEIGHT).max(d.top));
     WindowBounds {
         x,

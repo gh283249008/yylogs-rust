@@ -44,7 +44,7 @@ use yysls_overlay::dark_theme::{
     COL_WIPE_BG, COL_WIPE_BORDER, COL_WIPE_TEXT,
 };
 use yysls_overlay::{
-    msg_confirm, msg_error, msg_info, msg_warn, pick_folder, pick_yylogs_files, scale_px,
+    msg_error, msg_info, msg_warn, pick_folder, pick_yylogs_files, scale_px,
     shell_open_path_or_url, to_wide, window_dpi_scale,
 };
 use yysls_storage::updater::{register_process_pid, unregister_process_pid};
@@ -127,6 +127,8 @@ struct UploaderState {
     client: Arc<UploadClient>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
+    busy_update: bool,
+    update_ready: Option<String>,
     busy_account: bool,
     busy_generate: bool,
     busy_upload: bool,
@@ -215,6 +217,27 @@ impl UploaderState {
     }
 }
 
+fn update_allowed(a: &UploaderState) -> bool {
+    !a.busy_upload && !a.busy_generate && !a.busy_account && !a.close_pending && !a.busy_update
+}
+
+fn prompt_ready_update() {
+    let info = UP_APP.with(|cell| {
+        let guard = cell.try_borrow().ok()?;
+        let app = guard.as_ref()?;
+        if !update_allowed(app) { return None; }
+        let product = app.resources_root.parent().unwrap_or(&app.resources_root);
+        Some((app.hwnd_main, app.update_ready.clone()?,
+            InstallContext::resolve(product.to_owned(), app.data_root.clone())))
+    });
+    if let Some((hwnd, version, ctx)) = info {
+        let detail = format!("新版本 v{version} 已下载并验签完成，是否立即重启生效？");
+        if crate::relaunch_for_update(hwnd, &ctx, true, &detail) {
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+}
+
 fn ui_sync_button_states() {
     let snap = UP_APP.with(|cell| {
         let g = cell.try_borrow().ok()?;
@@ -238,6 +261,7 @@ fn ui_sync_button_states() {
             a.last_report_url.is_some(),
             a.hwnd_main,
             !a.busy_upload && !a.busy_generate,
+            update_allowed(a),
             [a.hwnd_sessions, a.hwnd_fights, a.hwnd_packages],
             [
                 a.hwnd_chk_local_pre,
@@ -249,7 +273,7 @@ fn ui_sync_button_states() {
     });
     if let Some((
         h_gen, en_gen, h_login, en_login, h_logout, en_logout, h_up, en_up, h_stop, en_stop,
-        h_cs, en_cs, h_rep, en_rep, main, ready, lists, extra,
+        h_cs, en_cs, h_rep, en_rep, main, ready, can_update, lists, extra,
     )) = snap
     {
         unsafe {
@@ -262,6 +286,9 @@ fn ui_sync_button_states() {
             let _ = EnableWindow(h_rep, en_rep);
             for h in lists.into_iter().chain(extra) {
                 let _ = EnableWindow(h, ready);
+            }
+            if let Ok(h) = GetDlgItem(main, ID_CHECK_UPDATE) {
+                let _ = EnableWindow(h, ready && can_update);
             }
             for id in [ID_SELECT_PACKAGES, ID_REMOVE_PACKAGE, ID_PACKAGE_FIGHTS,
                 ID_REFRESH_SESSIONS, ID_CHANGE_SOURCE, ID_CHANGE_DEST,
@@ -1879,41 +1906,26 @@ unsafe extern "system" fn uploader_wndproc(
                         if succeeded { ui_refresh_sessions(); }
                         ui_sync_button_states();
                     }
-                    WorkerMsg::UpdateCheck(res) => match res {
-                        Ok(st) if st.status == "ready" => {
-                            let v = st.target_version.unwrap_or_default();
-                            UP_APP.with(|cell| {
-                                if let Ok(mut g) = cell.try_borrow_mut() {
-                                    if let Some(a) = g.as_mut() {
-                                        a.update_btn_text = format!("重启更新 v{v}");
-                                    }
-                                }
-                            });
-                            ui_sync_button_states();
-                            if msg_confirm(
-                                h_main,
-                                "发现新版本",
-                                &format!("新版本 v{v} 已下载并验签完成，是否立即重启生效？"),
-                            ) {
-                                if let Ok(exe) = std::env::current_exe() {
-                                    let _ = std::process::Command::new(exe)
-                                        .args([
-                                            "--wait-pid",
-                                            &std::process::id().to_string(),
-                                            "--generate-yylogs",
-                                        ])
-                                        .spawn();
-                                }
-                                PostQuitMessage(0);
-                            }
+                    WorkerMsg::UpdateCheck(res) => {
+                        let ready = res.as_ref().ok().filter(|st| st.status == "ready")
+                            .and_then(|st| st.target_version.clone());
+                        let notify = UP_APP.with(|cell| {
+                            let mut guard = cell.try_borrow_mut().ok()?;
+                            let app = guard.as_mut()?;
+                            app.busy_update = false;
+                            app.update_ready = ready.clone();
+                            app.update_btn_text = if ready.is_some() { "重启更新" } else { "检查更新" }.into();
+                            Some(update_allowed(app))
+                        }).unwrap_or(false);
+                        ui_sync_button_states();
+                        if !notify { continue; }
+                        match res {
+                            Ok(_) if ready.is_some() => prompt_ready_update(),
+                            Ok(_) => msg_info(h_main, "检查更新",
+                                &format!("当前已是最新版本（v{APP_VERSION}）。")),
+                            Err(e) => msg_warn(h_main, "检查更新未完成", &e),
                         }
-                        Ok(_) => msg_info(
-                            h_main,
-                            "检查更新",
-                            &format!("当前已是最新版本（v{APP_VERSION}）。"),
-                        ),
-                        Err(e) => msg_warn(h_main, "检查更新未完成", &e),
-                    },
+                    }
                 }
             }
             let close = UP_APP.with(|cell| cell.try_borrow().ok()
@@ -2197,25 +2209,33 @@ unsafe extern "system" fn uploader_wndproc(
                 }
                 ID_CHECK_UPDATE => {
                     let info = UP_APP.with(|cell| {
-                        let g = cell.try_borrow().ok()?;
-                        let a = g.as_ref()?;
-                        let product_dir = a
-                            .resources_root
-                            .parent()
-                            .unwrap_or(&a.resources_root)
-                            .to_path_buf();
-                        Some((
-                            InstallContext::resolve(product_dir, a.data_root.clone()),
+                        let mut guard = cell.try_borrow_mut().ok()?;
+                        let a = guard.as_mut()?;
+                        if !update_allowed(a) { return None; }
+                        if a.update_ready.is_some() { return Some(None); }
+                        a.busy_update = true;
+                        a.update_btn_text = "正在检查".into();
+                        let product = a.resources_root.parent().unwrap_or(&a.resources_root);
+                        Some(Some((
+                            InstallContext::resolve(product.to_owned(), a.data_root.clone()),
                             a.bundle.update_channel.clone(),
                             a.tx.clone(),
-                        ))
+                        )))
                     });
-                    if let Some((ctx, chan, tx)) = info {
-                        std::thread::spawn(move || {
-                            let res = check_and_stage_update(&ctx, APP_VERSION, &chan)
-                                .map_err(|e| e.to_string());
-                            let _ = tx.send(WorkerMsg::UpdateCheck(res));
-                        });
+                    match info {
+                        Some(Some((ctx, chan, tx))) => {
+                            ui_sync_button_states();
+                            let errors = tx.clone();
+                            if let Err(e) = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+                                let status = check_and_stage_update(&ctx, APP_VERSION, &chan)
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(WorkerMsg::UpdateCheck(status));
+                            }) {
+                                let _ = errors.send(WorkerMsg::UpdateCheck(Err(e.to_string())));
+                            }
+                        }
+                        Some(None) => prompt_ready_update(),
+                        None => {}
                     }
                 }
                 _ => {}
@@ -2528,6 +2548,8 @@ fn create_uploader_hwnd(
             client,
             tx,
             rx: rx_chan,
+            busy_update: false,
+            update_ready: None,
             busy_account: false,
             busy_generate: false,
             busy_upload: false,
@@ -2566,6 +2588,12 @@ fn create_uploader_hwnd(
 
 pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<()> {
     fs::create_dir_all(&data_root)?;
+    // Different EXE names still use the same queue, resume file and cleanup ledger.
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let name = to_wide("Local\\YyslsLogsRustUploaderSingleton");
+    let _mutex = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr()))? };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return Ok(()); }
     let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
     let user_data_dir = data_root.join("uploader");
     fs::create_dir_all(&user_data_dir)?;
@@ -2614,7 +2642,7 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
         SetTimer(hwnd, TIMER_UPLOADER_POLL, 150, None);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -2646,6 +2674,27 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
         }
         SendMessageW(sessions, LB_SETSEL, WPARAM(1), LPARAM(1));
     }
+    // Delayed update responses must not interrupt or discard a running job.
+    UP_APP.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let app = g.as_mut().unwrap();
+        app.busy_update = true;
+        app.busy_upload = true;
+        assert!(!update_allowed(app));
+    });
+    command(ID_CHECK_UPDATE);
+    tx.send(WorkerMsg::UpdateCheck(Err("offline check".into())))
+        .map_err(|_| anyhow!("preview worker channel closed"))?;
+    unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_UPLOADER_POLL), LPARAM(0)); }
+    let blocked = UP_APP.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let app = g.as_mut().unwrap();
+        let ok = app.busy_upload && !app.busy_update && !update_allowed(app);
+        app.busy_upload = false;
+        ok
+    });
+    anyhow::ensure!(blocked, "update completion interrupted an upload");
+    ui_sync_button_states();
     let inputs = plan()?;
     anyhow::ensure!(inputs.len() == 2 && inputs[0].1.as_ref().is_some_and(|c| !c.full)
         && inputs[1].1.is_none(), "session range must retain individual choices");
