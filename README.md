@@ -1,46 +1,44 @@
-# 燕云 Logs（纯原生 Rust 版）
+# 燕云 Logs · Rust 常规版
 
-以常规发布线 **0.5.12** 为功能基线的《燕云十六声》本地战斗采集器、悬浮窗与上传器纯原生 Rust 重构版。
+Windows x64 便携版。战斗记录和报告格式以常规版 0.5.12 为基线，直连分片处理沿用 0.5.16 已验证的边界。当前分支供修复验证，未发布正式更新。
 
-彻底移除 Electron / Chromium、Node.js、Python 与 Wireshark/tshark 运行时依赖，采用原生 Win32 + Direct2D 1.0 + DirectWrite + WIC + WinHTTP + 动态 `wpcap.dll`（Npcap），大幅降低内存、进程数与磁盘占用。
+## 使用
 
-## 核心特性（常规线）
+解压到新目录，保留同级的 `resources`。两个程序共用同一份原生代码，采集器不自动上传。采集依赖系统中的 Npcap。程序运行不依赖 Electron、Node.js、Python 或 tshark。
 
-- **单二进制低占用**：单可执行文件约 **4.1 MiB**，打包便携 ZIP 约 **7.1 MiB**（对比 0.5.12 的 `290 MiB` 缩小约 40×），三悬浮窗常驻单进程。
-- **三块 Direct2D 透明悬浮窗**：
-  - **主统计悬浮窗**：伤害 / rDPS 页（支持底栏/右键切换可选 **Given** 与 **Taken** 列）与真气页，全局快捷键 `Ctrl+Shift+F8` 锁定穿透、`Ctrl+Shift+F9` 显隐、`Ctrl+Shift+F10` 退出。
-  - **Buff 监控悬浮窗**：圆形倒计时环 + 扇形扫盘，保留自身增益与 **Boss Debuff** 监控（含四时无常冷却估算、层数/BOSS 角标），锁定后背景全透明鼠标穿透。
-  - **Boss 血条悬浮窗**：实时血量/真气/气竭倒计时、愁铃客双分身拆条、0.1% 精度自定义压机制血线标记。
-- **完整采集、归因与上传链路**：
-  - 被动本地 Npcap 抓包、单连接 RC4 / KCP / Zstd 解码与迟入对齐。
-  - 双版本 rDPS 简化估算（legacy + v49 `rdps-20261225`，穿透基准外功 `63.78` / 属性 `30.0`）。
-  - 恒定内存流式本地预解析（`.parsed.yylogs`）、WinHTTP 分片断点续传上传器、Ed25519 签名增量自更新。
-- **常规线边界**：保留 Boss Debuff 监控，**不包含**任何副本机制播报（语音、字幕或相关配置）。
+- **燕云 Logs.exe** 在单网卡、单连接上进行被动本地诊断。主窗显示伤害、DPS、rDPS 估算，可切换 Given、Taken 和真气页。Buff 窗保留自身增益和 Boss Debuff，Boss 血条支持愁铃客拆条、气竭与血线标记。常规版不含副本机制播报、语音、字幕和相应配置。
+- **yylogs上传器.exe** 默认汇总设置中保留的记录目录。手动更换来源只读取所选目录。按 Ctrl 或 Shift 可多选会话，每个会话独立生成一个包。未展开的会话包含全部场次，展开并清空选择后必须重新选场。已有原始包可选场，已预解析包可直接上传。上传由用户手动发起。
+- **历史记录** 从托盘选择已保存战斗，选回实时采集即可恢复最新画面。中断后缺少战斗结束时间的旧记录可能以“约”标记接收时长。仅结算记录只提供已保存的计数和结算时长。
+- **已有快捷键** `Ctrl+Shift+F8` 锁定或解锁主窗，`Ctrl+Shift+F9` 显示或隐藏主窗，`Ctrl+Shift+F10` 退出。
 
-## 云端编译（GitHub Actions）
+rDPS 使用与记录版本匹配的规则进行简化估算。外功穿透基准为 63.78，属性穿透为 30。缺少命中条件或流派证据时保留未知状态。没有可验证的逐来源真气数据时，个人真气输出留空。
 
-本仓库通过 [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) 在 GitHub 云端 `windows-latest`（`x86_64-pc-windows-msvc`）自动完成：
+## 云端编译
 
-1. 全工作区单元测试（`cargo test --workspace --locked`）
-2. 常规线隔离审计（确认零副本机制播报引用）
-3. `--release` 编译与便携包组装（含 `build-manifest.json` 逐文件 SHA-256）
-4. 便携包自检（`--verify-configs` 与无头 Direct2D `--verify-ui` 截图）
-5. 上传可直接下载的便携 ZIP、`.sha256` 及 UI 预览图到 Actions Artifacts（推送 `v*` 标签时自动创建 GitHub Release）
+在 GitHub Actions 选择 [Build Windows Release](.github/workflows/build-windows.yml)，点击 **Run workflow** 并指定分支。工作流在 Windows x64 MSVC 环境中使用锁定依赖运行工作区测试、常规线审计、发布构建、配置与图标检查、离屏渲染和增量清单试生成。
 
-触发方式：
-- 推送到 `main` 分支，或在 GitHub 网页 **Actions → Build Windows Release → Run workflow** 手动触发。
-- 推送版本标签（如 `git tag v0.6.0 && git push origin v0.6.0`）自动发布 Release。
+成功后，从该次运行的 **Artifacts** 下载 `YyslsLogs-rust-win-x64`。解开外层下载文件后，按同目录的 `.sha256` 核对便携 ZIP。另一个产物 `ui-previews` 包含界面预览。手动运行分支工作流不会创建正式发布。正式发布由版本标签触发。
 
-## 本地开发构建（可选）
+## 离线复核
 
-需要 Windows + Rust Stable（MSVC 或 GNU）：
+从解压目录运行。以下命令只读取配置或保存记录，输出目录请使用新路径。将示例中的输入目录和场次路径换成实际值。
 
 ```powershell
-# 运行全部单元测试
+& '.\燕云 Logs.exe' --verify-configs
+& '.\燕云 Logs.exe' --verify-ui --out '.\preview'
+& '.\燕云 Logs.exe' --verify-capture '.\saved\capture' --out '.\review' --render-preview
+& '.\燕云 Logs.exe' --verify-selection '.\review\verify-raw.yylogs' --battle '战斗索引中的路径' --out '.\selection'
+```
+
+可选参数 `--render-preview` 在本地离屏绘制一张 `verify-overlay.png`，图中使用角色序号。JSON 结果和报告包仍保留记录本身的名称，请勿公开个人记录。
+
+`--verify-kcp-rows` 从标准输入读取单一已保存的直连 UDP 会话，输出分片数量、连续性和字节摘要。此入口不连接网卡，不解析应用内容。缺片、冲突或校验不一致时无法通过完整性检查。请勿将会话文件或账号信息上传到 GitHub。
+
+本地开发可在 Windows 上安装 Rust stable，在仓库根目录运行以下命令。
+
+```powershell
 $env:YYSLS_RESOURCES_ROOT = "$PWD\resources"
 cargo test --workspace --locked
-
-# 发布编译
 cargo build --release --locked -p yysls-app
 ```
 
@@ -57,8 +55,3 @@ cargo build --release --locked -p yysls-app
 | `crates/yysls-overlay` | Direct2D 1.0 + DirectWrite 透明悬浮窗、托盘、全局热键与原生设置窗 |
 | `crates/yysls-app` | 单二进制入口（采集器 `燕云 Logs.exe`、上传器 `yylogs上传器.exe` 及离线自检） |
 | `resources/` | 0.5.12 常规线公开运行时配置、字段字典与协议描述符 |
-
-## 说明
-
-- rDPS 为项目约定的简化估算，未知个人增益与未支持条件不冒充完整归因。
-- 仅在被动本地诊断与用户授权范围内运行，不修改系统代理或网络配置。

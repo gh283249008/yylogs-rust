@@ -171,6 +171,11 @@ impl<'a> From<&'a AttributionEstimateSnapshot> for OverlayEstimate<'a> {
     }
 }
 
+fn duration_label(seconds: f64) -> String {
+    let ticks = (seconds * 100.0).round() as u64;
+    format!("{:02}:{:02}.{:02}", ticks / 6000, ticks / 100 % 60, ticks % 100)
+}
+
 fn same_amount(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-6 + 1e-9 * a.abs().max(b.abs())
 }
@@ -695,14 +700,7 @@ impl CombatModel {
             .and_then(|i| i.dungeon_name.clone())
             .unwrap_or_else(|| "燕云十六声 · 已观测角色".into());
 
-        let duration_text = match dur_valid {
-            Some(s) => {
-                let mins = (s / 60.0).floor() as u64;
-                let secs = s % 60.0;
-                format!("{mins:02}:{secs:05.2}")
-            }
-            None => "时长待结算".into(),
-        };
+        let duration_text = dur_valid.map(duration_label).unwrap_or_else(|| "时长待结算".into());
 
         let qi_damage = if c.qi_values.is_empty() {
             None
@@ -763,6 +761,14 @@ mod tests {
             &[CumulativeCounterActor {id_hash: "actor".into(), damage: value, heal: 0.0, absorb_dmg: 0.0}],
             &HashMap::new(), Some(c), None,
         )
+    }
+
+    #[test]
+    fn displayed_time_carries_at_sixty_without_rounding_the_rate_input() {
+        for (seconds, text) in [(22.1854248046875, "00:22.19"), (59.994, "00:59.99"),
+            (59.999, "01:00.00"), (3599.999, "60:00.00"), (6000.01, "100:00.01")] {
+            assert_eq!(duration_label(seconds), text);
+        }
     }
 
     #[test]

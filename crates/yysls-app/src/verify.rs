@@ -363,13 +363,36 @@ pub fn run_verify_ui(out_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Draw the saved view through the ordinary renderer without an HWND, input
+/// hooks or a desktop capture. Redact display names in this PNG only.
+fn render_replay_preview(view: &OverlayEncounterView, out: &Path) -> Result<()> {
+    let mut replay = view.clone();
+    for (index, row) in replay.actors.iter_mut().enumerate() {
+        if !row.is_mechanic { row.name = format!("角色 {:02}", index + 1); }
+    }
+    let height = 116 + replay.actors.len().clamp(4, 20) as u32 * 29;
+    let state = MainOverlayState {
+        mode: "replay".into(),
+        show_given: true,
+        show_taken: true,
+        view: Some(replay),
+        ..MainOverlayState::default()
+    };
+    let ctx = D2dContext::new()?;
+    let mut surface = ctx.create_surface(860, height)?;
+    render_main_overlay(&ctx, &mut surface, 860, height, &state)?;
+    surface.save_png(out)
+}
+
 /// Golden-oracle verification against real saved `0.5.12` battle evidence directories!
-pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()> {
+pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path, preview: bool) -> Result<()> {
     fs::create_dir_all(out_dir)?;
     let resources_root = resolve_resources_root();
     let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
     let limits = UploadFormatLimits::from(&bundle.upload_format);
 
+    let image = out_dir.join("verify-overlay.png");
+    anyhow::ensure!(!preview || !image.try_exists()?, "choose a new output directory for the preview");
     for name in ["verify-raw.yylogs", "verify.parsed.yylogs", "capture-verify.json"] {
         anyhow::ensure!(!out_dir.join(name).exists(), "choose a new output directory: {name} exists");
     }
@@ -401,6 +424,11 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()
     let (stat_rows, view) = crate::replay::replay_statistics(&bundle, capture_dir)?;
     let fights = crate::replay::saved_fights(&bundle, capture_dir)?;
     anyhow::ensure!(view.is_some() || !fights.is_empty(), "no usable combat statistics");
+    if preview {
+        if let Some(fight) = fights.last().or(view.as_ref()) {
+            render_replay_preview(fight, &image)?;
+        }
+    }
     let report = json!({
         "passed": true,
         "captureDir": capture_dir,

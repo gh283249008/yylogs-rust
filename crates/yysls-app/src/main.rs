@@ -13,7 +13,7 @@ fn main() {
     yysls_overlay::init_dpi_and_com();
     if let Err(err) = dispatch() {
         let args: Vec<String> = std::env::args().collect();
-        let is_cli = args.iter().any(|a| a.starts_with("--verify-"));
+        let is_cli = args.iter().any(|a| a.starts_with("--verify-") || a == "--render-preview");
         if is_cli {
             eprintln!("ERROR: {err:#}");
             std::process::exit(1);
@@ -110,7 +110,8 @@ fn dispatch() -> Result<()> {
     if let Some(cap_dir) = verify::resolve_arg_path(&args, "--verify-capture") {
         let out_dir = verify::resolve_arg_path(&args, "--out")
             .unwrap_or_else(|| std::env::temp_dir().join("yysls-verify-capture"));
-        return verify::run_verify_saved_capture(&cap_dir, &out_dir);
+        let preview = args.iter().any(|arg| arg == "--render-preview");
+        return verify::run_verify_saved_capture(&cap_dir, &out_dir, preview);
     }
 
     if args.get(1).is_some_and(|a| a == "--verify-kcp-rows") && args.len() == 2 {
@@ -125,7 +126,7 @@ fn dispatch() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("--verify-selection requires --out"))?;
         return verify::run_verify_selection(&source, &selected, &output);
     }
-    if args.iter().any(|a| a.starts_with("--verify-")) {
+    if args.iter().any(|a| a.starts_with("--verify-") || a == "--render-preview") {
         anyhow::bail!("unknown or incomplete verification arguments");
     }
 

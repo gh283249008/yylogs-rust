@@ -55,7 +55,7 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 
 pub fn parse_hex_color(hex: &str, alpha: f32) -> D2D1_COLOR_F {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() >= 6 {
+    if let Some(s) = s.get(..6).filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit())) {
         let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(112);
         let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(160);
         let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(200);
@@ -764,6 +764,17 @@ pub fn align_right() -> DWRITE_TEXT_ALIGNMENT {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+
+    #[test]
+    fn invalid_color_text_cannot_split_utf8_in_the_renderer() {
+        for text in ["#灰色", "#红色00", "未设置", "#00？00", "#GG0011", "#12"] {
+            let c = parse_hex_color(text, 0.5);
+            let fallback = rgba(112, 160, 200, 0.5);
+            assert_eq!((c.r, c.g, c.b, c.a), (fallback.r, fallback.g, fallback.b, fallback.a));
+        }
+        let c = parse_hex_color("#FF00aa", 1.0);
+        assert_eq!((c.r, c.g, c.b, c.a), (1.0, 0.0, 170.0 / 255.0, 1.0));
+    }
 
     #[test]
     fn hidden_layered_window_reuses_pixels_across_frames_and_resizes() {
