@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,16 @@ impl Default for UploadFormatLimits {
 }
 
 impl UploadFormatLimits {
+    // The compatible server has a separate ceiling for large parsed fight
+    // frames. Ordinary JSONL, including the index, uses the configured limit.
+    pub(crate) fn line_limit(&self, rel: &str) -> u64 {
+        if is_parsed_fight_file(rel) {
+            self.json_bytes.min(self.jsonl_line_bytes.max(32 * 1024 * 1024))
+        } else {
+            self.jsonl_line_bytes
+        }
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         fs::read_to_string(path)
             .ok()
@@ -201,12 +211,15 @@ pub struct PackageInfo {
     pub payload_bytes: u64,
     pub fingerprint: String,
     pub by_path: HashMap<String, IndexedMember>,
+    limits: UploadFormatLimits,
 }
 
 /// Verify decompressed bytes against the declared length and digest as they are
 /// streamed. A truncated, corrupt or substituted member cannot become a valid row.
 struct CheckedMember {
-    input: GzDecoder<io::Take<File>>,
+    input: MultiGzDecoder<io::Take<File>>,
+    line_limit: Option<u64>,
+    line_bytes: u64,
     member: PackageMember,
     bytes: u64,
     hash: Sha256,
@@ -218,7 +231,9 @@ impl CheckedMember {
         let mut file = File::open(&info.file)?;
         file.seek(SeekFrom::Start(entry.offset))?;
         Ok(Self {
-            input: GzDecoder::new(file.take(entry.member.size)),
+            input: MultiGzDecoder::new(file.take(entry.member.size)),
+            line_bytes: 0,
+            line_limit: entry.member.path.ends_with(".jsonl").then(|| info.limits.line_limit(&entry.member.path)),
             member: entry.member.clone(), bytes: 0, hash: Sha256::new(), finished: false,
         })
     }
@@ -233,6 +248,17 @@ impl Read for CheckedMember {
             if self.bytes > self.member.raw_size {
                 return Err(io::Error::new(io::ErrorKind::InvalidData,
                     format!("解压后长度超过记录值：{}", self.member.path)));
+            }
+            if let Some(limit) = self.line_limit {
+                for fragment in buffer[..n].split_inclusive(|c| *c == b'\n') {
+                    let newline = fragment.last() == Some(&b'\n');
+                    self.line_bytes += fragment.len() as u64 - u64::from(newline);
+                    if self.line_bytes > limit {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData,
+                            format!("日志单行过大：{}", self.member.path)));
+                    }
+                    if newline { self.line_bytes = 0; }
+                }
             }
             self.hash.update(&buffer[..n]);
         } else {
@@ -385,6 +411,7 @@ pub fn inspect_package(file: &Path, limits: &UploadFormatLimits) -> Result<Packa
         payload_bytes: cursor - payload_offset,
         fingerprint,
         by_path,
+        limits: limits.clone(),
     })
 }
 
@@ -577,7 +604,7 @@ impl SourceReader {
                 let mut buf = Vec::new();
                 if is_gz {
                     let f = File::open(&full)?;
-                    let dec = GzDecoder::new(f);
+                    let dec = MultiGzDecoder::new(f);
                     dec.take(limits.json_bytes + 1).read_to_end(&mut buf)?;
                 } else {
                     if meta.len() > limits.json_bytes {
@@ -618,7 +645,7 @@ impl SourceReader {
                 if is_gz {
                     Ok(Some(Box::new(BufReader::with_capacity(
                         128 * 1024,
-                        GzDecoder::new(f),
+                        MultiGzDecoder::new(f),
                     ))))
                 } else {
                     Ok(Some(Box::new(BufReader::with_capacity(128 * 1024, f))))
@@ -638,13 +665,7 @@ impl SourceReader {
     {
         let (max_line, recover_tail) = match self {
             Self::Package { limits, .. } => {
-                let m = if is_parsed_fight_file(rel) {
-                    limits
-                        .json_bytes
-                        .min(limits.jsonl_line_bytes.max(32 * 1024 * 1024))
-                } else {
-                    limits.jsonl_line_bytes
-                };
+                let m = limits.line_limit(rel);
                 (m as usize, false)
             }
             Self::Capture {
@@ -678,9 +699,6 @@ impl SourceReader {
             let has_newline = line_buf.ends_with(b"\n");
             let is_tail = !has_newline;
             if line_buf.ends_with(b"\n") {
-                line_buf.pop();
-            }
-            if line_buf.ends_with(b"\r") {
                 line_buf.pop();
             }
             if line_buf.len() > max_line {
@@ -994,7 +1012,7 @@ where
                     }
                     let has_nl = line.ends_with(b"\n");
                     let trimmed = trim_ascii_ws(&line);
-                    if trimmed.len() as u64 > limits.jsonl_line_bytes {
+                    if line.len() as u64 - u64::from(has_nl) > limits.jsonl_line_bytes {
                         if !has_nl {
                             warnings.push(PackageWarning {
                                 file: rel.clone(),

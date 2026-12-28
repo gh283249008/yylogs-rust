@@ -1480,6 +1480,7 @@ impl SpillStore {
         fight_id: usize,
         field: &'static str,
         writer: &mut GzipMemberWriter,
+        line_limit: u64,
     ) -> Result<()> {
         self.flush_field(fight_id, field)?;
         let Some(spans) = self.chunks.get(&(fight_id, field)).cloned() else {
@@ -1519,15 +1520,16 @@ impl SpillStore {
                 let n = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]])
                     as usize;
                 pos += 4;
-                if pos + n > raw.len() {
-                    break;
-                }
+                anyhow::ensure!(pos + n <= raw.len(), "预解析临时数据不完整");
+                anyhow::ensure!((base_bytes + n) as u64 <= line_limit,
+                    "单条 {field} 数据已超过报告单行上限");
                 let item_str = String::from_utf8(raw[pos..pos + n].to_vec())?;
                 pos += n;
                 let needed = item_str.len() + if batch.is_empty() { 0 } else { 1 };
                 if !batch.is_empty()
                     && (batch.len() >= SECTION_CHUNK_SIZE
-                        || batch_bytes + needed > MAX_SECTION_LINE_BYTES)
+                        || batch_bytes + needed > MAX_SECTION_LINE_BYTES
+                        || (batch_bytes + needed) as u64 > line_limit)
                 {
                     flush_batch(&mut batch, &mut batch_bytes, writer)?;
                 }
@@ -1647,11 +1649,15 @@ where
         file: "正在本地核算团辅与破核归因…".to_string(),
     });
     let recovered = compute_historical_attribution(reader, &chosen, ctx);
-    let historical_meta = json!({
-        "status": recovered.status,
-        "message": recovered.message,
-        "recovered": recovered.recovered,
-    });
+    let historical_meta = match recovered.status.as_str() {
+        "not-needed" => json!({"status": recovered.status}),
+        "unavailable" => json!({"status": recovered.status, "message": recovered.message}),
+        _ => json!({
+            "status": recovered.status,
+            "message": recovered.message,
+            "recovered": recovered.recovered,
+        }),
+    };
     let saved_revisions = reader.read_json("attribution-revisions.json")?;
     let mut merged_revs = Map::new();
     if let Some(obj) = saved_revisions
@@ -2440,10 +2446,13 @@ where
                                 head["fight"].as_object_mut().unwrap().remove("timingBasis");
                             }
                             let s = serde_json::to_string(&head)?;
+                            let line_limit = ctx.limits.line_limit(&member_rel);
+                            anyhow::ensure!(s.len() as u64 <= line_limit,
+                                "第 {fid} 场报告头已超过单行上限，请选择原始包");
                             w.write_chunk(s.as_bytes())?;
                             w.write_chunk(b"\n")?;
                             for field in SPILL_FIELDS {
-                                spill.write_section_lines(fid, field, &mut w)?;
+                                spill.write_section_lines(fid, field, &mut w, line_limit)?;
                             }
                         }
                     }

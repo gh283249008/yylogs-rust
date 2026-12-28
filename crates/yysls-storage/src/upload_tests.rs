@@ -294,3 +294,18 @@ fn exports_do_not_write_inside_capture_or_replace_existing_files() {
     assert!(create_upload_package(&cap, &previous, false, &limits, |_| {}).is_err());
     assert_eq!(fs::read(previous).unwrap(), b"existing");
 }
+
+#[test]
+fn uploaded_lines_are_bounded_before_the_first_request() {
+    let dir = Sandbox::new();
+    let pkg = dir.package();
+    let (mut client, script) = client(&dir, Vec::new());
+    client.limits.jsonl_line_bytes = 8;
+    let error = client.upload_file(&pkg, |_| {}).unwrap_err();
+    assert!(error.to_string().contains("单行过大"));
+    assert!(script.bytes.lock().unwrap().is_empty());
+    assert_eq!(client.limits.line_limit("battles/index.jsonl"), 8);
+    assert_eq!(client.limits.line_limit("parsed/fights/1.jsonl"), 32 * 1024 * 1024);
+    client.limits.json_bytes = 123;
+    assert_eq!(client.limits.line_limit("parsed/fights/1.jsonl"), 123);
+}
