@@ -1200,43 +1200,6 @@ unsafe extern "system" fn boss_hp_wndproc(
             });
             return LRESULT(0);
         }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) as i16) as i32;
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.main_state.locked {
-                        return;
-                    }
-                    let total_rows = app
-                        .main_state
-                        .view
-                        .as_ref()
-                        .map(|v| {
-                            v.actors
-                                .iter()
-                                .filter(|a| !(app.main_state.tab == MainOverlayTab::Qi && a.is_mechanic))
-                                .count()
-                        })
-                        .unwrap_or(0);
-                    let body_h = (app.bounds_main.height as f32 - 60.0 - 30.0).max(27.0);
-                    let visible = ((body_h + 2.0) / 29.0).floor().max(1.0) as usize;
-                    let max_scroll = total_rows.saturating_sub(visible);
-                    let prev = app.main_state.scroll_offset;
-                    let next = if delta > 0 {
-                        prev.saturating_sub(1)
-                    } else if delta < 0 {
-                        (prev + 1).min(max_scroll)
-                    } else {
-                        prev
-                    };
-                    if next != prev {
-                        app.main_state.scroll_offset = next;
-                        app.redraw_main();
-                    }
-                }
-            });
-            return LRESULT(0);
-        }
         WM_RBUTTONUP => {
             let (x, y) = lparam_point(lparam);
             let menu_action = APP.with(|cell| {

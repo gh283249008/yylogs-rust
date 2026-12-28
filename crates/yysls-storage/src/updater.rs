@@ -637,7 +637,12 @@ pub fn apply_verified_stage(
             }
         }
         for (dest, backup_opt) in backups.into_iter().rev() {
-            if dest.extension().and_then(|e| e.to_str()).eq_ignore_ascii_case("exe") && dest.exists() {
+            if dest
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                && dest.exists()
+            {
                 continue;
             }
             if let Some(b) = backup_opt {
