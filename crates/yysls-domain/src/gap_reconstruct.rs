@@ -36,13 +36,13 @@ pub struct SimpleHitRef {
 }
 
 #[derive(Debug, Clone)]
-pub struct GapWindow {
+pub struct GapWindow<'a> {
     pub from_ms: Option<f64>,
     pub to_ms: f64,
     pub missing: f64,
     pub transport_record_ordinal: Option<u64>,
-    pub jump: Option<StatJumpSnapshot>,
-    pub previous_jump: Option<StatJumpSnapshot>,
+    pub jump: Option<&'a StatJumpSnapshot>,
+    pub previous_jump: Option<&'a StatJumpSnapshot>,
 }
 
 #[inline]
@@ -58,16 +58,16 @@ pub fn at_or_before(
     }
 }
 
-pub fn gap_windows(
-    history: &[StatHistoryTick],
+pub fn gap_windows<'a>(
+    history: impl IntoIterator<Item = &'a StatHistoryTick>,
     hits: &[SimpleHitRef],
     actor_id: &str,
-) -> Vec<GapWindow> {
+) -> Vec<GapWindow<'a>> {
     let mut captured = 0.0f64;
     let mut index = 0usize;
     let mut residual = 0.0f64;
     let mut previous: Option<&StatHistoryTick> = None;
-    let mut windows: Vec<GapWindow> = Vec::new();
+    let mut windows: Vec<GapWindow<'a>> = Vec::new();
 
     for tick in history {
         while index < hits.len()
@@ -95,8 +95,8 @@ pub fn gap_windows(
                 to_ms: tick.t,
                 missing: change,
                 transport_record_ordinal: tick.transport_record_ordinal,
-                jump: tick.jump.clone(),
-                previous_jump: previous.and_then(|p| p.jump.clone()),
+                jump: tick.jump.as_ref(),
+                previous_jump: previous.and_then(|p| p.jump.as_ref()),
             });
         } else if change < 0.0 {
             let mut retract = -change;
@@ -158,10 +158,10 @@ pub fn reconstruct_gap_jump(
     source_actor_hash: &str,
     target_actor_hash: Option<&str>,
     missing_amount: f64,
-    window: &GapWindow,
+    window: &GapWindow<'_>,
     encounter_school: Option<EncounterSchool>,
 ) -> Result<ReconstructedGapResult> {
-    let Some(ref jump) = window.jump else {
+    let Some(jump) = window.jump else {
         bail!("missing_statistic_jump_snapshot");
     };
     if !missing_amount.is_finite() || missing_amount <= 0.0 {
@@ -177,7 +177,7 @@ pub fn reconstruct_gap_jump(
         .cloned()
         .collect();
 
-    let buff_changed_in_interval = if let Some(ref prev) = window.previous_jump {
+    let buff_changed_in_interval = if let Some(prev) = window.previous_jump {
         let mut holders = vec![source_actor_hash];
         if let Some(t) = target_actor_hash {
             holders.push(t);

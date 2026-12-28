@@ -9,6 +9,7 @@ pub mod hit_credit;
 pub mod kungfu;
 pub mod personal_buffs;
 pub mod recorded;
+mod recorded_membership;
 pub mod resistance;
 
 #[cfg(test)]

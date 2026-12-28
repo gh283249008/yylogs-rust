@@ -18,7 +18,7 @@ use crate::gap_reconstruct::{gap_windows, reconstruct_gap_jump, SimpleHitRef};
 use crate::hit_credit::{CreditEntry, HitCreditResult};
 use crate::personal_buffs::PersonalBuffEngine;
 
-fn close(a: f64, b: f64) -> bool {
+pub(crate) fn close(a: f64, b: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= 0.01
 }
 
@@ -422,6 +422,50 @@ impl RecordedDamageTracker {
 
     pub fn apply(
         &self,
+        stream: &mut SimpleRdpsStream,
+        snapshot: AttributionEstimateSnapshot,
+        bundle: &RdpsRuleBundle,
+        baseline: &ActiveBaselineProfile,
+        personal_engine: &PersonalBuffEngine,
+    ) -> AttributionEstimateSnapshot {
+        let plan = self.policy.as_ref().filter(|p| p.enabled)
+            .and_then(|p| p.pending_membership.as_ref())
+            .and_then(|p| crate::recorded_membership::confirmed_exclusions(
+                stream.current.as_ref()?, &snapshot, &self.settlements, p, personal_engine,
+            ));
+        let (Some(plan), Some(pull)) = (plan, stream.current.as_mut()) else {
+            return self.apply_recorded(stream, snapshot, bundle, baseline, personal_engine);
+        };
+        // Sharing hits keeps the original fixed-school results intact. Only
+        // a change of school during reevaluation needs its own copy.
+        let original = std::mem::take(&mut pull.hits);
+        pull.hits = original.iter().enumerate()
+            .filter(|(i, _)| !plan.excluded.contains(i))
+            .map(|(_, h)| h.clone())
+            .collect();
+        let normalized = stream.snapshot(bundle, baseline, personal_engine);
+        let matches = normalized.status == "estimated"
+            && normalized.actors.len() == snapshot.actors.len()
+            && normalized.actors.iter().all(|a| snapshot.actors.iter()
+                .any(|b| a.id == b.id && a.damage == b.damage));
+        let result = matches.then(|| self.apply_recorded(
+            stream, normalized, bundle, baseline, personal_engine,
+        ));
+        // Neither snapshot nor apply_recorded can start or end a pull.
+        if let Some(pull) = &mut stream.current {
+            pull.hits = original;
+        }
+        if let Some(mut result) = result.filter(|s| s.status == "estimated") {
+            result.settlement_membership = Some(plan.proof);
+            return result;
+        }
+        let mut fallback = self.apply_recorded(stream, snapshot, bundle, baseline, personal_engine);
+        fallback.reasons.push("settlement_membership_normalization_failed".into());
+        fallback
+    }
+
+    fn apply_recorded(
+        &self,
         stream: &SimpleRdpsStream,
         snapshot: AttributionEstimateSnapshot,
         bundle: &RdpsRuleBundle,
@@ -602,7 +646,7 @@ impl RecordedDamageTracker {
                         unknown = true;
                     }
                     if tag == Some(true) {
-                        origins.push(h);
+                        origins.push(h.as_ref());
                     }
                 }
                 let amt: f64 = origins

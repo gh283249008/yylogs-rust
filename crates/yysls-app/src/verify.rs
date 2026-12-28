@@ -595,6 +595,27 @@ pub fn verify_all_schema_dictionaries() -> Result<Value> {
     }))
 }
 
+/// Reuse a sealed selection for repeatable comparisons without copying its
+/// raw data for every build. The caller supplies an unused report directory.
+pub fn run_verify_preparse(source: &Path, output: &Path) -> Result<()> {
+    let bundle = AppConfigBundle::load(&resolve_resources_root())?;
+    let limits = UploadFormatLimits::from(&bundle.upload_format);
+    let report = output.join("replay.parsed.yylogs");
+    anyhow::ensure!(!report.try_exists()?, "choose an unused output directory");
+    let index = inspect_package(source, &limits)?;
+    index.verify_members(|| false)?;
+    let ctx = crate::package_jobs::preparse_context(&bundle);
+    let parsed = create_parsed_from_source(source, &report, None, false, &ctx, |_| {})?;
+    let info = inspect_package(&report, &limits)?;
+    info.verify_members(|| false)?;
+    let is_battle = |p: &&String| p.starts_with("battles/") && p.ends_with("/battle.json");
+    let source_ids: std::collections::BTreeSet<_> = index.by_path.keys().filter(is_battle).collect();
+    let report_ids: std::collections::BTreeSet<_> = info.by_path.keys().filter(is_battle).collect();
+    anyhow::ensure!(!source_ids.is_empty() && source_ids == report_ids, "replay fight mismatch");
+    println!("{}", json!({"passed":true, "fights":source_ids.len(), "parsedBytes":parsed.bytes}));
+    Ok(())
+}
+
 /// Round-trip a subset of an existing package or saved directory without a UI or any network calls.
 pub fn run_verify_selection(source: &Path, selected: &[String], output: &Path) -> Result<()> {
     let bundle = AppConfigBundle::load(&resolve_resources_root())?;

@@ -7,13 +7,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use yysls_config::encounters::ScopedCatalog;
 use yysls_config::rdps_policy::{ActiveBaselineProfile, RdpsRuleBundle};
 
 use crate::effects::link_stacks_v49;
 use crate::encounter_meta::resolve_scoped_identity;
 use crate::gap_reconstruct::{
-    at_or_before, gap_windows, reconstruct_gap_jump, GapWindow, SimpleHitRef, StatHistoryTick,
+    at_or_before, gap_windows, reconstruct_gap_jump, SimpleHitRef, StatHistoryTick,
     StatJumpSnapshot,
 };
 use crate::hit_credit::{simple_hit_credit, HitCreditInput, HitCreditResult};
@@ -123,7 +124,7 @@ pub struct ActivePull {
     pub end_ms: Option<f64>,
     pub space_hash: String,
     pub schema_preset: Option<u32>,
-    pub hits: Vec<AdmittedHit>,
+    pub hits: Vec<Arc<AdmittedHit>>,
     pub npc_no: Option<i64>,
     pub counters: Option<CumulativeCounterSnapshot>,
     pub stat_history: Vec<StatHistoryTick>,
@@ -204,6 +205,10 @@ pub struct AttributionEstimateSnapshot {
     pub mechanics: Vec<MechanicAttributionRow>,
     pub transfers: Vec<TransferRow>,
     pub encounter_schools: HashMap<String, EncounterSchool>,
+    #[serde(skip)]
+    pub settlement_membership: Option<JsonValue>,
+    #[serde(skip)]
+    pub recorded_damage: Option<JsonValue>,
     pub gap_seconds: Vec<GapSecondRow>,
     pub hits: usize,
     #[serde(default)]
@@ -282,8 +287,37 @@ impl AttributionEstimateSnapshot {
             "reconstructedGain": self.reconstructed_gain, "gapSeconds": gaps,
             "fullAttribution": false,
         });
+        if let Some(proof) = &self.settlement_membership {
+            record["coverage"]["settlementMembership"] = proof.clone();
+        }
+        if let Some(proof) = &self.recorded_damage {
+            record["coverage"]["recordedDamage"] = proof.clone();
+        }
         Ok(record)
     }
+}
+
+// A cumulative update may arrive well after the end notification. Only a
+// saved replay can bind it to both the selected battle and its event stream.
+fn same_saved_encounter(
+    session: &str,
+    pull: &ActivePull,
+    snap: &CumulativeCounterSnapshot,
+    clock: &JsonValue,
+) -> bool {
+    let Some(end) = pull.end_ms else { return false };
+    !session.is_empty()
+        && !pull.space_hash.is_empty()
+        && pull.transport_gaps == 0
+        && !pull.history_incomplete
+        && !pull.overflow
+        && pull.npc_no == Some(snap.npc_no)
+        && snap.transport_record_ordinal.is_some()
+        && clock.pointer("/source/sessionId").and_then(JsonValue::as_str) == Some(session)
+        && clock["npcNo"].as_i64() == Some(snap.npc_no)
+        && clock["spaceHash"].as_str() == Some(pull.space_hash.as_str())
+        && clock["startObservedAt"].as_str() == Some(pull.start_observed_at.as_str())
+        && clock["endObservedAt"].as_str().and_then(parse_rfc3339_ms) == Some(end)
 }
 
 pub struct SimpleRdpsStream {
@@ -303,7 +337,7 @@ pub struct SimpleRdpsStream {
     weak: HashMap<String, Option<bool>>,
     npcs: HashSet<String>,
     pub current: Option<ActivePull>,
-    pending: Vec<AdmittedHit>,
+    pending: Vec<Arc<AdmittedHit>>,
     last_time: f64,
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
@@ -1081,11 +1115,11 @@ impl SimpleRdpsStream {
         transport_record_ordinal: Option<u64>,
         transport_path: &str,
         sync_sub_index: Option<usize>,
-        sequence: u64,
+        sequence: Option<u64>,
         bundle: &RdpsRuleBundle,
         baseline: &ActiveBaselineProfile,
         personal_engine: &PersonalBuffEngine,
-    ) -> Option<AdmittedHit> {
+    ) -> Option<Arc<AdmittedHit>> {
         let t = parse_rfc3339_ms(observed_at)?;
         if !amount.is_finite() || amount <= 0.0 {
             return None;
@@ -1095,7 +1129,8 @@ impl SimpleRdpsStream {
         }
         let id = format!(
             "{:?}:{}:{:?}:{}",
-            transport_record_ordinal, transport_path, sync_sub_index, sequence
+            transport_record_ordinal, transport_path, sync_sub_index,
+            sequence.map(|seq| seq.to_string()).unwrap_or_default()
         );
         if !self.seen.insert(id.clone()) {
             return None;
@@ -1172,7 +1207,7 @@ impl SimpleRdpsStream {
             damage_flags,
             observed_at: Some(observed_at.to_string()),
             transport_record_ordinal,
-            sequence: Some(sequence),
+            sequence,
         };
 
         let result = match simple_hit_credit(bundle, baseline, personal_engine, &hit_input) {
@@ -1194,7 +1229,7 @@ impl SimpleRdpsStream {
             context_issues.push("buff_state_unknown_after_transport_gap".into());
         }
 
-        let hit = AdmittedHit {
+        let hit = Arc::new(AdmittedHit {
             id,
             transport_record_ordinal,
             timestamp_ms: t,
@@ -1207,7 +1242,7 @@ impl SimpleRdpsStream {
             context_issues,
             result,
             school_key: None,
-        };
+        });
 
         if let Some(ref mut cur) = self.current {
             if cur.end_ms.is_none() {
@@ -1234,27 +1269,53 @@ impl SimpleRdpsStream {
         scoped: &ScopedCatalog,
         valid_presets: &HashSet<u32>,
     ) {
+        self.accept_statistic(snap, scoped, valid_presets, false);
+    }
+
+    /// Only the saved-source preparser supplies a clock verified against the
+    /// selected battle and the chosen final counter. Live updates keep 2500 ms.
+    pub fn observe_archived_statistic(
+        &mut self,
+        snap: &CumulativeCounterSnapshot,
+        scoped: &ScopedCatalog,
+        valid_presets: &HashSet<u32>,
+        clock: Option<&JsonValue>,
+    ) -> bool {
+        let bound = self.mode == "replay" && clock.zip(self.current.as_ref())
+            .is_some_and(|(c, pull)| same_saved_encounter(&self.session_id, pull, snap, c));
+        self.accept_statistic(snap, scoped, valid_presets, bound)
+    }
+
+    fn accept_statistic(
+        &mut self,
+        snap: &CumulativeCounterSnapshot,
+        scoped: &ScopedCatalog,
+        valid_presets: &HashSet<u32>,
+        bound_saved_counter: bool,
+    ) -> bool {
         let Some(ref mut cur) = self.current else {
-            return;
+            return false;
         };
-        let Some(t) = parse_rfc3339_ms(&snap.observed_at) else { return };
+        let Some(t) = parse_rfc3339_ms(&snap.observed_at) else { return false };
         if snap.npc_no <= 0 || snap.actors.is_empty() || t < cur.start_ms
-            || cur.end_ms.is_some_and(|end| t > end + 2500.0)
+            || (!bound_saved_counter && cur.end_ms.is_some_and(|end| t > end + 2500.0))
+            || cur.counters.as_ref().and_then(|s| s.transport_record_ordinal)
+                .zip(snap.transport_record_ordinal).is_some_and(|(last, next)| next < last)
             || cur.counters.as_ref().and_then(|s| parse_rfc3339_ms(&s.observed_at))
                 .is_some_and(|last| t < last)
         {
-            return;
+            return false;
         }
         if let Some(npc_no) = cur.npc_no {
             if npc_no != snap.npc_no {
-                return;
+                return false;
             }
         }
         if let Some(ref prev) = cur.counters {
             for a in &snap.actors {
                 if let Some(old) = prev.actors.iter().find(|b| b.id_hash == a.id_hash) {
                     if a.damage < old.damage {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -1317,6 +1378,7 @@ impl SimpleRdpsStream {
             cur.stat_history.drain(0..drop_n);
             cur.history_incomplete = true;
         }
+        true
     }
 
     pub fn snapshot(
@@ -1343,6 +1405,8 @@ impl SimpleRdpsStream {
             mechanics: Vec::new(),
             transfers: Vec::new(),
             encounter_schools: HashMap::new(),
+            settlement_membership: None,
+            recorded_damage: None,
             gap_seconds: Vec::new(),
             hits: 0,
             hits_with_skipped_rules: 0,
@@ -1478,6 +1542,7 @@ impl SimpleRdpsStream {
                 let mut re_in = h.hit_input.clone();
                 re_in.encounter_school = school;
                 if let Ok(res) = simple_hit_credit(bundle, baseline, personal_engine, &re_in) {
+                    let h = Arc::make_mut(h);
                     h.result = res;
                     h.school_key = school_key;
                 }
@@ -1525,7 +1590,8 @@ impl SimpleRdpsStream {
         let mut reconstructed_hits = 0usize;
         let mut reconstructed_gain = 0.0f64;
         let mut gap_seconds: Vec<GapSecondRow> = Vec::new();
-        let hist: Vec<StatHistoryTick> = cur
+        // Reuse the frozen jumps in place. Each actor needs only a fresh iterator.
+        let hist = cur
             .stat_history
             .iter()
             .filter(|h| {
@@ -1535,9 +1601,7 @@ impl SimpleRdpsStream {
                     cutoff,
                     counters.transport_record_ordinal,
                 )
-            })
-            .cloned()
-            .collect();
+            });
         let history_unsafe = cur.transport_gaps > 0 || cur.history_incomplete;
         if history_unsafe {
             issues.insert("gap_reconstruction_history_incomplete".into(), 1);
@@ -1552,6 +1616,7 @@ impl SimpleRdpsStream {
             let mine_hits: Vec<&AdmittedHit> = cur
                 .hits
                 .iter()
+                .map(Arc::as_ref)
                 .filter(|h| {
                     h.source_actor_hash == aid
                         && !roster.contains(&h.target_actor_hash)
@@ -1572,7 +1637,7 @@ impl SimpleRdpsStream {
                 })
                 .collect();
 
-            let windows: Vec<GapWindow> = gap_windows(&hist, &mine_refs, &aid);
+            let windows = gap_windows(hist.clone(), &mine_refs, &aid);
             for w in windows {
                 let Some(from_ms) = w.from_ms else {
                     issues.insert("gap_amount_outside_statistic_history".into(), 1);
@@ -1775,6 +1840,8 @@ impl SimpleRdpsStream {
             mechanics: active_mechanics,
             transfers: transfers.into_values().collect(),
             encounter_schools,
+            settlement_membership: None,
+            recorded_damage: None,
             gap_seconds,
             hits: hits_count, hits_with_skipped_rules, personal_baseline_known_hits,
             observed_personal_baseline_hits, deferred_hits,
@@ -2007,5 +2074,35 @@ impl SettlementAuditBuffer {
             "totalActors": actors_out.len(),
             "actors": actors_out
         })
+    }
+}
+
+#[cfg(test)]
+mod archived_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_counter_requires_the_replayed_pull_itself() {
+        let mut pull = ActivePull {
+            start_observed_at: "2026-01-01T00:00:01Z".into(),
+            start_ms: parse_rfc3339_ms("2026-01-01T00:00:01Z").unwrap(),
+            end_ms: parse_rfc3339_ms("2026-01-01T00:00:05Z"),
+            space_hash: "first".into(), schema_preset: None, hits: vec![],
+            npc_no: Some(9), counters: None, stat_history: vec![],
+            transport_gaps: 0, history_incomplete: false, overflow: false,
+        };
+        let snap = CumulativeCounterSnapshot {
+            observed_at: "2026-01-01T00:00:41Z".into(), transport_record_ordinal: Some(7),
+            npc_no: 9, time_cost_seconds: 4.0, actors: vec![],
+        };
+        let clock = json!({"source":{"sessionId":"sid"}, "npcNo":9, "spaceHash":"first",
+            "startObservedAt":pull.start_observed_at, "endObservedAt":"2026-01-01T00:00:05Z"});
+        assert!(same_saved_encounter("sid", &pull, &snap, &clock));
+        assert!(!same_saved_encounter("other", &pull, &snap, &clock));
+        pull.transport_gaps = 1;
+        assert!(!same_saved_encounter("sid", &pull, &snap, &clock));
+        pull.transport_gaps = 0;
+        pull.end_ms = None;
+        assert!(!same_saved_encounter("sid", &pull, &snap, &clock));
     }
 }

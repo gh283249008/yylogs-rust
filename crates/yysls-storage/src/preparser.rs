@@ -849,6 +849,32 @@ impl ProjectionSource {
     }
 }
 
+fn selected_counter_clock<'a>(
+    row: &'a Value,
+    battle: &Value,
+    selected: &Value,
+) -> Option<&'a Value> {
+    let clock = row.get("encounterClock")?;
+    let saved = battle.get("clock")?;
+    let session = battle.pointer("/source/sessionId")?.as_str()?;
+    if session.is_empty()
+        || row.pointer("/source/sessionId")?.as_str()? != session
+        || clock.pointer("/source/sessionId")?.as_str()? != session
+        || saved.pointer("/source/sessionId")?.as_str()? != session
+        || row["npcNo"].as_i64()? != clock["npcNo"].as_i64()?
+        || row["npcNo"].as_i64()? != selected["npcNo"].as_i64()?
+        || ["startObservedAt", "endObservedAt", "spaceHash", "npcNo"]
+            .iter().any(|k| clock.get(*k) != saved.get(*k))
+    {
+        return None;
+    }
+    let start = parse_ms(clock["startObservedAt"].as_str()?)?;
+    let end = parse_ms(clock["endObservedAt"].as_str()?)?;
+    let observed = parse_ms(row["observedAt"].as_str()?)?;
+    let cutoff = parse_ms(selected["observedAt"].as_str()?)?;
+    (start <= end && end <= observed && observed <= cutoff).then_some(clock)
+}
+
 /// Streaming sidecar cursor over an open `BufRead` yielding JSONL records with ordinal ordering.
 struct SidecarCursor {
     reader: Box<dyn BufRead>,
@@ -1136,9 +1162,11 @@ fn compute_historical_attribution(
                 .unwrap_or(0.0);
             sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
         });
-        let mut stats_queue: Vec<(u64, Value)> = Vec::new();
+        let mut stats_queue = Vec::new();
         let mut prev_stat_ord = 0u64;
         for lb in &sorted_chosen {
+            let id = lb.battle["id"].as_str().unwrap_or(&lb.path_key);
+            let selected = &final_stats[id].0;
             let rel = format!("battles/{}/statistics.jsonl", lb.path_key);
             reader.each_jsonl(&rel, None, |row| {
                 projection.check(&row)?;
@@ -1147,7 +1175,19 @@ fn compute_historical_attribution(
                     bail!("overlapping-battle-statistics");
                 }
                 prev_stat_ord = ord;
-                stats_queue.push((ord, row));
+                if known_gap(&row) {
+                    bail!("incomplete-projection");
+                }
+                let bound = selected_counter_clock(&row, &lb.battle, selected).is_some();
+                // Superseded attribution and identity subtrees can be large.
+                // Only counter fields and a verified clock are needed below.
+                let mut row = row;
+                if let Some(fields) = row.as_object_mut() {
+                    fields.retain(|key, _| matches!(key.as_str(),
+                        "actors" | "observedAt" | "npcNo" | "timeCostSeconds"
+                    ) || (bound && key == "encounterClock"));
+                }
+                stats_queue.push((ord, row, id));
                 Ok(true)
             })?;
         }
@@ -1217,11 +1257,8 @@ fn compute_historical_attribution(
             }
 
             if use_stat {
-                let (ord, row) = stats_queue[stats_pos].clone();
+                let (ord, ref row, origin) = stats_queue[stats_pos];
                 stats_pos += 1;
-                if known_gap(&row) {
-                    bail!("incomplete-projection");
-                }
                 let snap = CumulativeCounterSnapshot {
                     observed_at: row
                         .get("observedAt")
@@ -1257,10 +1294,17 @@ fn compute_historical_attribution(
                         })
                         .unwrap_or_default(),
                 };
-                stream.observe_statistic(&snap, ctx.scoped, &valid_presets);
+                if !stream.observe_archived_statistic(
+                    &snap, ctx.scoped, &valid_presets, row.get("encounterClock"),
+                ) {
+                    continue;
+                }
 
                 if let Some(anchor) = stream.current.as_ref().map(|c| c.start_observed_at.clone()) {
                     if let Some(bid) = target_by_anchor.get(&anchor) {
+                        if bid != origin {
+                            continue;
+                        }
                         if let Some((final_st, _)) = final_stats.get(bid) {
                             let row_ms = parse_ms(&snap.observed_at).unwrap_or(f64::INFINITY);
                             let fin_ms = final_st
@@ -1275,7 +1319,7 @@ fn compute_historical_attribution(
                                 if ended || is_final {
                                     let raw_s = stream.snapshot(bundle, ctx.baseline, &personal_engine);
                                     let applied = recorded.apply(
-                                        &stream,
+                                        &mut stream,
                                         raw_s,
                                         bundle,
                                         ctx.baseline,
@@ -1325,7 +1369,7 @@ fn compute_historical_attribution(
                         let obs = row.get("observedAt").and_then(Value::as_str).unwrap_or("");
                         let tp = row.get("transportPath").and_then(Value::as_str).unwrap_or("");
                         let sidx = row.get("syncSubIndex").and_then(Value::as_u64).map(|u| u as usize);
-                        let seq = row.get("sequence").and_then(Value::as_u64).unwrap_or(0);
+                        let seq = row.get("sequence").and_then(Value::as_u64);
                         stream.observe_damage(
                             src,
                             dst,
@@ -2528,6 +2572,35 @@ where
 #[cfg(test)]
 mod replay_contract_tests {
     use super::*;
+
+    #[test]
+    fn replay_clock_must_match_both_saved_battle_and_cutoff() {
+        let clock = json!({
+            "source":{"sessionId":"one"}, "npcNo":6, "spaceHash":"a",
+            "startObservedAt":"2026-01-01T00:00:01Z", "endObservedAt":"2026-01-01T00:00:20Z"
+        });
+        let battle = json!({"source":{"sessionId":"one"}, "clock":clock});
+        let selected = json!({"npcNo":6, "observedAt":"2026-01-01T00:00:45Z"});
+        let original = json!({
+            "source":{"sessionId":"one"}, "encounterClock":clock,
+            "npcNo":6, "observedAt":selected["observedAt"]
+        });
+        assert_eq!(selected_counter_clock(&original, &battle, &selected), Some(&clock));
+        for path in [
+            "/source/sessionId", "/encounterClock/source/sessionId",
+            "/encounterClock/startObservedAt", "/encounterClock/endObservedAt",
+            "/encounterClock/spaceHash", "/encounterClock/npcNo", "/npcNo",
+        ] {
+            let mut invalid = original.clone();
+            *invalid.pointer_mut(path).unwrap() = json!("different");
+            assert!(selected_counter_clock(&invalid, &battle, &selected).is_none(), "{path}");
+        }
+        for time in ["2026-01-01T00:00:19Z", "2026-01-01T00:00:46Z", "bad"] {
+            let mut invalid = original.clone();
+            invalid["observedAt"] = json!(time);
+            assert!(selected_counter_clock(&invalid, &battle, &selected).is_none());
+        }
+    }
 
     #[test]
     fn legacy_revision_digest_preserves_order_and_string_content() {

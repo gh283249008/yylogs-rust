@@ -120,6 +120,11 @@ fn dispatch() -> Result<()> {
         println!("{check}");
         return Ok(());
     }
+    if let Some(source) = verify::resolve_arg_path(&args, "--verify-preparse") {
+        let output = verify::resolve_arg_path(&args, "--out")
+            .ok_or_else(|| anyhow::anyhow!("--verify-preparse requires --out"))?;
+        return verify::run_verify_preparse(&source, &output);
+    }
     if let Some(source) = verify::resolve_arg_path(&args, "--verify-selection") {
         let selected: Vec<_> = args.windows(2).filter(|args| args[0] == "--battle")
             .map(|args| args[1].to_owned()).collect();

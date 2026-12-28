@@ -617,7 +617,7 @@ impl LivePipelineState {
                     Some(ord),
                     &sw.path,
                     hit.sync_sub_index,
-                    self.damage_seq,
+                    Some(self.damage_seq),
                     active_bundle,
                     &self.bundle.baseline,
                     &self.personal_engine,
@@ -800,7 +800,7 @@ impl LivePipelineState {
         let active_bundle = self.bundle.bundle_for_game_data(self.game_data_sha.as_deref());
         let estimate = self.rdps.snapshot(active_bundle, &self.bundle.baseline, &self.personal_engine);
         let applied = self.recorded.apply(
-            &self.rdps, estimate, active_bundle, &self.bundle.baseline, &self.personal_engine,
+            &mut self.rdps, estimate, active_bundle, &self.bundle.baseline, &self.personal_engine,
         );
         if let Some(ledger) = &mut self.ledger {
             let gaps = self.rdps.current.as_ref().map(|pull| pull.transport_gaps);
