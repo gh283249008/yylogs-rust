@@ -4,7 +4,7 @@
 //! - `collect_typed` & `typed_pool` (泉威 / 浮梁一夜 channel-weighted SCALE pool)
 
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use yysls_config::rdps_policy::{DamageCompositionRow, RdpsBuffRule, RdpsSimplePolicy};
 
 use crate::kungfu::EncounterSchool;
@@ -199,7 +199,7 @@ pub fn collect_typed(
 /// Helper used by `SimpleRdpsStream` (v49) when ingesting buffs to link `幻鸣` -> `幻鸣·固` stack chains.
 #[allow(clippy::too_many_arguments)]
 pub fn link_stacks_v49(
-    buffs: &mut HashMap<String, ActiveBuffEffect>,
+    buffs: &mut BTreeMap<String, ActiveBuffEffect>,
     just_removed: &mut Option<(f64, Option<u64>, ActiveBuffEffect)>,
     regular_id: i64,
     next: &mut ActiveBuffEffect,
@@ -351,7 +351,7 @@ pub fn link_stacks_v49(
 
 /// Computes weighted typed-damage pool removal fraction for `typed_pool`.
 pub fn compute_typed_removed_fraction(
-    personal_typed: &HashMap<String, f64>,
+    personal_typed: &BTreeMap<String, f64>,
     self_rate: f64,
     external_sum: f64,
     school: Option<&EncounterSchool>,

@@ -749,7 +749,7 @@ fn ui_start_upload() {
         for (pkg,choice) in chosen {
             let _ = tx.send(WorkerMsg::UploadProgress("正在核对上传包与所选场次…".into()));
             let prepared = match package_jobs::prepare_upload(
-                &pkg, choice.as_ref(), settings.upload_preparse, &bundle, &stop, |p| {
+                &client, &pkg, choice.as_ref(), settings.upload_preparse, &bundle, &stop, |p| {
                     let _ = tx.send(WorkerMsg::UploadProgress(format!("本地处理 [{}/{}] {}",p.done,p.total,p.file)));
                 },
             ) {
@@ -760,7 +760,7 @@ fn ui_start_upload() {
                 }
             };
             let tx_p = tx.clone();
-            let up_res = client.upload_in_batch(&prepared.path, &stop, move |p| {
+            let up_res = client.upload_prepared(&prepared.path, prepared.stamp.as_ref(), &stop, move |p| {
                 let pct = if p.total > 0 {
                     (p.done as f64 / p.total as f64 * 100.0).min(100.0)
                 } else {

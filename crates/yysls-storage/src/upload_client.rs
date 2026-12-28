@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::http_win::{HttpResponse, WinHttpClient};
 use crate::ledger::{atomic_write_json, read_json_value};
+use crate::upload_resume::{self, PreparseStamp, ResumeKeys};
 use crate::yylogs_pkg::{inspect_package, UploadFormatLimits};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,8 +417,7 @@ impl UploadClient {
         }
         self.cancel_upload(id)?;
         let mut state = self.load_state()?;
-        let prefix = format!("{}:", user.id_key());
-        state.retain(|k, v| !(k.starts_with(&prefix) && v == id));
+        upload_resume::forget(&mut state, &user.id_key(), id);
         self.save_state(&state)
     }
 
@@ -432,6 +432,11 @@ impl UploadClient {
         atomic_write_json(&self.state_file, state, false)
     }
 
+    pub fn preparse_stamp(&self, source_manifest: &str, paths: Option<&[String]>) -> Result<PreparseStamp> {
+        let user = self.current_user().ok_or_else(|| anyhow!("请先登录"))?;
+        PreparseStamp::find(&self.load_state()?, &user.id_key(), &self.config.origin, source_manifest, paths)
+    }
+
     pub fn upload_file<F>(&self, file: &Path, progress: F) -> Result<UploadComplete>
     where
         F: Fn(UploadProgress) + Send + Sync,
@@ -440,6 +445,15 @@ impl UploadClient {
     }
 
     pub fn upload_in_batch<F>(&self, file: &Path, stop: &AtomicBool, progress: F) -> Result<UploadComplete>
+    where
+        F: Fn(UploadProgress) + Send + Sync,
+    {
+        self.upload_prepared(file, None, stop, progress)
+    }
+
+    pub fn upload_prepared<F>(
+        &self, file: &Path, prepared: Option<&PreparseStamp>, stop: &AtomicBool, progress: F,
+    ) -> Result<UploadComplete>
     where
         F: Fn(UploadProgress) + Send + Sync,
     {
@@ -458,22 +472,27 @@ impl UploadClient {
         let result = (|| -> Result<UploadComplete> {
             if stop.load(Ordering::SeqCst) { bail!("已停止上传"); }
             let pack = inspect_package(file, &self.limits)?;
-            pack.verify_members(|| stop.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed))?;
+            let payload = pack.verified_payload_sha256(
+                || stop.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed)
+            )?;
             let meta = fs::metadata(file)?;
             if meta.len() != pack.file_size || meta.modified().ok() != pack.modified {
                 bail!("压缩包发生变化，请重新选择");
             }
 
             let mut state = self.load_state()?;
-            let key = format!("{}:{}", user.id_key(), pack.fingerprint);
+            let owner = user.id_key();
+            let keys = ResumeKeys::new(&owner, &pack.fingerprint, &payload, prepared)?;
             let mut job: Option<ServerImportTask> = None;
+            let mut pending_id = keys.existing(&state)?;
 
-            if let Some(existing_id) = state.get(&key) {
+            if let Some(existing_id) = pending_id.as_deref() {
                 ServerImportTask::check_id(existing_id)?;
                 match self.api_json(&format!("/api/imports/{existing_id}"), "GET", None) {
                     Ok((_, val)) => {
                         let t = ServerImportTask::decode(val, Some(existing_id))?;
                         if matches!(t.status.as_str(), "uploading" | "committing" | "complete") {
+                            keys.check(&state, existing_id)?;
                             job = Some(t);
                         }
                     }
@@ -483,6 +502,10 @@ impl UploadClient {
             }
 
             if job.is_none() {
+                if let Some(stale) = pending_id.take() {
+                    upload_resume::forget(&mut state, &owner, &stale);
+                    self.save_state(&state)?;
+                }
                 if stop.load(Ordering::SeqCst) || self.cancel.load(Ordering::SeqCst) {
                     bail!("已停止上传");
                 }
@@ -507,7 +530,8 @@ impl UploadClient {
                     })?;
                 let created = ServerImportTask::decode(val, None)?;
                 if created.status != "complete" {
-                    state.insert(key.clone(), created.id.clone());
+                    keys.remember(&mut state, &created.id);
+                    pending_id = Some(created.id.clone());
                     self.save_state(&state)?;
                 }
                 job = Some(created);
@@ -650,7 +674,7 @@ impl UploadClient {
                     if let Err(error) = self.cancel_upload(&job.id) {
                         bail!("已停止发送，服务器取消未确认，已保留续传记录。{error}");
                     }
-                    state.remove(&key);
+                    upload_resume::forget(&mut state, &owner, &job.id);
                     self.save_state(&state)?;
                     bail!("已停止上传");
                 }
@@ -691,8 +715,11 @@ impl UploadClient {
                     job.error.unwrap_or_else(|| "服务器解析失败".to_string())
                 );
             }
-            state.remove(&key);
-            let _ = self.save_state(&state);
+            // The service may return a different, canonical ID after deduplication.
+            if let Some(id) = pending_id {
+                upload_resume::forget(&mut state, &owner, &id);
+                let _ = self.save_state(&state);
+            }
             emit("complete", Some(job.id.clone()));
             let code_or_id = job.code.clone().unwrap_or_else(|| job.id.clone());
             Ok(UploadComplete {

@@ -22,7 +22,7 @@ use yysls_overlay::{
     D2dContext, MainOverlayState, MainOverlayTab, BOSS_HP_WIN_HEIGHT,
 };
 use yysls_storage::{
-    create_parsed_from_source, create_upload_package, inspect_package, PreparserContext,
+    create_parsed_from_source, create_upload_package, inspect_package,
     UploadFormatLimits, PARSED_MODE,
 };
 
@@ -385,12 +385,16 @@ fn render_replay_preview(view: &OverlayEncounterView, out: &Path) -> Result<()> 
 }
 
 /// Golden-oracle verification against real saved `0.5.12` battle evidence directories!
-pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path, preview: bool) -> Result<()> {
+pub fn run_verify_saved_capture(
+    capture_dir: &Path, out_dir: &Path, preview: bool, retry: bool,
+) -> Result<()> {
     fs::create_dir_all(out_dir)?;
     let resources_root = resolve_resources_root();
     let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
     let limits = UploadFormatLimits::from(&bundle.upload_format);
 
+    let second = out_dir.join("verify-retry.parsed.yylogs");
+    anyhow::ensure!(!retry || !second.try_exists()?, "choose a new output directory for retry verification");
     let image = out_dir.join("verify-overlay.png");
     anyhow::ensure!(!preview || !image.try_exists()?, "choose a new output directory for the preview");
     for name in ["verify-raw.yylogs", "verify.parsed.yylogs", "capture-verify.json"] {
@@ -404,19 +408,23 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path, preview: boo
     raw_info.verify_members(|| false)?;
 
     let parsed_pkg = out_dir.join("verify.parsed.yylogs");
-    let prep_ctx = PreparserContext {
-        schemas: &bundle.schema_profiles,
-        scoped: &bundle.scoped_catalog,
-        display_names: &bundle.encounter_display_names,
-        activity_lead_ins: &bundle.activity_lead_ins,
-        rdps_legacy: &bundle.rdps_legacy,
-        rdps_v49: &bundle.rdps_v49,
-        baseline: &bundle.baseline,
-        limits: limits.clone(),
-    };
+    let prep_ctx = crate::package_jobs::preparse_context(&bundle);
     let parsed_res = create_parsed_from_source(&raw_pkg, &parsed_pkg, None, true, &prep_ctx, |_| {})?;
     let parsed_info = inspect_package(&parsed_pkg, &limits)?;
-    parsed_info.verify_members(|| false)?;
+    if retry {
+        // Start with freshly loaded rules and a fresh reader, as after restarting
+        // the uploader. Reuse only the original preparation timestamp.
+        let reloaded = AppConfigBundle::load(&resources_root)?;
+        let mut again = crate::package_jobs::preparse_context(&reloaded);
+        again.published_at.clone_from(&prep_ctx.published_at);
+        create_parsed_from_source(&raw_pkg, &second, None, false, &again, |_| {})?;
+        let repeated = inspect_package(&second, &limits)?;
+        anyhow::ensure!(parsed_info.fingerprint == repeated.fingerprint
+            && parsed_info.verified_payload_sha256(|| false)? == repeated.verified_payload_sha256(|| false)?,
+            "重新预解析未能复现同一份上传数据");
+    } else {
+        parsed_info.verify_members(|| false)?;
+    }
     anyhow::ensure!(parsed_info.mode.as_deref() == Some(PARSED_MODE), "wrong report mode");
 
     // Exercise both the cumulative stream and the same per-fight loader the tray uses.
@@ -432,6 +440,7 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path, preview: boo
     let report = json!({
         "passed": true,
         "captureDir": capture_dir,
+        "verifiedRetry": retry,
         "rawPackageBytes": raw_res.bytes,
         "rawPackageFiles": raw_info.manifest.files.len(),
         "parsedPackageBytes": parsed_res.bytes,
@@ -597,12 +606,7 @@ pub fn run_verify_selection(source: &Path, selected: &[String], output: &Path) -
     let raw = yysls_storage::export_filtered_package(&mut input, &path, selected, &limits, |_| {})?;
     let index = inspect_package(&path, &limits)?;
     index.verify_members(|| false)?;
-    let ctx = PreparserContext {
-        schemas: &bundle.schema_profiles, scoped: &bundle.scoped_catalog,
-        display_names: &bundle.encounter_display_names, activity_lead_ins: &bundle.activity_lead_ins,
-        rdps_legacy: &bundle.rdps_legacy, rdps_v49: &bundle.rdps_v49,
-        baseline: &bundle.baseline, limits: limits.clone(),
-    };
+    let ctx = crate::package_jobs::preparse_context(&bundle);
     let parsed = create_parsed_from_source(&path, &report, None, false, &ctx, |_| {})?;
     let info = inspect_package(&report, &limits)?;
     info.verify_members(|| false)?;

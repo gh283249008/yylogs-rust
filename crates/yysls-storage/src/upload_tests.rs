@@ -309,3 +309,93 @@ fn uploaded_lines_are_bounded_before_the_first_request() {
     client.limits.json_bytes = 123;
     assert_eq!(client.limits.line_limit("parsed/fights/1.jsonl"), 123);
 }
+
+#[test]
+fn restart_reuses_preparation_and_sends_only_the_missing_payload() {
+    let dir = Sandbox::new();
+    let file = dir.package();
+    let selected = ["one-private-name".to_string(), "two".to_string()];
+    let (mut first, sent) = client(&dir, vec![
+        create_job(),
+        ("PUT", "/abc/chunks/0", 200, json!({"chunks":[0]})),
+        ("PUT", "/abc/chunks/1", 503, json!({"error":"temporary"})),
+    ]);
+    first.config.attempts = 1;
+    let stamp = first.preparse_stamp("source-header", Some(&selected)).unwrap();
+    let stop = AtomicBool::new(false);
+    assert!(first.upload_prepared(&file, Some(&stamp), &stop, |_| {}).is_err());
+    assert!(sent.replies.lock().unwrap().is_empty());
+    let saved = first.load_state().unwrap();
+    assert_eq!(saved.len(), 3);
+    assert!(saved.values().all(|x| x == "abc"));
+    assert!(!fs::read_to_string(&first.state_file).unwrap().contains("one-private-name"));
+    drop(first);
+
+    let (again, resumed) = client(&dir, vec![
+        ("GET", "/abc", 200, json!({"id":"abc","status":"uploading","chunkBytes":24,"chunks":[0]})),
+        ("PUT", "/abc/chunks/1", 200, json!({"chunks":[0,1]})),
+        ("POST", "/abc/commit", 202, json!({"id":"abc","status":"committing"})),
+        ("GET", "/abc", 200, json!({"id":"dedup","status":"complete","deduplicated":true})),
+    ]);
+    let mut reversed = selected.clone();
+    reversed.reverse();
+    let restored = again.preparse_stamp("source-header", Some(&reversed)).unwrap();
+    assert_eq!(restored.published_at(), stamp.published_at());
+    let receipt = again.upload_prepared(&file, Some(&restored), &stop, |_| {}).unwrap();
+    assert_eq!(receipt.id, "dedup");
+    assert_eq!(fs::read(dir.0.join("payload")).unwrap()[24..], resumed.bytes.lock().unwrap()[..]);
+    assert!(resumed.replies.lock().unwrap().is_empty());
+    assert!(again.load_state().unwrap().is_empty());
+}
+
+#[test]
+fn same_manifest_different_gzip_encoding_never_mixes_resume_chunks() {
+    use sha2::{Digest, Sha256};
+    let dir = Sandbox::new();
+    let file = dir.package();
+    let (client, script) = client(&dir, vec![
+        create_job(),
+        ("DELETE", "/abc", 409, json!({"error":"busy"})),
+        ("GET", "/abc", 200, json!({"id":"abc","status":"uploading","chunkBytes":24,"chunks":[0]})),
+    ]);
+    let initial = inspect_package(&file, &client.limits).unwrap();
+    let digest = initial.verified_payload_sha256(|| false).unwrap();
+    assert_eq!(digest, hex::encode(Sha256::digest(fs::read(dir.0.join("payload")).unwrap())));
+    assert!(client.upload_file(&file, |_| client.stop()).is_err());
+    let state = client.load_state().unwrap();
+    // A different valid gzip timestamp changes no uncompressed bytes, lengths or header fields.
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[initial.payload_offset as usize + 4] ^= 1;
+    fs::write(&file, bytes).unwrap();
+    let changed = inspect_package(&file, &client.limits).unwrap();
+    assert_eq!(changed.fingerprint, initial.fingerprint);
+    assert_ne!(changed.verified_payload_sha256(|| false).unwrap(), digest);
+    let result = client.upload_file(&file, |_| {}).unwrap_err().to_string();
+    assert!(result.contains("未续传"));
+    assert_eq!(state, client.load_state().unwrap());
+    assert!(script.bytes.lock().unwrap().is_empty());
+    assert!(script.replies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cancelling_an_incomplete_preparse_clears_only_that_accounts_entries() {
+    let dir = Sandbox::new();
+    let file = dir.package();
+    let (c, script) = client(&dir, vec![
+        create_job(),
+        ("DELETE", "/abc", 409, json!({"error":"busy"})),
+        ("GET", "", 200, json!({"uploads":[{"id":"abc","status":"uploading"}]})),
+        ("DELETE", "/abc", 200, json!({"cancelled":true})),
+    ]);
+    let stamp = c.preparse_stamp("source", None).unwrap();
+    let stop = AtomicBool::new(false);
+    assert!(c.upload_prepared(&file, Some(&stamp), &stop, |_| c.stop()).is_err());
+    let mut state = c.load_state().unwrap();
+    assert_eq!(state.len(), 3);
+    let other = HashMap::from([("17:x".to_owned(),"abc".to_owned()),("7:y".to_owned(),"other".to_owned())]);
+    state.extend(other.clone());
+    c.save_state(&state).unwrap();
+    c.cancel_task("abc").unwrap();
+    assert_eq!(c.load_state().unwrap(), other);
+    assert!(script.replies.lock().unwrap().is_empty());
+}

@@ -44,6 +44,9 @@ const MAX_SECTION_LINE_BYTES: usize = 256 * 1024;
 const SPILL_FLUSH_THRESHOLD: usize = 4096;
 
 pub struct PreparserContext<'a> {
+    /// One real preparation timestamp per package. A pending upload reuses it
+    /// when rebuilding this package, without changing any in-game clocks.
+    pub published_at: String,
     pub schemas: &'a SchemaProfilesCatalog,
     pub scoped: &'a ScopedCatalog,
     pub display_names: &'a EncounterDisplayNamesConfig,
@@ -1280,7 +1283,7 @@ fn compute_historical_attribution(
                                     );
                                     if applied.status == "estimated" {
                                         let v = applied.to_record(
-                                            bundle, ctx.baseline, &crate::ledger::now_iso(),
+                                            bundle, ctx.baseline, &ctx.published_at,
                                             stream.current.as_ref().map(|f| f.transport_gaps),
                                         )?;
                                         let pt = json!({

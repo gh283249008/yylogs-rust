@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use yysls_config::encounters::ScopedCatalog;
 use yysls_config::rdps_policy::{ActiveBaselineProfile, RdpsRuleBundle};
 
@@ -294,7 +294,9 @@ pub struct SimpleRdpsStream {
     huanming_regular: i64,
     challenge_buff_ids: HashSet<i64>,
     buff_revisions: HashMap<String, u64>,
-    buffs: HashMap<String, ActiveBuffEffect>,
+    // Buff order affects both floating-point accumulation and the order of
+    // unresolved rules in the report. Reopening a file must reproduce both.
+    buffs: BTreeMap<String, ActiveBuffEffect>,
     pub buff_history: Vec<BuffIntervalRecord>,
     open_buff_history: HashMap<String, usize>,
     attrs: HashMap<String, ActorAttributes>,
@@ -342,7 +344,7 @@ impl SimpleRdpsStream {
             huanming_regular,
             challenge_buff_ids,
             buff_revisions: HashMap::new(),
-            buffs: HashMap::new(),
+            buffs: BTreeMap::new(),
             buff_history: Vec::new(),
             open_buff_history: HashMap::new(),
             attrs: HashMap::new(),
@@ -1111,7 +1113,7 @@ impl SimpleRdpsStream {
         // Prune expired buffs and collect active effects on source/target
         let mut expired: Vec<(String, i64, String, Option<String>)> = Vec::new();
         let mut effects: Vec<ActiveBuffEffect> = Vec::new();
-        let mut unsupported: HashSet<i64> = HashSet::new();
+        let mut unsupported = BTreeSet::new();
 
         for (k, b) in &self.buffs {
             if b.expires_ms <= t {

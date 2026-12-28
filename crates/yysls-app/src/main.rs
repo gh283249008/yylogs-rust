@@ -111,7 +111,8 @@ fn dispatch() -> Result<()> {
         let out_dir = verify::resolve_arg_path(&args, "--out")
             .unwrap_or_else(|| std::env::temp_dir().join("yysls-verify-capture"));
         let preview = args.iter().any(|arg| arg == "--render-preview");
-        return verify::run_verify_saved_capture(&cap_dir, &out_dir, preview);
+        let retry = args.iter().any(|arg| arg == "--verify-retry");
+        return verify::run_verify_saved_capture(&cap_dir, &out_dir, preview, retry);
     }
 
     if args.get(1).is_some_and(|a| a == "--verify-kcp-rows") && args.len() == 2 {

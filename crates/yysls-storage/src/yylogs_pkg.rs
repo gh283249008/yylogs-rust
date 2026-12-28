@@ -214,10 +214,28 @@ pub struct PackageInfo {
     limits: UploadFormatLimits,
 }
 
+// Server chunks are ranges of the gzip bytes. Two valid encodings with the
+// same uncompressed SHA-256 and length can share a manifest. Hash the encoded
+// stream during the existing verification pass, before the decoder buffers it.
+struct MemberInput {
+    data: io::Take<File>,
+    encoded: Option<Sha256>,
+}
+
+impl Read for MemberInput {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.data.read(buffer)?;
+        if let Some(hash) = &mut self.encoded {
+            hash.update(&buffer[..n]);
+        }
+        Ok(n)
+    }
+}
+
 /// Verify decompressed bytes against the declared length and digest as they are
 /// streamed. A truncated, corrupt or substituted member cannot become a valid row.
 struct CheckedMember {
-    input: MultiGzDecoder<io::Take<File>>,
+    input: MultiGzDecoder<MemberInput>,
     line_limit: Option<u64>,
     line_bytes: u64,
     member: PackageMember,
@@ -228,10 +246,14 @@ struct CheckedMember {
 
 impl CheckedMember {
     fn open(info: &PackageInfo, entry: &IndexedMember) -> Result<Self> {
+        Self::open_encoded(info, entry, None)
+    }
+
+    fn open_encoded(info: &PackageInfo, entry: &IndexedMember, encoded: Option<Sha256>) -> Result<Self> {
         let mut file = File::open(&info.file)?;
         file.seek(SeekFrom::Start(entry.offset))?;
         Ok(Self {
-            input: MultiGzDecoder::new(file.take(entry.member.size)),
+            input: MultiGzDecoder::new(MemberInput { data: file.take(entry.member.size), encoded }),
             line_bytes: 0,
             line_limit: entry.member.path.ends_with(".jsonl").then(|| info.limits.line_limit(&entry.member.path)),
             member: entry.member.clone(), bytes: 0, hash: Sha256::new(), finished: false,
@@ -274,15 +296,32 @@ impl Read for CheckedMember {
 
 impl PackageInfo {
     pub fn verify_members(&self, cancelled: impl Fn() -> bool) -> Result<()> {
+        self.check_members(cancelled, None).map(|_| ())
+    }
+
+    pub fn verified_payload_sha256(&self, cancelled: impl Fn() -> bool) -> Result<String> {
+        let hash = self.check_members(cancelled, Some(Sha256::new()))?
+            .context("缺少上传数据校验值")?;
+        Ok(hex::encode(hash.finalize()))
+    }
+
+    fn check_members(
+        &self,
+        cancelled: impl Fn() -> bool,
+        mut encoded: Option<Sha256>,
+    ) -> Result<Option<Sha256>> {
         let mut buffer = vec![0; 128 * 1024];
         for member in &self.manifest.files {
-            let mut input = CheckedMember::open(self, &self.by_path[&member.path])?;
+            let mut input = CheckedMember::open_encoded(self, &self.by_path[&member.path], encoded)?;
             loop {
                 if cancelled() { bail!("已停止上传"); }
                 if input.read(&mut buffer)? == 0 { break; }
             }
+            let consumed = input.input.into_inner();
+            if consumed.data.limit() != 0 { bail!("压缩内容未完整校验"); }
+            encoded = consumed.encoded;
         }
-        Ok(())
+        Ok(encoded)
     }
 }
 

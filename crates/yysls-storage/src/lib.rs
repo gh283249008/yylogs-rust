@@ -6,6 +6,8 @@ pub use recovery::SessionInput;
 mod selection;
 pub mod session_scan;
 pub mod updater;
+mod upload_resume;
+pub use upload_resume::PreparseStamp;
 pub mod upload_client;
 pub mod yylogs_pkg;
 
@@ -141,6 +143,7 @@ mod tests {
         if let Some(resources_dir) = resources_dir {
             let bundle = AppConfigBundle::load(&resources_dir).unwrap();
             let prep_ctx = PreparserContext {
+                published_at: now_iso(),
                 schemas: &bundle.schema_profiles,
                 scoped: &bundle.scoped_catalog,
                 display_names: &bundle.encounter_display_names,

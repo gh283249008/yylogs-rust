@@ -68,20 +68,20 @@ pub struct PersonalBaselineTotals {
     pub direct_bash_probability: f64,
     pub damage: f64,
     pub attack: f64,
-    pub attack_by_channel: HashMap<String, f64>,
+    pub attack_by_channel: BTreeMap<String, f64>,
     pub separate: f64,
     pub archer: f64,
     pub pre_damage_multiplier: f64,
-    pub penetration: HashMap<String, f64>,
-    pub typed_damage: HashMap<String, f64>,
-    pub skill_formula: Option<HashMap<String, f64>>,
+    pub penetration: BTreeMap<String, f64>,
+    pub typed_damage: BTreeMap<String, f64>,
+    pub skill_formula: Option<BTreeMap<String, f64>>,
     pub entries: Vec<JsonValue>,
     pub issues: Vec<String>,
 }
 
 impl PersonalBaselineTotals {
     pub fn zero() -> Self {
-        let mut ch_map = HashMap::new();
+        let mut ch_map = BTreeMap::new();
         for k in ["physical", "A", "B", "C", "D", "E"] {
             ch_map.insert(k.to_string(), 0.0);
         }
@@ -967,7 +967,7 @@ impl PersonalBuffEngine {
                 "preDamage" => totals.pre_damage_multiplier *= 1.0 + rate,
                 "skillFormula" => {
                     let map = totals.skill_formula.get_or_insert_with(|| {
-                        let mut m = HashMap::new();
+                        let mut m = BTreeMap::new();
                         m.insert("physicalPower".into(), 0.0);
                         m.insert("attributePower".into(), 0.0);
                         m.insert("numericalRatio".into(), 0.0);

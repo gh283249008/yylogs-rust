@@ -10,7 +10,8 @@ use yysls_config::AppConfigBundle;
 use yysls_storage::{
     challenge_buff_ids, create_parsed_from_source, create_upload_package, export_filtered_package,
     inspect_package, inspect_reader_battles, BattleSummary, PackageBuildResult,
-    PreparserContext, ProgressEvent, ScannedSession, SessionInput, SourceReader, UploadFormatLimits,
+    PreparseStamp, PreparserContext, ProgressEvent, ScannedSession, SessionInput, SourceReader,
+    UploadClient, UploadFormatLimits,
 };
 
 #[derive(Clone)]
@@ -98,8 +99,9 @@ impl Choice {
     }
 }
 
-fn preparse_context(cfg: &AppConfigBundle) -> PreparserContext<'_> {
+pub(crate) fn preparse_context(cfg: &AppConfigBundle) -> PreparserContext<'_> {
     PreparserContext {
+        published_at: yysls_storage::now_iso(),
         schemas: &cfg.schema_profiles, scoped: &cfg.scoped_catalog,
         display_names: &cfg.encounter_display_names, activity_lead_ins: &cfg.activity_lead_ins,
         rdps_legacy: &cfg.rdps_legacy, rdps_v49: &cfg.rdps_v49,
@@ -142,6 +144,7 @@ pub fn generate(
 
 /// Own only the transient derivative. Its directory is created exclusively.
 pub struct UploadInput {
+    pub stamp: Option<PreparseStamp>,
     pub path: PathBuf,
     pub partial: bool,
     original: yysls_storage::PackageInfo,
@@ -169,6 +172,7 @@ impl Drop for UploadInput {
 }
 
 pub fn prepare_upload(
+    client: &UploadClient,
     file: &Path,
     selection: Option<&Choice>,
     preparse: bool,
@@ -183,16 +187,22 @@ pub fn prepare_upload(
     let partial = selection.is_some_and(|choice| !choice.full);
     let parse = preparse && info.mode.is_none();
     if !partial && !parse {
-        return Ok(UploadInput {path: file.to_path_buf(), partial: false, original: info, scratch: None});
+        return Ok(UploadInput {stamp: None, path: file.to_path_buf(), partial: false, original: info, scratch: None});
     }
     ensure!(info.mode.is_none(), "已预解析包不允许二次裁剪");
     let dir = std::env::temp_dir().join(format!("yylogs-prepare-{}-{}",std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&dir)?;
-    let target = UploadInput {path:dir.join("upload.yylogs"), partial, original: info, scratch:Some(dir)};
+    let mut target = UploadInput {
+        stamp: None, path: dir.join("upload.yylogs"), partial, original: info, scratch: Some(dir),
+    };
     let selected = selection.filter(|v| !v.full).map(|v| v.paths.as_slice());
     if parse {
-        create_parsed_from_source(file, &target.path, selected, false, &preparse_context(cfg), progress)?;
+        let stamp = client.preparse_stamp(&target.original.fingerprint, selected)?;
+        let mut ctx = preparse_context(cfg);
+        ctx.published_at = stamp.published_at().to_owned();
+        create_parsed_from_source(file, &target.path, selected, false, &ctx, progress)?;
+        target.stamp = Some(stamp);
     } else {
         let mut reader = SourceReader::open(file, false, limits.clone())?;
         export_filtered_package(&mut reader, &target.path, selected.context("未选场次")?, &limits, progress)?;
@@ -252,15 +262,16 @@ mod tests {
         let (raw,hash) = inspect(&Input::Package(pkg.clone()),&cfg).unwrap();
         let part = Choice::new(&raw,&HashSet::from([raw[1].path.clone()]),hash).unwrap();
         assert!(!part.full);
+        let client = UploadClient::new(Default::default(), Default::default(), root.join("state.json"));
         let stop = AtomicBool::new(true);
-        assert!(prepare_upload(&pkg,Some(&part),false,&cfg,&stop,|_|{}).is_err());
+        assert!(prepare_upload(&client,&pkg,Some(&part),false,&cfg,&stop,|_|{}).is_err());
         stop.store(false,Ordering::SeqCst);
-        let derived = prepare_upload(&pkg,Some(&part),false,&cfg,&stop,|_|{}).unwrap();
+        let derived = prepare_upload(&client,&pkg,Some(&part),false,&cfg,&stop,|_|{}).unwrap();
         assert!(derived.partial && derived.path != pkg);
         assert!(derived.unchanged(&cfg));
         let mut limited = cfg.clone();
         limited.upload_format.file_count = 1;
-        assert!(prepare_upload(&pkg,None,false,&limited,&stop,|_|{}).is_err());
+        assert!(prepare_upload(&client,&pkg,None,false,&limited,&stop,|_|{}).is_err());
         let info = inspect_package(&derived.path,&UploadFormatLimits::from(&cfg.upload_format)).unwrap();
         assert!(info.by_path.contains_key("battles/statistics-4/battle.json"));
         assert!(!info.by_path.contains_key("battles/statistics-1/battle.json"));
@@ -269,9 +280,9 @@ mod tests {
         assert!(!path.exists());
         let mut stale = part.clone();
         stale.fingerprint = Some("different".into());
-        assert!(prepare_upload(&pkg,Some(&stale),false,&cfg,&stop,|_|{}).is_err());
+        assert!(prepare_upload(&client,&pkg,Some(&stale),false,&cfg,&stop,|_|{}).is_err());
         assert_eq!(fs::read(&pkg).unwrap(),before);
-        let direct = prepare_upload(&pkg,None,false,&cfg,&stop,|_|{}).unwrap();
+        let direct = prepare_upload(&client,&pkg,None,false,&cfg,&stop,|_|{}).unwrap();
         assert!(direct.unchanged(&cfg));
         fs::write(&pkg, b"changed during transfer").unwrap();
         assert!(!direct.unchanged(&cfg));
