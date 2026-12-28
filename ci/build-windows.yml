@@ -38,8 +38,7 @@ jobs:
         shell: pwsh
         env:
           YYSLS_RESOURCES_ROOT: ${{ github.workspace }}\resources
-        run: |
-          cargo test --workspace --locked
+        run: cargo test --workspace --locked
 
       - name: Audit standard release line (no raid callouts)
         shell: pwsh
@@ -54,95 +53,13 @@ jobs:
 
       - name: Build stripped release binary
         shell: pwsh
-        run: |
-          cargo build --release --locked -p yysls-app
+        run: cargo build --release --locked -p yysls-app
 
       - name: Assemble portable package and run self-contained checks
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $env:GITHUB_REF_NAME.TrimStart('v')
-          } elseif ('${{ inputs.release_label }}') {
-            '${{ inputs.release_label }}'
-          } else {
-            '0.6.0-rust'
-          }
-
-          $stage = Join-Path $env:GITHUB_WORKSPACE "dist\YyslsLogs-$version-win-x64"
-          $outDir = Join-Path $env:GITHUB_WORKSPACE "dist"
-          $uiDir = Join-Path $outDir "ui-previews"
-          New-Item -ItemType Directory -Force -Path $stage, $uiDir | Out-Null
-
-          $bin = Join-Path $env:GITHUB_WORKSPACE "target\release\yysls-logs.exe"
-          Copy-Item -Force $bin (Join-Path $stage "燕云 Logs.exe")
-          Copy-Item -Force $bin (Join-Path $stage "yylogs上传器.exe")
-          Copy-Item -Recurse -Force (Join-Path $env:GITHUB_WORKSPACE "resources") (Join-Path $stage "resources")
-          Set-Content -Path (Join-Path $stage "VERSION.txt") -Value $version -Encoding UTF8
-
-          # Generate build-manifest.json with exact file hashes
-          $files = Get-ChildItem -Path $stage -Recurse -File | Sort-Object FullName
-          $rows = foreach ($f in $files) {
-            $rel = $f.FullName.Substring($stage.Length + 1).Replace('\', '/')
-            [ordered]@{
-              path   = $rel
-              bytes  = $f.Length
-              sha256 = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
-            }
-          }
-          $manifest = [ordered]@{
-            schemaVersion   = 1
-            version         = $version
-            releaseLine     = "standard"
-            baselineVersion = "0.5.12"
-            fileCount       = $rows.Count
-            files           = $rows
-          }
-          $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $stage "build-manifest.json") -Encoding UTF8
-
-          # Self-contained config and Direct2D headless UI verification
-          # Note: binary uses windows_subsystem="windows", so use Start-Process -Wait -PassThru
-          # to reliably wait and read the real exit code!
-          $exe = Join-Path $stage "燕云 Logs.exe"
-          $cfgStdout = Join-Path $outDir "verify-configs.stdout.txt"
-          $cfgStderr = Join-Path $outDir "verify-configs.stderr.txt"
-          $pCfg = Start-Process -FilePath $exe -ArgumentList "--verify-configs" -Wait -PassThru -NoNewWindow `
-            -RedirectStandardOutput $cfgStdout -RedirectStandardError $cfgStderr
-          if (Test-Path $cfgStdout) { Get-Content $cfgStdout -Raw | Write-Host }
-          if ($pCfg.ExitCode -ne 0) {
-            if (Test-Path $cfgStderr) { Get-Content $cfgStderr -Raw | Write-Error }
-            throw "--verify-configs exited with code $($pCfg.ExitCode)"
-          }
-
-          $uiStdout = Join-Path $outDir "verify-ui.stdout.txt"
-          $uiStderr = Join-Path $outDir "verify-ui.stderr.txt"
-          $pUi = Start-Process -FilePath $exe -ArgumentList @("--verify-ui", "--out", $uiDir) -Wait -PassThru -NoNewWindow `
-            -RedirectStandardOutput $uiStdout -RedirectStandardError $uiStderr
-          if (Test-Path $uiStdout) { Get-Content $uiStdout -Raw | Write-Host }
-          if ($pUi.ExitCode -ne 0) {
-            if (Test-Path $uiStderr) { Get-Content $uiStderr -Raw | Write-Error }
-            throw "--verify-ui exited with code $($pUi.ExitCode)"
-          }
-
-          # Pack portable ZIP and SHA-256 checksum
-          $zipName = "YyslsLogs-$version-win-x64.zip"
-          $zipPath = Join-Path $outDir $zipName
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            $stage,
-            $zipPath,
-            [System.IO.Compression.CompressionLevel]::Optimal,
-            $false
-          )
-          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$zipHash  $zipName" | Set-Content -Path "$zipPath.sha256" -Encoding ASCII
-
-          Write-Host "PACKAGED=$zipName"
-          Write-Host "ZIP_BYTES=$((Get-Item $zipPath).Length)"
-          Write-Host "ZIP_SHA256=$zipHash"
-          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SHA_PATH=$zipPath.sha256" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        env:
+          RELEASE_LABEL: ${{ inputs.release_label }}
+        run: pwsh -File ci/package-windows.ps1
 
       - name: Upload portable package artifact
         uses: actions/upload-artifact@v4

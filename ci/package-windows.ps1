@@ -1,0 +1,134 @@
+﻿param(
+    [string]$Workspace = $env:GITHUB_WORKSPACE,
+    [string]$Version = "",
+    [string]$BinaryPath = ""
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (-not $Workspace) {
+    $Workspace = (Get-Location).Path
+}
+if (-not $Version) {
+    if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) {
+        $Version = $env:GITHUB_REF_NAME.TrimStart('v')
+    } elseif ($env:RELEASE_LABEL) {
+        $Version = $env:RELEASE_LABEL
+    } else {
+        $Version = '0.6.0-rust'
+    }
+}
+if (-not $BinaryPath) {
+    $BinaryPath = Join-Path $Workspace 'target\release\yysls-logs.exe'
+}
+
+if (-not (Test-Path -LiteralPath $BinaryPath)) {
+    throw "Release binary not found: $BinaryPath"
+}
+
+$outDir = Join-Path $Workspace 'dist'
+$stage  = Join-Path $outDir "YyslsLogs-$Version-win-x64"
+$uiDir  = Join-Path $outDir 'ui-previews'
+
+if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
+if (Test-Path -LiteralPath $uiDir) { Remove-Item -Recurse -Force -LiteralPath $uiDir }
+New-Item -ItemType Directory -Force -Path $stage, $uiDir | Out-Null
+
+$collectorExe = Join-Path $stage '燕云 Logs.exe'
+$uploaderExe  = Join-Path $stage 'yylogs上传器.exe'
+Copy-Item -Force -LiteralPath $BinaryPath -Destination $collectorExe
+Copy-Item -Force -LiteralPath $BinaryPath -Destination $uploaderExe
+Copy-Item -Recurse -Force -LiteralPath (Join-Path $Workspace 'resources') -Destination (Join-Path $stage 'resources')
+Set-Content -Path (Join-Path $stage 'VERSION.txt') -Value $Version -Encoding UTF8
+
+# Generate build-manifest.json with exact file hashes
+$files = Get-ChildItem -Path $stage -Recurse -File | Sort-Object FullName
+$rows = foreach ($f in $files) {
+    $rel = $f.FullName.Substring($stage.Length + 1).Replace('\', '/')
+    [ordered]@{
+        path   = $rel
+        bytes  = $f.Length
+        sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLower()
+    }
+}
+$manifest = [ordered]@{
+    schemaVersion   = 1
+    version         = $Version
+    releaseLine     = 'standard'
+    baselineVersion = '0.5.12'
+    fileCount       = $rows.Count
+    files           = $rows
+}
+$manifest | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $stage 'build-manifest.json') -Encoding UTF8
+
+function Invoke-GuiVerify {
+    param(
+        [string]$ExePath,
+        [string[]]$ArgList,
+        [string]$Tag
+    )
+    $stdoutFile = Join-Path $outDir "$Tag.stdout.txt"
+    $stderrFile = Join-Path $outDir "$Tag.stderr.txt"
+    if (Test-Path -LiteralPath $stdoutFile) { Remove-Item -Force -LiteralPath $stdoutFile }
+    if (Test-Path -LiteralPath $stderrFile) { Remove-Item -Force -LiteralPath $stderrFile }
+    $proc = Start-Process -FilePath $ExePath -ArgumentList $ArgList -Wait -PassThru -NoNewWindow `
+        -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+    if (Test-Path -LiteralPath $stdoutFile) {
+        $txt = Get-Content -LiteralPath $stdoutFile -Raw -Encoding UTF8
+        if ($txt) { Write-Host $txt }
+    }
+    if ($proc.ExitCode -ne 0) {
+        if (Test-Path -LiteralPath $stderrFile) {
+            $errTxt = Get-Content -LiteralPath $stderrFile -Raw -Encoding UTF8
+            if ($errTxt) { Write-Host "::error::$errTxt" }
+        }
+        throw "$Tag failed with exit code $($proc.ExitCode)"
+    }
+}
+
+# Self-contained config and Direct2D headless UI verification
+Invoke-GuiVerify -ExePath $collectorExe -ArgList @('--verify-configs') -Tag 'verify-configs'
+Invoke-GuiVerify -ExePath $collectorExe -ArgList @('--verify-ui', '--out', $uiDir) -Tag 'verify-ui'
+
+$expectedPngs = @(
+    'main-dps.png',
+    'main-dps-given-taken.png',
+    'main-qi.png',
+    'buff-unlocked.png',
+    'buff-locked.png',
+    'boss-hp-normal.png',
+    'boss-hp-split.png'
+)
+foreach ($png in $expectedPngs) {
+    $p = Join-Path $uiDir $png
+    if (-not (Test-Path -LiteralPath $p) -or (Get-Item -LiteralPath $p).Length -lt 1000) {
+        throw "Missing or empty UI preview PNG: $png"
+    }
+}
+
+# Pack portable ZIP and SHA-256 checksum
+$zipName = "YyslsLogs-$Version-win-x64.zip"
+$zipPath = Join-Path $outDir $zipName
+if (Test-Path -LiteralPath $zipPath) { Remove-Item -Force -LiteralPath $zipPath }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $stage,
+    $zipPath,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+)
+$zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+"$zipHash  $zipName" | Set-Content -Path "$zipPath.sha256" -Encoding ASCII
+
+$exeBytes = (Get-Item -LiteralPath $collectorExe).Length
+$zipBytes = (Get-Item -LiteralPath $zipPath).Length
+Write-Host "EXE_BYTES=$exeBytes"
+Write-Host "PACKAGED=$zipName"
+Write-Host "ZIP_BYTES=$zipBytes"
+Write-Host "ZIP_SHA256=$zipHash"
+
+if ($env:GITHUB_ENV) {
+    "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+    "SHA_PATH=$zipPath.sha256" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+    "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+}
