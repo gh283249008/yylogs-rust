@@ -1528,6 +1528,7 @@ where
     if reader.is_parsed() {
         bail!("所选文件已经是预解析报告包，可直接上传。");
     }
+    reader.check_destination(destination)?;
     if destination.exists() {
         bail!("Destination already exists");
     }
@@ -1537,7 +1538,8 @@ where
         total: 10,
         file: "正在读取战斗索引与首领结果…".to_string(),
     });
-    let challenge_ids = challenge_buff_ids(ctx.rdps_legacy);
+    let mut challenge_ids = challenge_buff_ids(ctx.rdps_legacy);
+    challenge_ids.extend(challenge_buff_ids(ctx.rdps_v49));
     let inspected = inspect_reader_battles(
         reader,
         ctx.schemas,

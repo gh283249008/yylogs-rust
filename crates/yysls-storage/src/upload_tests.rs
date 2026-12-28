@@ -214,3 +214,83 @@ fn rejects_unknown_resume_status_and_invalid_chunk_geometry() {
         assert!(job.chunk_size(10).is_err());
     }
 }
+
+fn session(dir: &Sandbox, completion: Value) -> (PathBuf, PathBuf) {
+    let sdir = dir.0.join("s");
+    let cap = sdir.join("capture");
+    fs::create_dir_all(cap.join("battles")).unwrap();
+    fs::write(cap.join("battles/index.jsonl"), "{\"path\":\"one\"}\n").unwrap();
+    fs::write(cap.join("completion.json"), completion.to_string()).unwrap();
+    (sdir, cap)
+}
+
+fn clean(dir: &Sandbox, pkg: &Path, partial: bool) -> CleanupOutcome {
+    cleanup_after_completed_upload(
+        pkg, partial, &dir.0, &dir.0, std::slice::from_ref(&dir.0),
+        &UploaderSettings {
+            auto_clean_packages: true,
+            auto_clean_sessions: true,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn cleanup_requires_confirmed_full_unmodified_session() {
+    for case in ["ok", "selection", "subset", "foreign", "newer", "service", "mismatch"] {
+        let dir = Sandbox::new();
+        let (sdir, cap) = session(&dir, json!({"failed":false,"status":"replay-complete"}));
+        let pkg = dir.package();
+        let session_id = if case == "mismatch" { "other" } else { "s" };
+        let recorded = if case == "foreign" { &dir.0 } else { &cap };
+        record_package_lineage(&dir.0, &pkg, session_id, &sdir, recorded, case != "subset");
+        let store = read_json_value(&dir.0.join("package-lineage.json")).unwrap();
+        assert_eq!(store["schemaVersion"], 1);
+        assert!(lookup_package_lineage(&dir.0, &pkg).is_some());
+        if case == "newer" {
+            File::create(cap.join("more.json")).unwrap()
+                .set_modified(SystemTime::now() + Duration::from_secs(20)).unwrap();
+        }
+        if case == "service" { fs::write(dir.0.join("service.json"), "{").unwrap(); }
+        let result = clean(&dir, &pkg, case == "selection");
+        assert_eq!(result.session_deleted, case == "ok", "{case}: {:?}", result.note);
+        assert_eq!(sdir.exists(), case != "ok");
+        assert_eq!(result.package_deleted, case != "selection");
+        assert_eq!(pkg.exists(), case == "selection");
+        assert_eq!(read_lineage(&dir.0).unwrap().entries.is_empty(), case != "selection");
+    }
+}
+
+#[test]
+fn interrupted_or_invalid_completion_is_never_auto_cleaned() {
+    for completion in [
+        json!({"failed":true}), json!({"drainComplete":false}),
+        json!({"failed":"no"}), json!({}), Value::Null,
+    ] {
+        let dir = Sandbox::new();
+        let (sdir, cap) = session(&dir, completion);
+        let pkg = dir.package();
+        record_package_lineage(&dir.0, &pkg, "s", &sdir, &cap, true);
+        assert!(is_session_active_in_collector(&dir.0, &sdir, &cap));
+        let outcome = clean(&dir, &pkg, false);
+        assert!(outcome.package_deleted && !outcome.session_deleted);
+        assert!(cap.join("battles/index.jsonl").is_file());
+    }
+}
+
+#[test]
+fn exports_do_not_write_inside_capture_or_replace_existing_files() {
+    use crate::yylogs_pkg::{create_upload_package, SourceReader};
+    let dir = Sandbox::new();
+    let (_, cap) = session(&dir, json!({"drainComplete":true}));
+    let limits = UploadFormatLimits::default();
+    let nested = cap.join("nested").join("out.yylogs");
+    let input = SourceReader::open(&cap, false, limits.clone()).unwrap();
+    assert!(input.check_destination(&nested).is_err());
+    assert!(create_upload_package(&cap, &nested, false, &limits, |_| {}).is_err());
+    assert!(!cap.join("nested").exists());
+    let previous = dir.0.join("previous.yylogs");
+    fs::write(&previous, b"existing").unwrap();
+    assert!(create_upload_package(&cap, &previous, false, &limits, |_| {}).is_err());
+    assert_eq!(fs::read(previous).unwrap(), b"existing");
+}

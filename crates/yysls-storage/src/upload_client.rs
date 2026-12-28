@@ -774,11 +774,34 @@ struct LineageStore {
     entries: HashMap<String, PackageLineageEntry>,
 }
 
+fn normalize_prefix(key: &str) -> String {
+    // Rust canonical paths on Windows normally have an extended prefix. The
+    // existing JS lineage store uses ordinary absolute paths.
+    let key = key.to_lowercase();
+    if let Some(rest) = key.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else {
+        key.strip_prefix(r"\\?\").unwrap_or(&key).to_owned()
+    }
+}
+
 fn norm_key(path: &Path) -> String {
-    fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_ascii_lowercase()
+    normalize_prefix(&fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()).to_string_lossy())
+}
+
+fn read_lineage(user_data_dir: &Path) -> Option<LineageStore> {
+    let path = user_data_dir.join("package-lineage.json");
+    let mut store = if path.try_exists().ok()? {
+        serde_json::from_value::<LineageStore>(read_json_value(&path).ok()?).ok()?
+    } else {
+        LineageStore::default()
+    };
+    // Early Rust builds accidentally initialized schemaVersion to zero.
+    if store.schema_version > 1 {
+        return None;
+    }
+    store.schema_version = 1;
+    Some(store)
 }
 
 fn system_time_ms(t: SystemTime) -> f64 {
@@ -799,10 +822,9 @@ pub fn record_package_lineage(
         return;
     };
     let path = user_data_dir.join("package-lineage.json");
-    let mut store: LineageStore = read_json_value(&path)
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let Some(mut store) = read_lineage(user_data_dir) else { return };
+    let key = norm_key(pkg_file);
+    store.entries.retain(|k, _| normalize_prefix(k) != key);
     if store.entries.len() > 500 {
         let mut keys: Vec<(u64, String)> = store
             .entries
@@ -818,7 +840,7 @@ pub fn record_package_lineage(
     let mtime_ms = meta.modified().map(system_time_ms).unwrap_or(0.0);
     let now_ms = system_time_ms(SystemTime::now()) as u64;
     store.entries.insert(
-        norm_key(pkg_file),
+        key,
         PackageLineageEntry {
             session_id: session_id.to_string(),
             session_dir: session_dir.to_string_lossy().into_owned(),
@@ -837,14 +859,17 @@ pub fn lookup_package_lineage(
     pkg_file: &Path,
 ) -> Option<PackageLineageEntry> {
     let meta = fs::symlink_metadata(pkg_file).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file() || crate::yylogs_pkg::is_link(&meta) {
         return None;
     }
-    let store: LineageStore = read_json_value(&user_data_dir.join("package-lineage.json"))
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())?;
-    let entry = store.entries.get(&norm_key(pkg_file))?;
-    let mtime_ms = meta.modified().map(system_time_ms).unwrap_or(0.0);
+    let store = read_lineage(user_data_dir)?;
+    let key = norm_key(pkg_file);
+    let mut matches = store.entries.iter().filter(|(k, _)| normalize_prefix(k) == key);
+    let (_, entry) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let mtime_ms = system_time_ms(meta.modified().ok()?);
     if entry.size != meta.len() || (entry.mtime_ms - mtime_ms).abs() > 2.0 {
         return None;
     }
@@ -875,24 +900,25 @@ pub fn is_session_active_in_collector(
     session_dir: &Path,
     original_capture: &Path,
 ) -> bool {
-    if !original_capture.join("completion.json").is_file() {
+    if crate::session_scan::interrupted_session(original_capture) {
         return true;
     }
     let svc_path = data_home.join("service.json");
-    if let Ok(svc) = read_json_value(&svc_path) {
-        if let Some(pid) = svc.get("pid").and_then(Value::as_u64) {
-            if is_pid_alive(pid as u32) {
-                if let Some(latest) = svc.get("latestPath").and_then(Value::as_str) {
-                    let s_norm = norm_key(session_dir);
-                    let l_norm = norm_key(Path::new(latest));
-                    if l_norm == s_norm || l_norm.starts_with(&format!("{s_norm}\\")) {
-                        return true;
-                    }
-                }
-            }
-        }
+    match svc_path.try_exists() {
+        Ok(false) => return false,
+        Err(_) => return true,
+        Ok(true) => {}
     }
-    false
+    let Ok(svc) = read_json_value(&svc_path) else { return true };
+    let Some(pid) = svc.get("pid").and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok()).filter(|n| *n != 0) else { return true };
+    let root = norm_key(session_dir);
+    ["sessionDir", "latestPath"].iter()
+        .filter_map(|k| svc.get(*k).and_then(Value::as_str))
+        .any(|path| {
+            let path = norm_key(Path::new(path));
+            (path == root || path.starts_with(&format!("{root}\\"))) && is_pid_alive(pid)
+        })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -902,18 +928,21 @@ pub struct CleanupOutcome {
     pub note: Option<String>,
 }
 
-fn has_symlink_inside(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return true;
-    };
-    for e in rd.flatten() {
-        let Ok(ft) = e.file_type() else {
-            return true;
-        };
-        if ft.is_symlink() {
+fn has_links_or_new_data(dir: &Path, exported: f64) -> bool {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else { return true };
+        let Ok(modified) = meta.modified() else { return true };
+        if crate::yylogs_pkg::is_link(&meta) || system_time_ms(modified) > exported {
             return true;
         }
-        if ft.is_dir() && has_symlink_inside(&e.path()) {
+        if meta.is_dir() {
+            let Ok(entries) = fs::read_dir(&path) else { return true };
+            for entry in entries {
+                let Ok(entry) = entry else { return true };
+                pending.push(entry.path());
+            }
+        } else if !meta.is_file() {
             return true;
         }
     }
@@ -936,41 +965,58 @@ pub fn cleanup_after_completed_upload(
         out.note = Some("仅上传部分场次，已保留原完整包与本地记录".to_string());
         return out;
     }
+    let file_ok = file.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("yylogs"))
+        && fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && !crate::yylogs_pkg::is_link(&m));
+    if !file_ok {
+        out.note = Some("无法确认上传包，已保留本地记录".into());
+        return out;
+    }
+    let key = norm_key(file);
     let lineage = lookup_package_lineage(user_data_dir, file);
-    if file
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("yylogs"))
-    {
-        if let Ok(meta) = fs::symlink_metadata(file) {
-            if meta.is_file() && !meta.file_type().is_symlink() {
-                if fs::remove_file(file).is_ok() {
-                    out.package_deleted = true;
-                }
-            }
+    if let Err(err) = fs::remove_file(file) {
+        out.note = Some(format!("上传包清理失败，已保留本地记录。{err}"));
+        return out;
+    }
+    out.package_deleted = true;
+    if let Some(mut store) = read_lineage(user_data_dir) {
+        let n = store.entries.len();
+        store.entries.retain(|k, _| normalize_prefix(k) != key);
+        if store.entries.len() != n {
+            let _ = atomic_write_json(&user_data_dir.join("package-lineage.json"), &store, true);
         }
     }
-
-    if settings.auto_clean_sessions {
-        if let Some(lin) = lineage {
-            if lin.full_session {
-                let sdir = PathBuf::from(&lin.session_dir);
-                let ocap = PathBuf::from(&lin.original_capture);
-                if is_session_active_in_collector(data_home, &sdir, &ocap) {
-                    out.note = Some("采集器正在写入该会话，已保留原始记录".to_string());
-                    return out;
-                }
-                let parent_ok = sdir.parent().is_some_and(|p| {
-                    let pn = norm_key(p);
-                    valid_roots.iter().any(|r| norm_key(r) == pn)
-                });
-                if parent_ok && sdir.join("capture").is_dir() && !has_symlink_inside(&sdir) {
-                    if fs::remove_dir_all(&sdir).is_ok() {
-                        out.session_deleted = true;
-                    }
-                }
-            }
-        }
+    if !settings.auto_clean_sessions {
+        return out;
+    }
+    let Some(lin) = lineage else {
+        out.note = Some("无法确认原始会话，已保留本地记录".into());
+        return out;
+    };
+    if !lin.full_session {
+        out.note = Some("非完整会话，已保留原始记录".into());
+        return out;
+    }
+    let sdir = Path::new(&lin.session_dir);
+    let ocap = Path::new(&lin.original_capture);
+    let parent_ok = sdir.parent().is_some_and(|p| {
+        fs::canonicalize(p).is_ok_and(|parent| {
+            valid_roots.iter().any(|r| fs::canonicalize(r).is_ok_and(|x| x == parent))
+        })
+    });
+    if !parent_ok
+        || !sdir.is_absolute()
+        || sdir.file_name().and_then(|s| s.to_str()) != Some(lin.session_id.as_str())
+        || ocap != sdir.join("capture")
+        || !ocap.join("battles/index.jsonl").is_file()
+        || has_links_or_new_data(sdir, lin.mtime_ms)
+        || is_session_active_in_collector(data_home, sdir, ocap)
+    {
+        out.note = Some("原始会话未完整结束、已变化或路径不匹配，已保留记录".into());
+        return out;
+    }
+    match fs::remove_dir_all(sdir) {
+        Ok(()) => out.session_deleted = true,
+        Err(e) => out.note = Some(format!("原始会话清理失败。{e}")),
     }
     out
 }

@@ -64,6 +64,54 @@ impl UploadFormatLimits {
     }
 }
 
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+}
+
+fn check_capture_destination(capture: &Path, destination: &Path) -> Result<()> {
+    let root = fs::canonicalize(capture)?;
+    let absolute = std::path::absolute(destination)?;
+    // Resolve before creating any directory. Windows canonical paths have a
+    // different prefix from a path received from the folder picker.
+    for parent in absolute.ancestors().skip(1) {
+        if parent.try_exists()? {
+            let parent = fs::canonicalize(parent)?;
+            anyhow::ensure!(!parent.starts_with(&root), "上传包不能写入原始采集目录");
+            return Ok(());
+        }
+    }
+    bail!("无法确认输出目录")
+}
+
+fn regular_capture_file(root: &Path, file: &Path) -> bool {
+    for path in file.ancestors() {
+        let Ok(meta) = fs::symlink_metadata(path) else { return false };
+        if is_link(&meta) || (path == file && !meta.is_file()) {
+            return false;
+        }
+        if path == root {
+            return true;
+        }
+    }
+    false
+}
+
+impl From<&yysls_config::UploadFormatLimits> for UploadFormatLimits {
+    fn from(cfg: &yysls_config::UploadFormatLimits) -> Self {
+        Self {
+            schema_version: cfg.schema_version,
+            expanded_file_bytes: cfg.expanded_file_bytes,
+            json_bytes: cfg.json_bytes,
+            jsonl_line_bytes: cfg.jsonl_line_bytes,
+            expanded_package_bytes: cfg.expanded_package_bytes,
+            manifest_bytes: cfg.manifest_bytes,
+            file_count: cfg.file_count,
+        }
+    }
+}
+
 pub fn is_valid_battle_key(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
@@ -396,6 +444,8 @@ impl SourceReader {
             let info = inspect_package(source, &limits)?;
             Ok(Self::Package { info, limits })
         } else {
+            let meta = fs::symlink_metadata(source)?;
+            anyhow::ensure!(meta.is_dir() && !is_link(&meta), "不是有效的原始采集目录");
             Ok(Self::Capture {
                 capture_dir: source.to_path_buf(),
                 recover_tail,
@@ -413,6 +463,13 @@ impl SourceReader {
         }
     }
 
+    pub(crate) fn check_destination(&self, path: &Path) -> Result<()> {
+        if let Self::Capture { capture_dir, .. } = self {
+            check_capture_destination(capture_dir, path)?;
+        }
+        Ok(())
+    }
+
     pub fn is_parsed(&self) -> bool {
         self.mode() == PARSED_MODE
     }
@@ -427,11 +484,11 @@ impl SourceReader {
     fn resolve_capture_file(capture_dir: &Path, rel: &str) -> Option<(PathBuf, bool)> {
         if !is_analysis_file(rel) { return None; }
         let plain = capture_dir.join(rel);
-        if plain.is_file() {
+        if regular_capture_file(capture_dir, &plain) {
             return Some((plain, false));
         }
         let gz = capture_dir.join(format!("{rel}.gz"));
-        if gz.is_file() {
+        if regular_capture_file(capture_dir, &gz) {
             return Some((gz, true));
         }
         None
@@ -460,10 +517,10 @@ impl SourceReader {
                         return;
                     };
                     for entry in rd.flatten() {
-                        let Ok(ft) = entry.file_type() else {
+                        let Ok(ft) = fs::symlink_metadata(entry.path()) else {
                             continue;
                         };
-                        if ft.is_symlink() {
+                        if is_link(&ft) {
                             continue;
                         }
                         let p = entry.path();
@@ -801,7 +858,14 @@ pub fn assemble_yylogs_file(
         bail!("Destination already exists");
     }
     if fs::hard_link(&assembled, destination).is_err() {
-        fs::rename(&assembled, destination)?;
+        // On a volume without hard links use a non-replacing move as well.
+        // fs::rename would replace another concurrent export on Windows.
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::MoveFileW;
+        let from: Vec<_> = assembled.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to: Vec<_> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe { MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()))?; }
     } else {
         let _ = fs::remove_file(&assembled);
     }
@@ -830,13 +894,13 @@ pub fn create_upload_package<F>(
 where
     F: FnMut(ProgressEvent),
 {
-    let capture = fs::canonicalize(capture_dir).unwrap_or_else(|_| capture_dir.to_path_buf());
+    let meta = fs::symlink_metadata(capture_dir)?;
+    anyhow::ensure!(meta.is_dir() && !is_link(&meta), "不是有效的原始采集目录");
+    let capture = fs::canonicalize(capture_dir)?;
     if destination.exists() {
         bail!("Destination already exists");
     }
-    if destination == capture || destination.starts_with(&capture) {
-        bail!("Package must be outside capture");
-    }
+    check_capture_destination(&capture, destination)?;
 
     let mut files: Vec<(String, PathBuf, u64, Option<SystemTime>)> = Vec::new();
     fn walk(
@@ -846,8 +910,8 @@ where
     ) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            let ft = entry.file_type()?;
-            if ft.is_symlink() {
+            let ft = fs::symlink_metadata(entry.path())?;
+            if is_link(&ft) {
                 continue;
             }
             let p = entry.path();
@@ -1033,6 +1097,7 @@ where
     if destination.exists() {
         bail!("Destination already exists");
     }
+    reader.check_destination(destination)?;
     let selection = crate::selection::Selection::read(reader, selected_paths)?;
     let index_entries = &selection.entries;
     let work_dir = package_workspace(destination, "filter")?;

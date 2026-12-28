@@ -615,20 +615,26 @@ fn ui_start_upload() {
             });
 
             let partial = prepared.partial;
-            drop(prepared);
             match up_res {
                 Ok(done) => {
                     if !done.url.trim().is_empty() {
                         last_url = Some(done.url.clone());
                     }
-                    let clean = cleanup_after_completed_upload(
-                        &pkg,
-                        partial,
-                        &user_data_dir,
-                        &data_root,
-                        &valid_roots,
-                        &settings,
-                    );
+                    let clean = if settings.auto_clean_packages && !prepared.unchanged(&bundle) {
+                        yysls_storage::CleanupOutcome {
+                            note: Some("上传期间源包已变化，已保留本地文件与原始记录".into()),
+                            ..Default::default()
+                        }
+                    } else {
+                        cleanup_after_completed_upload(
+                            &pkg,
+                            partial,
+                            &user_data_dir,
+                            &data_root,
+                            &valid_roots,
+                            &settings,
+                        )
+                    };
                     let mut line = format!("上传成功：{} -> {}", pkg.display(), done.url);
                     if clean.package_deleted {
                         line.push_str(" [已清理本地包]");
@@ -2481,7 +2487,7 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
     };
     let client = Arc::new(UploadClient::new(
         upload_cfg,
-        UploadFormatLimits::default(),
+        UploadFormatLimits::from(&bundle.upload_format),
         user_data_dir.join("upload-state.json"),
     ));
 
@@ -2536,7 +2542,7 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
             request_timeout_ms: 5000,
             poll_ms: 1000,
         },
-        UploadFormatLimits::default(),
+        UploadFormatLimits::from(&bundle.upload_format),
         tmp.join("state.json"),
     ));
     let hwnd = create_uploader_hwnd(

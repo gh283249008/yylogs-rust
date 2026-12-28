@@ -616,7 +616,7 @@ fn count_index_lines(capture: &Path) -> Option<usize> {
 
 fn parse_session_dir_timestamp(name: &str) -> Option<DateTime<Utc>> {
     // Format: YYYY-MM-DDTHH-MM-SS-MMMZ...
-    if name.len() < 24 {
+    if name.len() < 24 || !name.as_bytes()[..24].is_ascii() {
         return None;
     }
     let b = name.as_bytes();
@@ -643,13 +643,16 @@ fn parse_session_dir_timestamp(name: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-/// Exact port of `package-generator/sessions.cjs` (`scanSessions`).
-fn interrupted_session(capture: &Path) -> bool {
+pub(crate) fn interrupted_session(capture: &Path) -> bool {
     let Some(completion) = File::open(capture.join("completion.json")).ok()
         .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
         .filter(Value::is_object) else { return true };
-    completion.get("failed").and_then(Value::as_bool) == Some(true)
-        || completion.get("drainComplete").and_then(Value::as_bool) == Some(false)
+    // Legacy completion records include failed, but no drainComplete.
+    let failed = completion.get("failed");
+    let drained = completion.get("drainComplete");
+    (failed.is_none() && drained.is_none())
+        || failed.is_some_and(|v| v.as_bool() != Some(false))
+        || drained.is_some_and(|v| v.as_bool() != Some(true))
 }
 
 pub fn scan_sessions(root: &Path, schemas: &SchemaProfilesCatalog) -> Vec<ScannedSession> {
@@ -658,15 +661,18 @@ pub fn scan_sessions(root: &Path, schemas: &SchemaProfilesCatalog) -> Vec<Scanne
     };
     let mut out = Vec::new();
     for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if !ft.is_dir() || ft.is_symlink() {
+        if !meta.is_dir() || crate::yylogs_pkg::is_link(&meta) {
             continue;
         }
         let id = entry.file_name().to_string_lossy().into_owned();
         let session_dir = entry.path();
         let original = session_dir.join("capture");
+        if !fs::symlink_metadata(&original).is_ok_and(|m| m.is_dir() && !crate::yylogs_pkg::is_link(&m)) {
+            continue;
+        }
         let indexed = find_battle_capture(&original);
         if indexed.is_none() && !can_recover_statistics_only(&original) {
             continue;

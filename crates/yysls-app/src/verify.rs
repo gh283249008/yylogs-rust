@@ -368,7 +368,7 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()
     fs::create_dir_all(out_dir)?;
     let resources_root = resolve_resources_root();
     let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
-    let limits = UploadFormatLimits::default();
+    let limits = UploadFormatLimits::from(&bundle.upload_format);
 
     for name in ["verify-raw.yylogs", "verify.parsed.yylogs", "capture-verify.json"] {
         anyhow::ensure!(!out_dir.join(name).exists(), "choose a new output directory: {name} exists");
@@ -558,7 +558,8 @@ pub fn verify_all_schema_dictionaries() -> Result<Value> {
 
 /// Round-trip a subset of an existing package or saved directory without a UI or any network calls.
 pub fn run_verify_selection(source: &Path, selected: &[String], output: &Path) -> Result<()> {
-    let limits = UploadFormatLimits::default();
+    let bundle = AppConfigBundle::load(&resolve_resources_root())?;
+    let limits = UploadFormatLimits::from(&bundle.upload_format);
     let mut input = yysls_storage::SourceReader::open(source, false, limits.clone())?;
     let path = output.join("verify-selection.yylogs");
     let report = output.join("verify-selection.parsed.yylogs");
@@ -566,7 +567,6 @@ pub fn run_verify_selection(source: &Path, selected: &[String], output: &Path) -
     let raw = yysls_storage::export_filtered_package(&mut input, &path, selected, &limits, |_| {})?;
     let index = inspect_package(&path, &limits)?;
     index.verify_members(|| false)?;
-    let bundle = AppConfigBundle::load(&resolve_resources_root())?;
     let ctx = PreparserContext {
         schemas: &bundle.schema_profiles, scoped: &bundle.scoped_catalog,
         display_names: &bundle.encounter_display_names, activity_lead_ins: &bundle.activity_lead_ins,

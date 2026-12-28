@@ -52,7 +52,7 @@ pub fn package_key(file: &Path) -> String {
 
 pub fn inspect(input: &Input, cfg: &AppConfigBundle) -> Result<(Vec<BattleSummary>, Option<String>)> {
     input.with_path(true, |path| {
-        let mut source = SourceReader::open(path, true, UploadFormatLimits::default())?;
+        let mut source = SourceReader::open(path, true, UploadFormatLimits::from(&cfg.upload_format))?;
         ensure!(!source.is_parsed(), "已预解析包可直接上传。重新选择场次请打开原始包。");
         let fingerprint = match &source {
             SourceReader::Package { info, .. } => Some(info.fingerprint.clone()),
@@ -97,7 +97,7 @@ fn preparse_context(cfg: &AppConfigBundle) -> PreparserContext<'_> {
         schemas: &cfg.schema_profiles, scoped: &cfg.scoped_catalog,
         display_names: &cfg.encounter_display_names, activity_lead_ins: &cfg.activity_lead_ins,
         rdps_legacy: &cfg.rdps_legacy, rdps_v49: &cfg.rdps_v49,
-        baseline: &cfg.baseline, limits: UploadFormatLimits::default(),
+        baseline: &cfg.baseline, limits: UploadFormatLimits::from(&cfg.upload_format),
     }
 }
 
@@ -110,10 +110,15 @@ pub fn generate(
     progress: impl FnMut(ProgressEvent),
 ) -> Result<PackageBuildResult> {
     input.with_path(false, |path| {
-        let limits = UploadFormatLimits::default();
+        let limits = UploadFormatLimits::from(&cfg.upload_format);
         if matches!(input, Input::Package(_)) {
             let info = inspect_package(path, &limits)?;
             choice.validate_package(&info.fingerprint)?;
+        }
+        if matches!(input, Input::Session(_)) && choice.full {
+            let (current, _) = inspect(input, cfg)?;
+            ensure!(current.iter().map(|r| &r.path).eq(choice.paths.iter()),
+                "战斗列表已变化，请刷新选择");
         }
         if parsed {
             return create_parsed_from_source(path, dest, Some(&choice.paths), true, &preparse_context(cfg), progress);
@@ -121,9 +126,6 @@ pub fn generate(
         // Partial exports and imported packages must always use the checked paths.
         if let Input::Session(s) = input {
             if choice.full && !s.interrupted && !s.statistics_only && !s.requires_schema_repair {
-                let (current, _) = inspect(input, cfg)?;
-                ensure!(current.iter().map(|r| &r.path).eq(choice.paths.iter()),
-                    "战斗列表已变化，请刷新选择");
                 return create_upload_package(path, dest, true, &limits, progress);
             }
         }
@@ -136,7 +138,19 @@ pub fn generate(
 pub struct UploadInput {
     pub path: PathBuf,
     pub partial: bool,
+    original: yysls_storage::PackageInfo,
     scratch: Option<PathBuf>,
+}
+
+impl UploadInput {
+    pub fn unchanged(&self, cfg: &AppConfigBundle) -> bool {
+        let src = &self.original;
+        let limits = UploadFormatLimits::from(&cfg.upload_format);
+        src.modified.is_some() && inspect_package(&src.file, &limits).is_ok_and(|now| {
+            now.file_size == src.file_size && now.modified == src.modified
+                && now.fingerprint == src.fingerprint
+        })
+    }
 }
 
 impl Drop for UploadInput {
@@ -157,19 +171,19 @@ pub fn prepare_upload(
     progress: impl FnMut(ProgressEvent),
 ) -> Result<UploadInput> {
     ensure!(!stop.load(Ordering::SeqCst), "已停止上传");
-    let limits = UploadFormatLimits::default();
+    let limits = UploadFormatLimits::from(&cfg.upload_format);
     let info = inspect_package(file, &limits)?;
     if let Some(choice) = selection { choice.validate_package(&info.fingerprint)?; }
     let partial = selection.is_some_and(|choice| !choice.full);
     let parse = preparse && info.mode.is_none();
     if !partial && !parse {
-        return Ok(UploadInput {path: file.to_path_buf(), partial: false, scratch: None});
+        return Ok(UploadInput {path: file.to_path_buf(), partial: false, original: info, scratch: None});
     }
     ensure!(info.mode.is_none(), "已预解析包不允许二次裁剪");
     let dir = std::env::temp_dir().join(format!("yylogs-prepare-{}-{}",std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
     fs::create_dir(&dir)?;
-    let target = UploadInput {path:dir.join("upload.yylogs"), partial, scratch:Some(dir)};
+    let target = UploadInput {path:dir.join("upload.yylogs"), partial, original: info, scratch:Some(dir)};
     let selected = selection.filter(|v| !v.full).map(|v| v.paths.as_slice());
     if parse {
         create_parsed_from_source(file, &target.path, selected, false, &preparse_context(cfg), progress)?;
@@ -178,8 +192,7 @@ pub fn prepare_upload(
         export_filtered_package(&mut reader, &target.path, selected.context("未选场次")?, &limits, progress)?;
     }
     ensure!(!stop.load(Ordering::SeqCst), "已停止上传");
-    let after = fs::metadata(file)?;
-    ensure!(after.len() == info.file_size && after.modified().ok() == info.modified,
+    ensure!(target.unchanged(cfg),
         "原始压缩包已变化，已中止上传");
     Ok(target)
 }
@@ -229,7 +242,11 @@ mod tests {
         stop.store(false,Ordering::SeqCst);
         let derived = prepare_upload(&pkg,Some(&part),false,&cfg,&stop,|_|{}).unwrap();
         assert!(derived.partial && derived.path != pkg);
-        let info = inspect_package(&derived.path,&UploadFormatLimits::default()).unwrap();
+        assert!(derived.unchanged(&cfg));
+        let mut limited = cfg.clone();
+        limited.upload_format.file_count = 1;
+        assert!(prepare_upload(&pkg,None,false,&limited,&stop,|_|{}).is_err());
+        let info = inspect_package(&derived.path,&UploadFormatLimits::from(&cfg.upload_format)).unwrap();
         assert!(info.by_path.contains_key("battles/statistics-4/battle.json"));
         assert!(!info.by_path.contains_key("battles/statistics-1/battle.json"));
         let path = derived.path.clone();
@@ -239,6 +256,11 @@ mod tests {
         stale.fingerprint = Some("different".into());
         assert!(prepare_upload(&pkg,Some(&stale),false,&cfg,&stop,|_|{}).is_err());
         assert_eq!(fs::read(&pkg).unwrap(),before);
+        let direct = prepare_upload(&pkg,None,false,&cfg,&stop,|_|{}).unwrap();
+        assert!(direct.unchanged(&cfg));
+        fs::write(&pkg, b"changed during transfer").unwrap();
+        assert!(!direct.unchanged(&cfg));
+        drop(direct);
         assert_eq!(fs::read_to_string(cap.join("statistics.jsonl")).unwrap(),records);
         assert!(!cap.join("battles").exists());
         fs::remove_dir_all(root).unwrap();
