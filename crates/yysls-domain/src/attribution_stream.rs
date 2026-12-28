@@ -70,7 +70,9 @@ pub struct BuffIntervalRecord {
     pub buff_instance_hash: Option<String>,
     pub source_actor_hash: Option<String>,
     pub target_actor_hash: String,
+    #[serde(rename = "charge_level", alias = "chargeLevel")]
     pub charge_level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_change_success: Option<bool>,
     pub ambiguous_stack_owner: bool,
     pub start_ms: f64,
@@ -159,6 +161,7 @@ pub struct TransferRow {
     pub rule_id: String,
     pub name: String,
     pub credited_damage: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconstructed: bool,
 }
 
@@ -205,6 +208,51 @@ pub struct AttributionEstimateSnapshot {
     pub total_given: f64,
     pub total_taken: f64,
     pub reasons: Vec<String>,
+}
+
+impl AttributionEstimateSnapshot {
+    /// Preserve native 0.6 readers while exposing the 0.5.12 report contract.
+    /// The version marker must distinguish missing legacy metadata from an unknown HD.
+    pub fn to_record(
+        &self,
+        bundle: &RdpsRuleBundle,
+        baseline: &ActiveBaselineProfile,
+        published_at: &str,
+        transport_gaps: Option<usize>,
+    ) -> serde_json::Result<JsonValue> {
+        let mut record = serde_json::to_value(self)?;
+        let mut source = json!({ "mode": self.mode, "sessionId": self.session_id });
+        if let Some(version) = &self.game_data_manifest_sha {
+            source["gameData"] = json!({ "manifestSha256": version });
+        }
+        record["source"] = source;
+        record["publishedAt"] = json!(published_at);
+        record["resource"] = json!(bundle.policy.resource);
+        record["exactAttribution"] = json!(false);
+        let mut profile = serde_json::to_value(&baseline.profile)?;
+        profile["id"] = json!(baseline.id);
+        profile["configSha256"] = json!(baseline.config_sha256);
+        record["attributionBasis"] = json!({
+            "mode": "simplified-estimate", "label": bundle.policy.label,
+            "profile": profile, "allocationPolicy": bundle.policy.allocation_policy,
+        });
+        let raw = self.actors.iter().map(|a| a.damage).sum::<f64>();
+        let allocated = self.actors.iter().map(|a| a.damage + a.external_given - a.external_gain).sum::<f64>()
+            + self.mechanics.iter().map(|m| m.external_given).sum::<f64>();
+        record["conservation"] = json!({
+            "unit": "damage", "totalGiven": self.total_given, "totalTaken": self.total_taken,
+            "givenTakenError": self.total_given - self.total_taken,
+            "rdpsDamageError": allocated - raw,
+        });
+        record["coverage"] = json!({
+            "encounterSchools": self.encounter_schools, "hits": self.hits,
+            "transportGaps": transport_gaps, "deferredHits": self.deferred_hits,
+            "reconstructedGapSeconds": self.reconstructed_gap_seconds,
+            "reconstructedGain": self.reconstructed_gain, "gapSeconds": self.gap_seconds,
+            "fullAttribution": false,
+        });
+        Ok(record)
+    }
 }
 
 pub struct SimpleRdpsStream {

@@ -57,18 +57,35 @@ pub struct PreparserContext<'a> {
 
 impl<'a> PreparserContext<'a> {
     fn bundle_for_game_data(&self, game_data: Option<&Value>) -> (&'a RdpsRuleBundle, bool) {
-        let sha = game_data
-            .and_then(|g| g.get("manifestSha256"))
-            .and_then(Value::as_str);
-        if let Some(sha) = sha {
-            if self.rdps_v49.game_data_profiles.profiles.contains_key(sha)
-                || self.rdps_v49.policy.policy_sha256 == sha
-            {
+        if let Some(Some(sha)) = manifest_marker(game_data) {
+            if self.rdps_v49.policy.manifest_sha256.as_deref() == Some(sha) {
                 return (self.rdps_v49, true);
             }
         }
         (self.rdps_legacy, false)
     }
+}
+
+// Unversioned archives and an explicit unknown HD have different historical rules.
+fn manifest_marker(game_data: Option<&Value>) -> Option<Option<&str>> {
+    game_data.map(|v| {
+        v.as_object()
+            .filter(|m| m.len() == 1)
+            .and_then(|m| m.get("manifestSha256"))
+            .and_then(Value::as_str)
+            .filter(|s| yysls_config::crypto::is_sha256_hex(s))
+    })
+}
+
+// The original recorder wrote flags as base-10 strings. Never round an ID via f64.
+fn integer_field(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.parse().ok())
+}
+
+fn damage_flags(row: &Value) -> Option<i64> {
+    row.get("damageFlags")
+        .and_then(integer_field)
+        .filter(|f| (0..=9_007_199_254_740_991).contains(f))
 }
 
 fn hit_type(flags: Option<i64>) -> &'static str {
@@ -596,7 +613,12 @@ fn attribution_compatible(bundle: &RdpsRuleBundle, attr: Option<&Value>) -> bool
         return false;
     };
     if bundle.is_current_v49 {
+        let marker = manifest_marker(a.pointer("/source/gameData"))
+            .unwrap_or_else(|| a.get("gameDataManifestSha").and_then(Value::as_str));
         model == bundle.policy.id
+            && a.get("policySha256").and_then(Value::as_str) == Some(&bundle.policy.policy_sha256)
+            && marker.is_some()
+            && marker == bundle.policy.manifest_sha256.as_deref()
     } else {
         model == bundle.policy.id || model.starts_with("rdps-simple")
     }
@@ -688,11 +710,20 @@ fn validate_revision(
     if rev.get("kind").and_then(Value::as_str) != Some("saved-decoded-record-replay") {
         return None;
     }
+    let expected_digest = hex::encode(Sha256::digest(serde_json::to_vec(battle).ok()?));
+    if rev.get("battleObjectSha256")?.as_str()? != expected_digest {
+        return None;
+    }
     let a = rev.get("result")?;
     if !attribution_compatible(bundle, Some(a)) {
         return None;
     }
+    let session_id = a.pointer("/source/sessionId").or_else(|| a.get("sessionId"))?.as_str()?;
     if a.get("status").and_then(Value::as_str) != Some("estimated")
+        || session_id != battle.pointer("/source/sessionId")?.as_str()?
+        || (a.get("source").is_some()
+            && manifest_marker(a.pointer("/source/gameData")) != manifest_marker(battle.pointer("/source/gameData")))
+        || a.get("policySha256")?.as_str()?.is_empty()
         || a.get("encounterAnchor") != battle.get("clock").and_then(|c| c.get("startObservedAt"))
         || a.get("throughObservedAt") != final_stats.get("observedAt")
         || a.get("npcNo") != battle.get("clock").and_then(|c| c.get("npcNo"))
@@ -713,6 +744,18 @@ fn validate_revision(
         .collect();
     if !valid_attribution_snapshot(a, &originals, true, bundle) {
         return None;
+    }
+    let mut previous = parse_ms(a.get("encounterAnchor")?.as_str()?)?;
+    let end = parse_ms(a.get("throughObservedAt")?.as_str()?)?;
+    for row in series {
+        let at = parse_ms(row.get("observedAt")?.as_str()?)?;
+        if at < previous || at > end || row.get("model") != a.get("model")
+            || row.get("policySha256") != a.get("policySha256")
+            || !valid_attribution_snapshot(row, &originals, false, bundle)
+        {
+            return None;
+        }
+        previous = at;
     }
     if series.last().and_then(|x| x.get("observedAt")) != a.get("throughObservedAt") {
         return None;
@@ -1041,14 +1084,11 @@ fn compute_historical_attribution(
             }
         }
 
-        let gd_sha = first_gd
-            .and_then(|g| g.get("manifestSha256"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let gd_sha = manifest_marker(first_gd).map(|h| h.map(str::to_string));
         let mut stream = SimpleRdpsStream::new(
             "replay".to_string(),
             session_id.clone(),
-            Some(gd_sha),
+            gd_sha,
             bundle,
         );
         let mut recorded = RecordedDamageTracker::new(bundle.policy.recorded_damage.clone());
@@ -1160,7 +1200,10 @@ fn compute_historical_attribution(
                                         &personal_engine,
                                     );
                                     if applied.status == "estimated" {
-                                        let v = serde_json::to_value(&applied)?;
+                                        let v = applied.to_record(
+                                            bundle, ctx.baseline, &crate::ledger::now_iso(),
+                                            stream.current.as_ref().map(|f| f.transport_gaps),
+                                        )?;
                                         let pt = json!({
                                             "observedAt": applied.through_observed_at,
                                             "status": applied.status,
@@ -1194,9 +1237,9 @@ fn compute_historical_attribution(
                         let src = row.get("sourceActorHash").and_then(Value::as_str).unwrap_or("");
                         let dst = row.get("targetActorHash").and_then(Value::as_str).unwrap_or("");
                         let amt = row.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
-                        let sk = row.get("rawSkillId").and_then(Value::as_i64);
-                        let cp = row.get("rawCalcpointId").and_then(Value::as_i64);
-                        let flags = row.get("damageFlags").and_then(Value::as_i64);
+                        let sk = row.get("rawSkillId").and_then(integer_field);
+                        let cp = row.get("rawCalcpointId").and_then(integer_field);
+                        let flags = damage_flags(&row);
                         let obs = row.get("observedAt").and_then(Value::as_str).unwrap_or("");
                         let tp = row.get("transportPath").and_then(Value::as_str).unwrap_or("");
                         let sidx = row.get("syncSubIndex").and_then(Value::as_u64).map(|u| u as usize);
@@ -1484,6 +1527,15 @@ where
     } else {
         inspected.loaded
     };
+
+    // Do not combine different game versions under the first selected fight's rules.
+    let version = |b: &LoadedBattle| {
+        manifest_marker(b.battle.pointer("/source/gameData")).map(|s| s.map(str::to_string))
+    };
+    let first_version = version(&chosen[0]);
+    if chosen.iter().skip(1).any(|b| version(b) != first_version) {
+        bail!("所选战斗的游戏数据版本不一致，请按版本分别打包");
+    }
 
     let starts: Vec<f64> = chosen
         .iter()
@@ -1905,14 +1957,14 @@ where
                         return Ok(true);
                     }
                 }
-                let flags = r.get("damageFlags").and_then(Value::as_i64);
+                let flags = damage_flags(&r);
                 let buff_dmg = flags.map(|fl| (fl & 524_288) != 0);
                 let mut item = json!({
                     "t": t,
                     "s": r.get("sourceActorHash").cloned().unwrap_or(Value::Null),
                     "d": r.get("targetActorHash").cloned().unwrap_or(Value::Null),
-                    "a": r.get("rawSkillId").and_then(Value::as_i64).unwrap_or(0),
-                    "cp": r.get("rawCalcpointId").and_then(Value::as_i64),
+                    "a": r.get("rawSkillId").and_then(integer_field),
+                    "cp": r.get("rawCalcpointId").and_then(integer_field),
                     "amt": r.get("amount").cloned().unwrap_or(Value::Null),
                     "hurt": r.get("hurt").cloned().unwrap_or(Value::Null),
                     "ht": hit_type(flags),
@@ -1950,7 +2002,7 @@ where
                             "t": t,
                             "s": r.get("sourceActorHash").cloned().unwrap_or(Value::Null),
                             "d": r.get("targetActorHash").cloned().unwrap_or(Value::Null),
-                            "a": r.get("rawSkillId").and_then(Value::as_i64).unwrap_or(0),
+                            "a": r.get("rawSkillId").and_then(integer_field),
                             "amt": r.get("amount").cloned().unwrap_or(Value::Null),
                         }),
                     )?;
@@ -1964,14 +2016,11 @@ where
             total: 10,
             file: "正在本地计算增益覆盖与活跃区间…".to_string(),
         });
-        let gd_sha = first_gd
-            .and_then(|g| g.get("manifestSha256"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let gd_sha = manifest_marker(first_gd).map(|h| h.map(str::to_string));
         let mut rdps_timeline = SimpleRdpsStream::new(
             "replay".to_string(),
             session_id.clone().unwrap_or_default(),
-            Some(gd_sha),
+            gd_sha,
             bundle,
         );
         let mut activity_tracker = ActivityTracker::new(ctx.activity_lead_ins);
@@ -2058,7 +2107,7 @@ where
                     json!({
                         "actor": p.actor,
                         "ruleId": p.rule_id,
-                        "skillId": p.skill_id,
+                        "skillId": p.skill_id.parse::<i64>().ok(),
                         "hitSkillIds": p.hit_skill_ids,
                         "start": p.start - t0,
                         "end": p.end - t0,
@@ -2128,16 +2177,15 @@ where
                 }
                 let t = rel_t(r.get("observedAt").and_then(Value::as_str));
                 if let Some(fi) = find_fight_idx(&fights, t, 0.0) {
-                    spill.push(
-                        fights[fi].id,
-                        "qi",
-                        &json!({
-                            "t": t,
-                            "d": r.get("targetActorHash").cloned().unwrap_or(Value::Null),
-                            "qi": r.get("currentQi").cloned().unwrap_or(Value::Null),
-                            "weak": r.get("weak").and_then(Value::as_bool).unwrap_or(false),
-                        }),
-                    )?;
+                    let mut item = json!({
+                        "t": t,
+                        "d": r.get("targetActorHash"),
+                        "weak": r.get("weak").and_then(Value::as_bool).unwrap_or(false),
+                    });
+                    if let Some(qi) = r.get("currentQi") {
+                        item["qi"] = qi.clone();
+                    }
+                    spill.push(fights[fi].id, "qi", &item)?;
                 }
                 Ok(true)
             })?;
@@ -2364,4 +2412,41 @@ where
 {
     let mut reader = SourceReader::open(source, recover_tail, ctx.limits.clone())?;
     build_parsed_package_from_reader(&mut reader, destination, selected_paths, ctx, on_progress)
+}
+
+#[cfg(test)]
+mod replay_contract_tests {
+    use super::*;
+
+    #[test]
+    fn saved_decimal_and_numeric_flags_have_identical_hit_types() {
+        for (n, expected) in [(0, "normal"), (1, "abrasion"), (2, "bash"),
+                              (4, "crit"), (8, "critHeal"), (16, "evade"), (32, "unknown")] {
+            for bit in [0, 524_288] {
+                let bits = (n << 24) + bit;
+                for input in [json!(bits.to_string()), json!(bits)] {
+                    let flags = damage_flags(&json!({"damageFlags": input}));
+                    assert_eq!(hit_type(flags), expected);
+                    assert_eq!(flags.map(|f| f & 524_288 != 0), Some(bit != 0));
+                }
+            }
+        }
+        for bad in [json!(null), json!(-1), json!(""), json!("1.2"), json!(true),
+                    json!("9007199254740992"), json!("not recorded")] {
+            assert_eq!(damage_flags(&json!({"damageFlags": bad})), None);
+        }
+        assert_eq!(integer_field(&json!("233000040104")), Some(233000040104));
+        assert_eq!(integer_field(&json!("9007199254740993")), Some(9007199254740993));
+    }
+
+    #[test]
+    fn legacy_and_unidentified_game_data_remain_distinct() {
+        assert_eq!(manifest_marker(None), None);
+        for val in [json!(null), json!({}), json!({"manifestSha256": "short"}),
+                    json!({"manifestSha256": "a".repeat(64), "extra": true})] {
+            assert_eq!(manifest_marker(Some(&val)), Some(None));
+        }
+        let h = "d".repeat(64);
+        assert_eq!(manifest_marker(Some(&json!({"manifestSha256": h}))), Some(Some(h.as_str())));
+    }
 }

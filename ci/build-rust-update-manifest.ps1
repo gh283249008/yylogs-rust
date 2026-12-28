@@ -27,6 +27,10 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path -LiteralPath $ProductDir).Path
+& (Join-Path $PSScriptRoot 'assert-standard.ps1') -Root $root -Product
+if ($Version -notmatch '^\d+\.\d+\.\d+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$') {
+    throw 'Expected a semantic version or a named local build'
+}
 if (-not $OutDir) {
     $OutDir = Join-Path (Split-Path -Parent $root) "rust-update-$Version"
 }
@@ -35,7 +39,7 @@ if (-not $Title) {
 }
 
 $blobsDir = Join-Path $OutDir 'blobs'
-if (Test-Path -LiteralPath $OutDir) { Remove-Item -Recurse -Force -LiteralPath $OutDir }
+if (Test-Path -LiteralPath $OutDir) { throw 'Select a fresh update output directory.' }
 New-Item -ItemType Directory -Force -Path $blobsDir | Out-Null
 
 $allowedTop = @('燕云 Logs.exe', 'yylogs上传器.exe', 'VERSION.txt', 'build-manifest.json')

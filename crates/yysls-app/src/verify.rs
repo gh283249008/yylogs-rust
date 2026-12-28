@@ -577,27 +577,38 @@ pub fn run_verify_statistics_oracle(json_path: &Path) -> Result<()> {
 pub fn verify_all_schema_dictionaries() -> Result<Value> {
     let resources_root = resolve_resources_root();
     let bundle = AppConfigBundle::load(&resources_root)?;
+    let catalog = &bundle.schema_profiles;
     let mut loaded = Vec::new();
-    for (id, prof) in &bundle.schema_profiles.profiles {
-        let dict = bundle.schema_profiles.load_dictionary(
-            &resources_root,
-            None,
-            None,
-            None,
-        )?;
-        let bytes = fs::read(resources_root.join(&prof.file))?;
-        let sha = yysls_config::crypto::sha256_hex(&bytes);
-        assert_eq!(sha, prof.sha256, "schema profile {id} sha256 mismatch");
-        loaded.push(json!({
-            "id": id,
-            "count": prof.count,
-            "sha256": sha,
-            "defaultLoadedCount": dict.count,
+    let mut bindings = Vec::new();
+    bindings.push((None, None, &catalog.legacy_replay_profile_id));
+    for (client, id) in &catalog.by_client_sha256 {
+        bindings.push((Some(client.as_str()), None, id));
+    }
+    for (hd, clients) in &catalog.by_game_data_sha256 {
+        for (client, id) in clients {
+            bindings.push((Some(client.as_str()), Some(hd.as_str()), id));
+        }
+    }
+    let mut verified = std::collections::BTreeMap::new();
+    for (client, hd, id) in &bindings {
+        let profile = catalog.profiles.get(*id)
+            .ok_or_else(|| anyhow::anyhow!("unknown configured profile {id}"))?;
+        let dict = catalog.load_dictionary(&resources_root, *client, *hd, None)?;
+        anyhow::ensure!(&dict.id == *id && dict.count == profile.count && dict.sha256 == profile.sha256,
+            "schema binding mismatch for {id}");
+        // The legacy preset has a deliberately sparse table.
+        anyhow::ensure!(!dict.by_index.is_empty(), "empty dictionary {id}");
+        verified.insert(id.as_str(), json!({
+            "id": id, "count": profile.count, "sha256": dict.sha256,
+            "loadedCount": dict.count, "indexedRows": dict.by_index.len(),
         }));
     }
+    anyhow::ensure!(verified.len() == catalog.profiles.len(), "unreachable schema profiles");
+    loaded.extend(verified.into_values());
     Ok(json!({
         "passed": true,
         "profileCount": loaded.len(),
+        "bindingsChecked": bindings.len(),
         "baselinePhysical": bundle.baseline.profile.physical_penetration,
         "baselineAttribute": bundle.baseline.profile.attribute_penetration,
         "profiles": loaded,

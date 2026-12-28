@@ -91,7 +91,7 @@ mod tests {
                 "rawSkillId": 100,
                 "amount": 50000.0,
                 "hurt": 50000.0,
-                "damageFlags": 0,
+                "damageFlags": "67633152",
                 "sequence": 1,
                 "transportRecordOrdinal": 5,
                 "source": source
@@ -151,6 +151,19 @@ mod tests {
             assert!(pinfo.by_path.contains_key(PARSED_META_FILE));
             assert!(pinfo.by_path.contains_key("parsed/fights/1.jsonl"));
 
+            let mut parsed = crate::yylogs_pkg::SourceReader::open(&parsed_pkg, false, limits.clone()).unwrap();
+            let mut hits = Vec::new();
+            parsed.each_jsonl("parsed/fights/1.jsonl", None, |row| {
+                if row["section"] == "hits" {
+                    hits.extend(row["items"].as_array().unwrap().iter().cloned());
+                }
+                Ok(true)
+            }).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["ht"], "crit");
+            assert_eq!(hits[0]["buffDmg"], true);
+            assert_eq!(hits[0]["amt"], 50000.0);
+
             // Also verify scan_sessions discovers our synthetic session
             let scanned = scan_sessions(&tmp, &bundle.schema_profiles);
             assert_eq!(scanned.len(), 1);
@@ -169,6 +182,13 @@ mod tests {
         assert!(is_allowed_update_path("build-manifest.json"));
         assert!(is_allowed_update_path("resources/logo.ico"));
         assert!(is_allowed_update_path("resources/config/rdps-simple-v1.json"));
+        let cfg: serde_json::Value = serde_json::from_str(
+            include_str!("../../../ci/rust-update-channel.json")
+        ).unwrap();
+        assert_eq!(cfg["channel"], crate::updater::ALLOWED_RUST_CHANNEL);
+        assert!(!is_allowed_update_path("resources/config/commander.json"));
+        assert!(!is_allowed_update_path("resources/config/tide-forecast.json"));
+        assert!(!is_allowed_update_path("resources/config/example-callouts.json"));
         assert!(is_allowed_update_path("resources/config/rust-update-channel.json"));
         assert!(is_allowed_update_path("resources/evidence/p1/encounter-retest/scoped-catalog.json"));
         assert!(is_rust_binary_path("燕云 Logs.exe"));

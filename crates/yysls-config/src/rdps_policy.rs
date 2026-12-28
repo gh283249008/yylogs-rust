@@ -586,10 +586,15 @@ impl RdpsRuleBundle {
         let dir = resources_root.join("config/rdps-20261225");
         let policy_bytes = std::fs::read(dir.join("rdps-simple-v1.json"))?;
         let policy_sha256 = sha256_hex(&policy_bytes);
-        if policy_sha256 != route.policy_sha256 {
+        if route.schema_version != 1 || policy_sha256 != route.policy_sha256 {
             bail!("rdps_v49_policy_sha256_mismatch");
         }
         let mut policy: RdpsSimplePolicy = serde_json::from_slice(&policy_bytes)?;
+        if policy.id != route.policy_id
+            || policy.manifest_sha256.as_deref() != Some(route.manifest_sha256.as_str())
+        {
+            bail!("rdps_v49_manifest_policy_mismatch");
+        }
         policy.policy_sha256 = policy_sha256;
 
         let pb_bytes = std::fs::read(dir.join("personal-buff-baselines.json"))?;

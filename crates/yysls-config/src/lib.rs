@@ -66,6 +66,9 @@ impl AppConfigBundle {
         let rdps_v49_display: RdpsDisplayConfig = serde_json::from_slice(&std::fs::read(
             resources_root.join("config/rdps-20261225/display.json"),
         )?)?;
+        if rdps_v49_display.manifest_sha256 != rdps_route.manifest_sha256 {
+            anyhow::bail!("rdps_v49_display_manifest_mismatch");
+        }
         let scoped_catalog = ScopedCatalog::load(
             &resources_root.join("evidence/p1/encounter-retest/scoped-catalog.json"),
         )?;

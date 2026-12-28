@@ -21,6 +21,10 @@ if (-not $Version) {
 if (-not $BinaryPath) {
     $BinaryPath = Join-Path $Workspace 'target\release\yysls-logs.exe'
 }
+& (Join-Path $PSScriptRoot 'assert-standard.ps1') -Root $Workspace
+if ($Version -notmatch '^\d+\.\d+\.\d+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$') {
+    throw 'Invalid version or release label'
+}
 
 if (-not (Test-Path -LiteralPath $BinaryPath)) {
     throw "Release binary not found: $BinaryPath"
@@ -30,8 +34,9 @@ $outDir = Join-Path $Workspace 'dist'
 $stage  = Join-Path $outDir "YyslsLogs-$Version-win-x64"
 $uiDir  = Join-Path $outDir 'ui-previews'
 
-if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
-if (Test-Path -LiteralPath $uiDir) { Remove-Item -Recurse -Force -LiteralPath $uiDir }
+if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $uiDir)) {
+    throw 'Select a clean build directory to avoid replacing a prior package.'
+}
 New-Item -ItemType Directory -Force -Path $stage, $uiDir | Out-Null
 
 $collectorExe = Join-Path $stage '燕云 Logs.exe'
@@ -70,6 +75,7 @@ $manifest = [ordered]@{
     files           = $rows
 }
 $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $stage 'build-manifest.json') -Encoding UTF8
+& (Join-Path $PSScriptRoot 'assert-standard.ps1') -Root $stage -Product
 
 function Invoke-GuiVerify {
     param(
@@ -136,7 +142,7 @@ foreach ($png in $expectedPngs) {
 # Pack portable ZIP and SHA-256 checksum
 $zipName = "YyslsLogs-$Version-win-x64.zip"
 $zipPath = Join-Path $outDir $zipName
-if (Test-Path -LiteralPath $zipPath) { Remove-Item -Force -LiteralPath $zipPath }
+if (Test-Path -LiteralPath $zipPath) { throw 'ZIP already exists' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory(
     $stage,

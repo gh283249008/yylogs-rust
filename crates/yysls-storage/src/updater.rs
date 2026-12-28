@@ -151,7 +151,13 @@ pub fn is_allowed_update_path(rel_path: &str) -> bool {
         return false;
     }
     let parts: Vec<&str> = rel_path.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+    if parts.iter().any(|p| {
+        let lower = p.to_ascii_lowercase();
+        p.is_empty() || *p == "." || *p == ".." || p.contains(':')
+            || p.ends_with([' ', '.']) || lower.contains(".private.")
+            || lower == "commander" || lower.starts_with("commander.")
+            || lower.ends_with("-callouts.json") || lower == "tide-forecast.json"
+    }) {
         return false;
     }
     let base = parts[parts.len() - 1];
