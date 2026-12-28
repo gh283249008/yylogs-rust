@@ -158,14 +158,14 @@ pub(crate) fn confirmed_exclusions(
     policy: &RecordedPendingMembershipPolicy,
     engine: &PersonalBuffEngine,
 ) -> Option<Membership> {
-    if !policy.enabled || snapshot.status != "estimated" || pull.transport_gaps != 0
+    let end = pull.end_ms?;
+    if settlements.is_empty() || !policy.enabled || snapshot.status != "estimated" || pull.transport_gaps != 0
         || pull.history_incomplete || pull.overflow || pull.hits.len() > policy.max_hits
         || snapshot.encounter_anchor.as_deref() != Some(&pull.start_observed_at)
         || !pull.hits.iter().any(|h| h.timestamp_ms < pull.start_ms)
     {
         return None;
     }
-    let end = pull.end_ms?;
     let counters = pull.counters.as_ref()?;
     let last = safe(counters.transport_record_ordinal)?;
     let cutoff = parse_rfc3339_ms(&counters.observed_at)?;

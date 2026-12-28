@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -137,9 +137,80 @@ pub enum CollectorUiEvent {
         capture_active: bool,
     },
     MainView(Option<OverlayEncounterView>),
+    Settled(String),
     BuffSnapshot(BuffMonitorSnapshot),
     BossHpSnapshot(BossHpSnapshot),
     SubjectsUpdated(Vec<(String, String)>),
+}
+
+const MAIN: u8 = 1;
+const BOSS: u8 = 2;
+const BUFF: u8 = 4;
+const ALL: u8 = MAIN | BOSS | BUFF;
+
+/// One notification per pending batch, including status and background work.
+/// The channel retains the events; the callback only wakes the window thread.
+pub struct CollectorDisplay {
+    tx: Sender<CollectorUiEvent>,
+    visible: AtomicU8,
+    queued: AtomicBool,
+    post: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl CollectorDisplay {
+    pub fn new(tx: Sender<CollectorUiEvent>, post: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self { tx, visible: AtomicU8::new(0), queued: AtomicBool::new(false), post: Box::new(post) }
+    }
+
+    pub fn set_visible(&self, main: bool, boss: bool, buff: bool) {
+        let bits = u8::from(main) * MAIN | u8::from(boss) * BOSS | u8::from(buff) * BUFF;
+        self.visible.store(bits, Ordering::Release);
+    }
+
+    pub fn notify(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel) && !(self.post)() {
+            self.queued.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn begin_read(&self) {
+        // Clear before draining, so a concurrent publication always has a wake.
+        self.queued.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct OverlaySchedule {
+    visible: u8,
+    changed: u8,
+    timed: u8,
+    names_changed: bool,
+    last_settled: Option<String>,
+    last_prune: Option<std::time::Instant>,
+}
+
+impl OverlaySchedule {
+    /// A newly visible window always receives the current state. A hidden
+    /// boss window may still supply the target for a visible debuff window.
+    fn take_due(&mut self, visible: u8) -> u8 {
+        let changed = std::mem::take(&mut self.changed);
+        let shown = visible & !self.visible;
+        self.visible = visible;
+        self.timed &= visible;
+        let mut due = (changed | self.timed | shown) & visible;
+        if visible & BUFF != 0 && (changed & BOSS != 0 || shown & BUFF != 0) {
+            due |= BOSS | BUFF;
+        }
+        due
+    }
+
+    fn time_dependent(&mut self, window: u8, active: bool) {
+        if active {
+            self.timed |= window;
+        } else {
+            self.timed &= !window;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +321,7 @@ pub struct LivePipelineState {
     pub last_estimate: Option<AttributionEstimateSnapshot>,
     pub last_npc_no: Option<i64>,
     pub active_clock: Option<EncounterClock>,
+    overlays: OverlaySchedule,
 }
 
 impl LivePipelineState {
@@ -329,10 +401,12 @@ impl LivePipelineState {
             last_estimate: None,
             last_npc_no: None,
             active_clock: None,
+            overlays: OverlaySchedule { names_changed: true, ..Default::default() },
         })
     }
 
     pub fn handle_transport_gap(&mut self) {
+        self.overlays.changed |= ALL;
         let reset = self.decoder.transport_gap();
         self.rdps.mark_gap();
         self.recorded.reset();
@@ -459,35 +533,46 @@ impl LivePipelineState {
         }
     }
 
+    fn update_identity(&mut self, row: yysls_proto::msgpack_dec::IdentityRow) -> bool {
+        if row.id_hash.is_empty() || row.name.trim().is_empty() {
+            return false;
+        }
+        let renamed = self.identities.get(&row.id_hash) != Some(&row.name);
+        if renamed {
+            self.overlays.names_changed = true;
+            self.overlays.changed |= MAIN;
+            self.identities.insert(row.id_hash.clone(), row.name);
+        }
+        let new_source = !row.name_source.is_empty()
+            && self.identity_sources.get(&row.id_hash) != Some(&row.name_source);
+        if new_source {
+            self.identity_sources.insert(row.id_hash, row.name_source);
+        }
+        renamed || new_source
+    }
+
     fn consume_decoded(&mut self, out: DecodedRpcOutput, observed_at: &str, ord: u64) -> Result<bool> {
         let mut changed = false;
 
         // 1. Identities
-        for row in &out.identity_rows {
-            if !row.id_hash.is_empty() && !row.name.trim().is_empty() {
-                self.identities
-                    .insert(row.id_hash.clone(), row.name.clone());
-                if !row.name_source.is_empty() {
-                    self.identity_sources
-                        .insert(row.id_hash.clone(), row.name_source.clone());
-                }
-                changed = true;
-            }
+        for row in out.identity_rows {
+            changed |= self.update_identity(row);
         }
         for w in &out.identity_wrappers {
             if w.method_index == MATCH_ROSTER_METHOD {
                 if let Ok(rows) = names_from_match_wrapper(&w.data, w.method_index) {
-                    for r in rows {
-                        if !r.id_hash.is_empty() && !r.name.trim().is_empty() {
-                            self.identities.insert(r.id_hash.clone(), r.name);
-                            if !r.name_source.is_empty() {
-                                self.identity_sources.insert(r.id_hash, r.name_source);
-                            }
-                            changed = true;
-                        }
+                    for row in rows {
+                        changed |= self.update_identity(row);
                     }
                 }
             }
+        }
+
+        if !out.attribute_events.is_empty() {
+            self.overlays.changed |= BOSS;
+        }
+        if !out.monitor_events.is_empty() {
+            self.overlays.changed |= BOSS | BUFF;
         }
 
         // 2. Encounter events
@@ -502,6 +587,10 @@ impl LivePipelineState {
                 );
             }
             let kind = ev_full.get("kind").and_then(Value::as_str).unwrap_or("");
+            self.overlays.changed |= BOSS;
+            if matches!(kind, "boss-battle-state" | "encounter-identity") {
+                self.overlays.changed |= MAIN;
+            }
             self.observe_clock(&ev_full, observed_at);
             self.rdps.observe_encounter(&ev_full);
             self.boss_hp_feed
@@ -535,8 +624,9 @@ impl LivePipelineState {
         }
 
         // 4. Buff & monitor events
-        let obs_ms = yysls_domain::attribution_stream::parse_rfc3339_ms(observed_at)
-            .unwrap_or_else(now_ms);
+        let obs_ms = if out.monitor_events.is_empty() { 0.0 } else {
+            parse_rfc3339_ms(observed_at).unwrap_or_else(now_ms)
+        };
         let active_bundle = self.bundle.bundle_for_game_data(self.game_data_sha.as_deref());
         for ev in out.buff_events {
             let mut ev_full = ev;
@@ -594,6 +684,7 @@ impl LivePipelineState {
                 let sk = json_to_i64(&hit.raw_skill_id);
                 let cp = json_to_i64(&hit.raw_calcpoint_id);
                 let flags = hit.damage_flags.parse::<i64>().ok();
+                let before = self.schools.primary_for(&hit.source_actor_hash).map(|s| s.id);
                 self.schools.observe_hit(
                     &hit.source_actor_hash,
                     tgt,
@@ -605,6 +696,11 @@ impl LivePipelineState {
                     Some(&self.bundle.rdps_v49_display),
                     &self.bundle.overlay_schools,
                 );
+                // Per-hit numbers are not yet authoritative counters. Only a
+                // changed primary school affects the meter between snapshots.
+                if before != self.schools.primary_for(&hit.source_actor_hash).map(|s| s.id) {
+                    self.overlays.changed |= MAIN;
+                }
                 let previous_hits = self.rdps.current.as_ref().map_or(0, |c| c.hits.len());
                 let admitted = self.rdps.observe_damage(
                     &hit.source_actor_hash,
@@ -739,10 +835,16 @@ impl LivePipelineState {
             cur.encounter_clock.as_ref().zip(clock.as_ref()).is_some_and(|(a,b)| a.matches(b))
                 && actors.iter().any(|a| cur.actors.get(&a.id_hash).is_some_and(|old| a.damage < old.damage))
         });
+        let had_current = self.model.current.is_some();
         let accepted = !regresses && self.model.ingest_statistic(
             &self.session_id, &self.mode, observed_at, stat.npc_no, stat.time_cost_seconds,
             &actors, &self.identities, clock.as_ref(), self.game_data_sha.as_deref(),
         );
+        // A zero row may archive a pull once. Further idle heartbeats do not
+        // change the retained view and still follow the normal recording path.
+        if accepted || (had_current && self.model.current.is_none()) {
+            self.overlays.changed |= MAIN | BOSS;
+        }
         let source_obj = self.event_source();
         let clock_val = clock.as_ref().filter(|_| accepted).map(|c| Self::clock_record(c, &source_obj));
         let mut snap_val = json!({
@@ -782,6 +884,7 @@ impl LivePipelineState {
                 ledger.record(|l| l.statistics_writer.write_value(&snap_val));
             }
             if !positive && self.active_clock.as_ref().is_some_and(|clk| clk.npc_no.is_some()) {
+                self.overlays.changed |= BOSS;
                 self.active_clock = None;
                 self.last_npc_no = None;
                 self.rdps.current = None;
@@ -813,12 +916,15 @@ impl LivePipelineState {
             if gaps.is_some_and(|n| n > 0) {
                 snap_val["health"]["recoveredGaps"] = json!(gaps);
             }
-            if estimate.get("throughObservedAt") == snap_val.get("observedAt")
+            let estimate_ref = if estimate.get("throughObservedAt") == snap_val.get("observedAt")
                 && estimate.get("npcNo") == snap_val.get("npcNo")
                 && estimate.get("encounterAnchor") == snap_val.pointer("/encounterClock/startObservedAt")
             {
-                snap_val["attributionEstimate"] = estimate.clone();
-            }
+                snap_val["attributionEstimate"] = estimate;
+                &snap_val["attributionEstimate"]
+            } else {
+                &estimate
+            };
             let id_arr: Vec<Value> = self
                 .identities
                 .iter()
@@ -832,7 +938,7 @@ impl LivePipelineState {
                     row
                 })
                 .collect();
-            ledger.record_snapshot(&snap_val, &estimate, &id_arr);
+            ledger.record_snapshot(&snap_val, estimate_ref, &id_arr);
             if self.active_clock.is_some() {
                 let school_map = self.schools.export_primary_map();
                 if !school_map.is_empty() {
@@ -915,6 +1021,65 @@ impl LivePipelineState {
 
     pub fn poll_buffs(&mut self, disconnected: bool) -> BuffMonitorSnapshot {
         self.buff_feed.poll(disconnected, now_ms())
+    }
+
+    fn publish_overlays(&mut self, display: &CollectorDisplay) {
+        let tx = &display.tx;
+        let visible = display.visible.load(Ordering::Acquire);
+        let changed = self.overlays.changed;
+        let due = self.overlays.take_due(visible);
+        if due & MAIN != 0 {
+            // Match the live clock extrapolation in CombatModel::build_overlay_view.
+            // A settled or authoritative clock needs no intervening frames.
+            let ticking = self.model.current.as_ref().is_some_and(|fight| {
+                fight.mode == "live" && !fight.ended() && fight.authoritative_seconds.is_none()
+                    && (fight.encounter_clock.is_some() || fight.estimated_start_at.is_some())
+                    && parse_rfc3339_ms(&fight.last_observed_at)
+                        .is_some_and(|at| now_ms() <= at + 3500.0)
+            });
+            self.overlays.time_dependent(MAIN, ticking);
+            let _ = tx.send(CollectorUiEvent::MainView(self.current_main_view(true)));
+        } else if changed & MAIN != 0 && visible & MAIN == 0 {
+            // Tray history must refresh even if the player hid the meter.
+            if let Some(done) = self.model.current.as_ref().filter(|fight| fight.ended()) {
+                if self.overlays.last_settled.as_ref() != Some(&done.id) {
+                    self.overlays.last_settled = Some(done.id.clone());
+                    let _ = tx.send(CollectorUiEvent::Settled(done.id.clone()));
+                }
+            }
+        }
+        if due & BOSS != 0 {
+            let boss = self.poll_boss_hp(false);
+            if due & BUFF != 0 {
+                self.sync_boss_to_buff_feed(&boss);
+            }
+            if visible & BOSS != 0 {
+                self.overlays.time_dependent(BOSS,
+                    boss.qi.as_ref().is_some_and(|qi| qi.remaining_tenths.is_some()));
+                let _ = tx.send(CollectorUiEvent::BossHpSnapshot(boss));
+            }
+        }
+        if due & BUFF != 0 {
+            let buffs = self.poll_buffs(false);
+            self.overlays.time_dependent(BUFF,
+                buffs.buffs.iter().any(|item| item.remaining_seconds.is_some()));
+            let _ = tx.send(CollectorUiEvent::BuffSnapshot(buffs));
+        } else if changed & BUFF != 0 && self.overlays.last_prune
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            // poll() owns expiry cleanup. Only prune when new events arrive.
+            self.overlays.last_prune = Some(std::time::Instant::now());
+            self.poll_buffs(false);
+        }
+        if visible & BUFF != 0 && std::mem::take(&mut self.overlays.names_changed) {
+            let mut subs: Vec<_> = self.identities.iter()
+                .map(|(k, v)| (k.clone(), v.clone())).collect();
+            subs.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+            let _ = tx.send(CollectorUiEvent::SubjectsUpdated(subs));
+        }
+        if !tx.is_empty() {
+            display.notify();
+        }
     }
 
     pub fn poll_boss_hp(&mut self, disconnected: bool) -> BossHpSnapshot {
@@ -1014,13 +1179,14 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
 /// via continuous Npcap buffering + live RC4 memory snapshot + unique midstream Protobuf2 alignment.
 pub fn run_live_capture_service(
     stop: Arc<AtomicBool>,
-    tx: Sender<CollectorUiEvent>,
+    display: Arc<CollectorDisplay>,
     bundle: Arc<AppConfigBundle>,
     resources_root: PathBuf,
     data_root: PathBuf,
     selection: Arc<std::sync::Mutex<Vec<MonitorSelectionItem>>>,
     manual_subject: Arc<std::sync::Mutex<Option<String>>>,
 ) {
+    let tx = &display.tx;
     let launch_id = format!("rust-{}-{}", std::process::id(), now_ms() as u64);
     let send_status = |status: &str, message: &str, detail: &str, active: bool| {
         let _ = tx.send(CollectorUiEvent::Status {
@@ -1029,6 +1195,7 @@ pub fn run_live_capture_service(
             detail: detail.to_string(),
             capture_active: active,
         });
+        display.notify();
         let now_str = now_iso();
         let svc = ServiceStatus {
             at: now_str.clone(),
@@ -1782,6 +1949,7 @@ pub fn run_live_capture_service(
             detail: format!("已对齐会话 · 被动单连接采集 ({})", proto),
             capture_active: true,
         });
+        display.notify();
 
         // 4. Seamless Zero-Loss Handoff: replay buffered init packets then drain SAME live Npcap channel!
         let mut blocks = BlockStream::new();
@@ -1918,7 +2086,6 @@ pub fn run_live_capture_service(
         let mut last_bind_check = std::time::Instant::now();
         let mut last_diag_tick = std::time::Instant::now();
 
-        let mut sent_subjects = HashMap::new();
         let mut drained = false;
         let mut draining = false;
         loop {
@@ -2090,7 +2257,11 @@ pub fn run_live_capture_service(
 
             // Dynamically apply Buff monitor selection & manual subject updates without restarting capture!
             // Do not accumulate full frame copies while a modal window stalls the consumer.
-            if tx.len() < 8 && last_ui_tick.elapsed() >= Duration::from_millis(120) {
+            if last_ui_tick.elapsed() >= Duration::from_millis(120) && tx.len() >= 8 {
+                last_ui_tick = std::time::Instant::now();
+                // Keep bounded backpressure even if PostMessage previously failed.
+                display.notify();
+            } else if last_ui_tick.elapsed() >= Duration::from_millis(120) {
                 last_ui_tick = std::time::Instant::now();
                 if let Ok(guard) = selection.try_lock() {
                     if *guard != last_sel_snapshot {
@@ -2103,6 +2274,7 @@ pub fn run_live_capture_service(
                             pipe.is_current_v49,
                         ) {
                             pipe.buff_feed.set_definitions(defs, pipe.is_current_v49);
+                            pipe.overlays.changed |= BUFF;
                         }
                     }
                 }
@@ -2111,25 +2283,10 @@ pub fn run_live_capture_service(
                         last_subject_snapshot = guard.clone();
                         pipe.buff_feed
                             .set_manual_subject(last_subject_snapshot.clone());
+                        pipe.overlays.changed |= BUFF;
                     }
                 }
-                let view = pipe.current_main_view(true);
-                let boss_snap = pipe.poll_boss_hp(false);
-                pipe.sync_boss_to_buff_feed(&boss_snap);
-                let buff_snap = pipe.poll_buffs(false);
-                let _ = tx.send(CollectorUiEvent::MainView(view));
-                let _ = tx.send(CollectorUiEvent::BossHpSnapshot(boss_snap));
-                let _ = tx.send(CollectorUiEvent::BuffSnapshot(buff_snap));
-                if sent_subjects != pipe.identities {
-                    sent_subjects.clone_from(&pipe.identities);
-                    let mut subs: Vec<(String, String)> = pipe
-                        .identities
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    subs.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-                    let _ = tx.send(CollectorUiEvent::SubjectsUpdated(subs));
-                }
+                pipe.publish_overlays(&display);
             }
 
             // Passive OS diagnostic snapshot every 5s (zero network probing, purely local counters)
@@ -2172,6 +2329,7 @@ pub fn run_live_capture_service(
         let _ = tx.send(CollectorUiEvent::BuffSnapshot(pipe.poll_buffs(true)));
         let _ = tx.send(CollectorUiEvent::SubjectsUpdated(Vec::new()));
         let _ = tx.send(CollectorUiEvent::MainView(pipe.current_main_view(false)));
+        display.notify();
 
         for (k, v) in &pipe.identities {
             let src = pipe
@@ -2300,6 +2458,92 @@ pub fn replay_saved_tsv_with_rc4(
     Ok(pipe)
 }
 
+/// Offline producer work only. Never starts capture or creates a visible window.
+pub fn verify_overlay_load() -> Result<()> {
+    use std::time::Instant;
+    let root = resolve_resources_root();
+    let cfg = Arc::new(AppConfigBundle::load(&root)?);
+    let mut pipe = LivePipelineState::new(
+        cfg, &root, "synthetic".into(), "replay".into(), None, None, None, &[], None,
+    )?;
+    let mut frame = DecodedRpcOutput::default();
+    frame.encounter_events.push(json!({
+        "kind":"boss-battle-state", "spaceHash":"test", "initial":false,
+        "previousActive":false, "stateChanged":true, "active":true
+    }));
+    pipe.consume_decoded(frame, "2026-01-01T00:00:01Z", 1)?;
+    let stat = CumulativeStatistic {
+        npc_no: 42, stat_type: 1, time_cost_seconds: 0.0,
+        actors: (0..10).map(|i| {
+            let id_hash = format!("member-{i}");
+            pipe.identities.insert(id_hash.clone(), format!("角色 {i}"));
+            yysls_proto::msgpack_dec::StatisticActor {
+                id_hash, damage: 100.0 + f64::from(i), heal: 0.0, absorb_dmg: 0.0,
+            }
+        }).collect(),
+    };
+    anyhow::ensure!(pipe.consume_statistic(&stat, "2026-01-01T00:00:03Z", 2)?, "fixture counters");
+    let mut frame = DecodedRpcOutput::default();
+    frame.encounter_events.push(json!({
+        "kind":"boss-battle-state", "spaceHash":"test", "initial":false,
+        "previousActive":true, "stateChanged":true, "active":false
+    }));
+    pipe.consume_decoded(frame, "2026-01-01T00:00:06Z", 3)?;
+    let expected = pipe.current_main_view(true);
+    anyhow::ensure!(expected.as_ref().is_some_and(|v| !v.active && v.total_damage == 1045.0));
+    let (send, receive) = crossbeam_channel::unbounded();
+    let display = CollectorDisplay::new(send, || true);
+    display.set_visible(true, true, true);
+    pipe.publish_overlays(&display);
+    display.begin_read();
+    receive.try_iter().for_each(drop);
+
+    const TICKS: usize = 2500;
+    let names = pipe.identities.clone();
+    let start = Instant::now();
+    let mut prior = 0;
+    for _ in 0..TICKS {
+        // Reproduce the previous unconditional three-snapshot producer
+        // on the same state. No UI, disk or network time is included.
+        let view = pipe.current_main_view(true);
+        let boss = pipe.poll_boss_hp(false);
+        pipe.sync_boss_to_buff_feed(&boss);
+        let buffs = pipe.poll_buffs(false);
+        display.tx.send(CollectorUiEvent::MainView(view))?;
+        display.tx.send(CollectorUiEvent::BossHpSnapshot(boss))?;
+        display.tx.send(CollectorUiEvent::BuffSnapshot(buffs))?;
+        std::hint::black_box(&names != &pipe.identities);
+        prior += receive.try_iter().count();
+    }
+    let old_us = start.elapsed().as_micros();
+    let start = Instant::now();
+    let mut published = 0;
+    for _ in 0..TICKS {
+        pipe.publish_overlays(&display);
+        published += receive.try_iter().count();
+    }
+    let new_us = start.elapsed().as_micros();
+    display.set_visible(false, false, false);
+    pipe.publish_overlays(&display);
+    let mut hidden_frames = 0;
+    for _ in 0..TICKS {
+        pipe.overlays.changed |= ALL;
+        pipe.publish_overlays(&display);
+        hidden_frames += receive.try_iter().filter(|e| !matches!(e, CollectorUiEvent::Settled(_))).count();
+    }
+    display.set_visible(true, true, true);
+    pipe.publish_overlays(&display);
+    let restored = receive.try_iter().any(|e| matches!(e, CollectorUiEvent::MainView(v) if v == expected));
+    anyhow::ensure!(prior == 3 * TICKS && published == 0 && hidden_frames == 0 && restored,
+        "idle overlay delivery or restore changed");
+    println!("{}", json!({
+        "passed":true, "fixture":"synthetic-settled-10", "ticks":TICKS, "priorEvents":prior,
+        "staticEvents":published, "hiddenFrames":hidden_frames, "restored":restored,
+        "priorProducerUs":old_us, "currentProducerUs":new_us
+    }));
+    Ok(())
+}
+
 #[cfg(test)]
 mod pipeline_tests {
     use super::*;
@@ -2329,6 +2573,115 @@ mod pipeline_tests {
                 id_hash:"a".into(), damage, heal: 0.0, absorb_dmg: 0.0,
             }],
         }
+    }
+
+    #[test]
+    fn static_overlays_sleep_and_visible_countdowns_keep_the_live_cadence() {
+        let mut frames = OverlaySchedule::default();
+        assert_eq!(frames.take_due(ALL), ALL);
+        for _ in 0..500 {
+            assert_eq!(frames.take_due(ALL), 0);
+        }
+        frames.time_dependent(MAIN, true);
+        frames.time_dependent(BUFF, true);
+        for _ in 0..30 {
+            assert_eq!(frames.take_due(ALL), MAIN | BUFF);
+        }
+        frames.time_dependent(BUFF, false);
+        assert_eq!(frames.take_due(ALL), MAIN);
+        assert_eq!(frames.take_due(BUFF), 0);
+        frames.changed |= BOSS;
+        assert_eq!(frames.take_due(BUFF), BOSS | BUFF);
+        frames.changed |= ALL;
+        assert_eq!(frames.take_due(0), 0);
+        assert_eq!(frames.take_due(MAIN), MAIN);
+        assert_eq!(frames.take_due(MAIN), 0);
+        assert_eq!(frames.take_due(MAIN | BUFF), BOSS | BUFF);
+    }
+
+    #[test]
+    fn display_coalesces_pending_notifications_and_retries_a_failed_post() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let display = CollectorDisplay::new(tx, move || count.fetch_add(1, Ordering::SeqCst) != 0);
+        for _ in 0..100 {
+            display.notify();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        display.begin_read();
+        display.notify();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn identity_rows_refresh_visible_subjects_only_when_labels_change() {
+        let mut pipe = pipeline();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let display = CollectorDisplay::new(tx, || true);
+        display.set_visible(false, false, true);
+        pipe.publish_overlays(&display);
+        rx.try_iter().for_each(drop);
+        display.begin_read();
+        for (i, (label, source, notify)) in [
+            ("甲", "a", true), ("甲", "b", false), ("甲", "b", false), ("乙", "", true),
+        ].into_iter().enumerate() {
+            let mut frame = DecodedRpcOutput::default();
+            frame.identity_rows.push(yysls_proto::msgpack_dec::IdentityRow {
+                id_hash: "x".into(), name: label.into(), name_source: source.into(),
+                identity_evidence: Value::Null,
+            });
+            pipe.consume_decoded(frame, "2026-01-01T00:00:00Z", i as u64 + 1).unwrap();
+            pipe.publish_overlays(&display);
+            assert_eq!(display.queued.load(Ordering::Acquire), notify);
+            display.begin_read();
+            if notify {
+                let CollectorUiEvent::SubjectsUpdated(names) = rx.try_recv().unwrap() else { panic!() };
+                assert_eq!(names, vec![("x".to_owned(), label.to_owned())]);
+            }
+            assert!(rx.is_empty());
+        }
+        assert_eq!(pipe.identity_sources["x"], "b");
+    }
+
+    #[test]
+    fn hidden_fight_keeps_counters_and_settlement_without_publishing_frames() {
+        let mut pipe = pipeline();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let display = CollectorDisplay::new(tx, || true);
+        display.set_visible(false, false, false);
+        state(&mut pipe, false, true, 1);
+        assert!(pipe.consume_statistic(&counters(42, 200.0), "2026-01-01T00:00:03Z", 3).unwrap());
+        pipe.publish_overlays(&display);
+        assert!(rx.is_empty());
+        assert!(!display.queued.load(Ordering::Acquire));
+        state(&mut pipe, false, false, 5);
+        pipe.publish_overlays(&display);
+        display.begin_read();
+        assert!(matches!(rx.try_recv(), Ok(CollectorUiEvent::Settled(_))));
+        assert!(rx.is_empty());
+        display.set_visible(true, false, false);
+        pipe.publish_overlays(&display);
+        display.begin_read();
+        let CollectorUiEvent::MainView(Some(view)) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(view.total_damage, 200.0);
+        assert_eq!(view.duration_seconds, Some(4.0));
+        // A reset can change the retained flag, a following idle row cannot.
+        assert!(!pipe.consume_statistic(&counters(0, 0.0), "2026-01-01T00:00:06Z", 6).unwrap());
+        pipe.publish_overlays(&display);
+        display.begin_read();
+        assert!(matches!(rx.try_recv(), Ok(CollectorUiEvent::MainView(Some(v))) if v.retained));
+        assert!(!pipe.consume_statistic(&counters(0, 0.0), "2026-01-01T00:00:07Z", 7).unwrap());
+        for _ in 0..500 {
+            pipe.publish_overlays(&display);
+        }
+        assert!(rx.is_empty());
+        assert!(!display.queued.load(Ordering::Acquire));
+        display.set_visible(false, false, true);
+        pipe.publish_overlays(&display);
+        assert!(matches!(rx.try_recv(), Ok(CollectorUiEvent::BuffSnapshot(_))));
+        assert!(matches!(rx.try_recv(), Ok(CollectorUiEvent::SubjectsUpdated(_))));
+        assert!(rx.is_empty());
     }
 
     #[test]

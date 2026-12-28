@@ -50,6 +50,26 @@ pub struct AppConfigBundle {
     pub descriptor_hashes: Vec<String>,
 }
 
+impl UpdateChannelConfig {
+    /// Boot only needs the native channel. Decoding the complete catalog first
+    /// would load (and discard) both rule sets before every normal launch.
+    pub fn load_native(resources_root: &std::path::Path) -> Result<Self> {
+        let channel_file = resources_root.join("config/rust-update-channel.json");
+        let update_channel = if channel_file.try_exists()? {
+            UpdateChannelConfig::load(&channel_file)?
+        } else {
+            // The 0.5.12 source tree only has the legacy client channel. Never
+            // use it to update a native installation.
+            serde_json::from_str(include_str!("../../../ci/rust-update-channel.json"))?
+        };
+        anyhow::ensure!(update_channel.schema_version == 1
+            && update_channel.domain.as_deref() == Some("yysls-rust-update-v1")
+            && update_channel.channel.as_deref() == Some("rust-standard"),
+            "invalid native standard update channel");
+        Ok(update_channel)
+    }
+}
+
 impl AppConfigBundle {
     pub fn load(resources_root: &Path) -> Result<Self> {
         let client_build = ClientBuildCatalog::load(&resources_root.join("config/client-build.json"))?;
@@ -85,18 +105,7 @@ impl AppConfigBundle {
             ActivityLeadInsConfig::load(&resources_root.join("config/activity-lead-ins.json"))?;
         let decoder_channel =
             DecoderChannelConfig::load(&resources_root.join("config/decoder-channel.json"))?;
-        let channel_file = resources_root.join("config/rust-update-channel.json");
-        let update_channel = if channel_file.try_exists()? {
-            UpdateChannelConfig::load(&channel_file)?
-        } else {
-            // The 0.5.12 source tree only has the legacy client channel. Never
-            // use it to update a native installation.
-            serde_json::from_str(include_str!("../../../ci/rust-update-channel.json"))?
-        };
-        anyhow::ensure!(update_channel.schema_version == 1
-            && update_channel.domain.as_deref() == Some("yysls-rust-update-v1")
-            && update_channel.channel.as_deref() == Some("rust-standard"),
-            "invalid native standard update channel");
+        let update_channel = UpdateChannelConfig::load_native(resources_root)?;
         let upload_format =
             UploadFormatLimits::load(&resources_root.join("config/upload-format.json"))?;
         let upload_client_path = if resources_root.join("config/upload-client.json").exists() {

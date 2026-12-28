@@ -99,6 +99,10 @@ fn dispatch() -> Result<()> {
         return verify::run_verify_ui(&out_dir);
     }
 
+    if args.get(1).is_some_and(|arg| arg == "--verify-overlay-load") && args.len() == 2 {
+        return collector_engine::verify_overlay_load();
+    }
+
     if args.iter().any(|a| a == "--verify-configs") {
         return verify::run_verify_configs();
     }
@@ -150,7 +154,7 @@ fn dispatch() -> Result<()> {
     let _ = yysls_storage::cleanup_stale_old_binaries(&product_dir);
 
     if std::env::var("YYSLS_BOOT_UPDATED").as_deref() != Ok("1") {
-        if let Ok(bundle) = yysls_config::AppConfigBundle::load(&resources_root) {
+        if let Ok(channel) = yysls_config::UpdateChannelConfig::load_native(&resources_root) {
             let ctx = yysls_storage::InstallContext::resolve(product_dir, data_root.clone());
             let (sibling_alive, _) =
                 yysls_storage::updater::has_active_sibling_or_capture(&ctx, std::process::id());
@@ -158,7 +162,7 @@ fn dispatch() -> Result<()> {
                 if let Ok(Some(applied)) = yysls_storage::apply_verified_stage(
                     &ctx,
                     yysls_config::APP_VERSION,
-                    &bundle.update_channel.public_key,
+                    &channel.public_key,
                 ) {
                     if applied.binaries_updated {
                         if let Ok(exe) = std::env::current_exe() {

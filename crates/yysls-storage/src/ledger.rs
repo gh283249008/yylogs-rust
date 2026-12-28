@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -123,8 +124,100 @@ pub struct BattleArchive {
     pub source: Value,
     pub battles_dir: PathBuf,
     pub current: Option<String>,
-    previous_stat_key: Option<String>,
+    previous_stat_key: Option<Box<RawValue>>,
+    saved_schools: Option<Value>,
     client_build_sha256: Option<String>,
+}
+
+// Only reuse a serialized estimate inside a snapshot when the caller passed
+// that exact field. Older call sites can supply an independent estimate.
+type EncodedEstimate<'a> = (&'a Value, &'a RawValue);
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SnapshotField<'a> {
+    Json(&'a Value),
+    Encoded(&'a RawValue),
+}
+
+fn snapshot_json(
+    snapshot: &Value,
+    estimate: Option<EncodedEstimate<'_>>,
+    replay: bool,
+) -> serde_json::Result<Box<RawValue>> {
+    let embedded = estimate.filter(|(value, _)| {
+        snapshot.get("attributionEstimate").is_some_and(|v| std::ptr::eq(v, *value))
+    });
+    if !replay && embedded.is_none() {
+        return to_raw_value(snapshot);
+    }
+    let Some(object) = snapshot.as_object() else { return to_raw_value(snapshot) };
+    let (mut source, mut health);
+    let mut fields: BTreeMap<_, _> = object.iter()
+        .map(|(k, v)| (k.as_str(), SnapshotField::Json(v)))
+        .collect();
+    if let Some((_, encoded)) = embedded {
+        fields.insert("attributionEstimate", SnapshotField::Encoded(encoded));
+    }
+    if replay {
+        // Preserve unknown fields, including any fields inside source and health.
+        source = object.get("source").cloned().unwrap_or_else(|| json!({}));
+        if let Some(src) = source.as_object_mut() {
+            src.insert("mode".into(), json!("replay"));
+        }
+        health = object.get("health").cloned().unwrap_or_else(|| json!({}));
+        if let Some(h) = health.as_object_mut() {
+            h.insert("status".into(), json!("recorded"));
+            h.insert("session".into(), json!("recorded"));
+        }
+        fields.insert("source", SnapshotField::Json(&source));
+        fields.insert("health", SnapshotField::Json(&health));
+    }
+    to_raw_value(&fields)
+}
+
+// Keep the compact JSON field order produced by serde_json::Value. Passing
+// RawValue directly to the writer avoids rebuilding nested object trees.
+#[derive(Serialize)]
+struct Identities<'a> {
+    names: &'a RawValue,
+    source: &'a Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BattleStatistics<'a> {
+    actors: &'a Value,
+    npc_no: &'a Value,
+    observed_at: &'a Value,
+    sequence: &'a Value,
+    time_cost_seconds: &'a Value,
+}
+
+#[derive(Serialize)]
+struct BattleSnapshot<'a> {
+    attribution: Option<&'a RawValue>,
+    statistics: &'a RawValue,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BattleRecord<'a> {
+    attribution: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_build_sha256: Option<&'a str>,
+    clock: &'a Value,
+    health: &'a Value,
+    id: &'a str,
+    identities: &'a RawValue,
+    raw_files: &'a [&'a str],
+    raw_session_directory: &'a str,
+    schema_version: u32,
+    scope: &'a str,
+    source: &'a Value,
+    statistics: &'a RawValue,
+    status: &'a str,
+    updated_at: String,
 }
 
 fn is_sha256_hex(s: &str) -> bool {
@@ -183,6 +276,7 @@ impl BattleArchive {
             battles_dir,
             current: None,
             previous_stat_key: None,
+            saved_schools: None,
             client_build_sha256: None,
         })
     }
@@ -192,6 +286,17 @@ impl BattleArchive {
         snapshot: &Value,
         estimate: Option<&Value>,
         identities: &[Value],
+    ) -> Result<()> {
+        let encoded = estimate.map(to_raw_value).transpose()?;
+        let names = to_raw_value(&identities)?;
+        self.update_encoded(snapshot, estimate.zip(encoded.as_deref()), &names)
+    }
+
+    fn update_encoded(
+        &mut self,
+        snapshot: &Value,
+        estimate: Option<EncodedEstimate<'_>>,
+        identities: &RawValue,
     ) -> Result<()> {
         let Some(clock) = snapshot.get("encounterClock") else {
             return Ok(());
@@ -231,19 +336,19 @@ impl BattleArchive {
         let dir = self.battles_dir.join(&id);
         fs::create_dir_all(&dir)?;
 
-        let stats = json!({
-            "observedAt": snapshot.get("observedAt").cloned().unwrap_or(Value::Null),
-            "npcNo": snapshot.get("npcNo").cloned().unwrap_or(Value::Null),
-            "timeCostSeconds": snapshot.get("timeCostSeconds").cloned().unwrap_or(Value::Null),
-            "actors": snapshot.get("actors").cloned().unwrap_or_else(|| json!([])),
-            "sequence": snapshot.get("sequence").cloned().unwrap_or(Value::Null),
-        });
-        let stat_key = serde_json::to_string(&stats)?;
+        let stats = to_raw_value(&BattleStatistics {
+            actors: &snapshot["actors"],
+            npc_no: &snapshot["npcNo"],
+            observed_at: &snapshot["observedAt"],
+            sequence: &snapshot["sequence"],
+            time_cost_seconds: &snapshot["timeCostSeconds"],
+        })?;
 
         if self.current.as_deref() != Some(id.as_str()) {
             self.client_build_sha256 = recorded_build(&self.session_dir, &self.source);
             self.current = Some(id.clone());
             self.previous_stat_key = None;
+            self.saved_schools = None;
             let mut idx_file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -257,58 +362,42 @@ impl BattleArchive {
             writeln!(idx_file, "{}", serde_json::to_string(&idx_entry)?)?;
         }
 
-        let mut recorded = snapshot.clone();
-        if let Some(obj) = recorded.as_object_mut() {
-            let mut src = obj.get("source").cloned().unwrap_or_else(|| json!({}));
-            if let Some(so) = src.as_object_mut() {
-                so.insert("mode".into(), json!("replay"));
-            }
-            obj.insert("source".into(), src);
-            let mut health = obj.get("health").cloned().unwrap_or_else(|| json!({}));
-            if let Some(ho) = health.as_object_mut() {
-                ho.insert("status".into(), json!("recorded"));
-                ho.insert("session".into(), json!("recorded"));
-            }
-            obj.insert("health".into(), health);
-        }
-
-        let matching_estimate = estimate.filter(|e| {
+        let recorded = snapshot_json(snapshot, estimate, true)?;
+        let matching_estimate = estimate.filter(|(e, _)| {
             e.get("encounterAnchor").and_then(Value::as_str) == Some(start_observed_at)
                 && e.get("throughObservedAt").and_then(Value::as_str) == Some(observed_at)
                 && e.get("npcNo").and_then(Value::as_i64) == Some(npc)
                 && e.pointer("/source/sessionId").or_else(|| e.get("sessionId")).and_then(Value::as_str)
                     == Some(snap_session_id)
                 && e.get("spaceHash").is_none_or(|s| Some(s) == clock.get("spaceHash"))
-        });
+        }).map(|(_, raw)| raw);
 
-        if self.previous_stat_key.as_deref() != Some(stat_key.as_str()) {
+        let statistics: &RawValue = if self.previous_stat_key.as_deref().map(RawValue::get) != Some(stats.get()) {
             let mut snap_f = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(dir.join("snapshots.jsonl"))?;
-            let snap_row = json!({
-                "statistics": stats,
-                "attribution": matching_estimate.cloned().unwrap_or(Value::Null),
-            });
+            let snap_row = BattleSnapshot { statistics: &stats, attribution: matching_estimate };
             writeln!(snap_f, "{}", serde_json::to_string(&snap_row)?)?;
 
             let mut stat_f = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(dir.join("statistics.jsonl"))?;
-            writeln!(stat_f, "{}", serde_json::to_string(&recorded)?)?;
+            writeln!(stat_f, "{}", recorded.get())?;
+            self.previous_stat_key.insert(stats)
+        } else {
+            &stats
+        };
 
-            self.previous_stat_key = Some(stat_key);
-        }
-
-        atomic_write_json(&dir.join("latest.json"), &recorded, false)?;
+        atomic_write_bytes(&dir.join("latest.json"), recorded.get().as_bytes())?;
         atomic_write_json(
             &dir.join("identities.json"),
-            &json!({ "source": self.source, "names": identities }),
+            &Identities { source: &self.source, names: identities },
             false,
         )?;
         if let Some(est) = matching_estimate {
-            atomic_write_json(&dir.join("attribution-estimate.json"), est, false)?;
+            atomic_write_bytes(&dir.join("attribution-estimate.json"), est.get().as_bytes())?;
         }
 
         let health_status = snapshot
@@ -324,19 +413,20 @@ impl BattleArchive {
             "active"
         };
 
-        let mut data = json!({
-            "schemaVersion": 1,
-            "id": id,
-            "source": self.source,
-            "updatedAt": now_iso(),
-            "status": status,
-            "clock": clock,
-            "statistics": stats,
-            "identities": identities,
-            "attribution": matching_estimate.cloned().unwrap_or(Value::Null),
-            "health": snapshot.get("health").cloned().unwrap_or(Value::Null),
-            "rawSessionDirectory": "../..",
-            "rawFiles": [
+        let data = BattleRecord {
+            schema_version: 1,
+            id: &id,
+            source: &self.source,
+            updated_at: now_iso(),
+            status,
+            clock,
+            statistics,
+            identities,
+            attribution: matching_estimate,
+            client_build_sha256: self.client_build_sha256.as_deref(),
+            health: &snapshot["health"],
+            raw_session_directory: "../..",
+            raw_files: &[
                 "manifest.json",
                 "transport.private.tsv",
                 "damage-events.jsonl",
@@ -346,13 +436,8 @@ impl BattleArchive {
                 "attribution-hit-estimates.jsonl",
                 "settlement-details.jsonl"
             ],
-            "scope": "Per-fight snapshots and attribution with shared retained raw session evidence. Reception clock; missing events are not reconstructed."
-        });
-        if let Some(build) = &self.client_build_sha256 {
-            if let Some(o) = data.as_object_mut() {
-                o.insert("clientBuildSha256".into(), json!(build));
-            }
-        }
+            scope: "Per-fight snapshots and attribution with shared retained raw session evidence. Reception clock; missing events are not reconstructed.",
+        };
         atomic_write_json(&dir.join("battle.json"), &data, false)?;
         Ok(())
     }
@@ -397,13 +482,18 @@ impl BattleArchive {
         Ok(())
     }
 
-    pub fn write_schools(&self, schools: &Value) -> Result<()> {
+    pub fn write_schools(&mut self, schools: &Value) -> Result<()> {
         let Some(ref id) = self.current else {
             return Ok(());
         };
+        if self.saved_schools.as_ref() == Some(schools) {
+            return Ok(());
+        }
         let dir = self.battles_dir.join(id);
         fs::create_dir_all(&dir)?;
-        atomic_write_json(&dir.join("schools.json"), schools, false)
+        atomic_write_json(&dir.join("schools.json"), schools, false)?;
+        self.saved_schools = Some(schools.clone());
+        Ok(())
     }
 }
 
@@ -929,8 +1019,17 @@ impl SessionLedger {
     /// Keep the raw writer running if a derived file fails, but never report a
     /// clean recording after losing an event. Network diagnostics are optional.
     pub fn record(&mut self, write: impl FnOnce(&mut Self) -> Result<()>) {
-        if let Err(error) = write(self) {
-            self.write_failure.get_or_insert_with(|| error.to_string());
+        let result = write(self);
+        let _ = self.record_result(result);
+    }
+
+    fn record_result<T, E: std::fmt::Display>(&mut self, result: std::result::Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.write_failure.get_or_insert_with(|| error.to_string());
+                None
+            }
         }
     }
 
@@ -939,14 +1038,28 @@ impl SessionLedger {
     }
 
     pub fn record_snapshot(&mut self, snapshot: &Value, estimate: &Value, identities: &[Value]) {
-        self.record(|s| s.statistics_writer.write_value(snapshot));
-        self.record(|s| s.attribution_writer.write_value(estimate));
-        self.record(|s| atomic_write_json(&s.capture_dir.join("attribution-estimate.json"), estimate, false));
-        self.record(|s| s.write_latest(snapshot));
-        self.record(|s| s.write_identities(&json!({
-            "source": snapshot.get("source"), "names": identities
-        })));
-        self.record(|s| s.battle_archive.update(snapshot, Some(estimate), identities));
+        // Reuse the compact JSON for every destination of this update only.
+        // A failed output must not suppress writes to independent destinations.
+        let raw = self.record_result(to_raw_value(estimate));
+        let estimate = raw.as_deref().map(|json| (estimate, json));
+        let current = self.record_result(snapshot_json(snapshot, estimate, false));
+        if let Some(row) = &current {
+            self.record(|s| s.statistics_writer.write_raw_line(row.get()));
+        }
+        if let Some((_, row)) = estimate {
+            self.record(|s| s.attribution_writer.write_raw_line(row.get()));
+            self.record(|s| atomic_write_bytes(
+                &s.capture_dir.join("attribution-estimate.json"), row.get().as_bytes(),
+            ));
+        }
+        if let Some(row) = current {
+            self.record(|s| atomic_write_bytes(&s.capture_dir.join("latest.json"), row.get().as_bytes()));
+        }
+        if let Some(names) = self.record_result(to_raw_value(&identities)) {
+            let document = Identities { source: &snapshot["source"], names: &names };
+            self.record(|s| atomic_write_json(&s.capture_dir.join("identities.json"), &document, false));
+            self.record(|s| s.battle_archive.update_encoded(snapshot, estimate, &names));
+        }
     }
 
     pub fn write_completion(&mut self, completion: &Value) -> Result<()> {
@@ -980,6 +1093,10 @@ impl SessionLedger {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "ledger_tests.rs"]
+mod ledger_tests;
 
 #[cfg(test)]
 mod persistence_tests {

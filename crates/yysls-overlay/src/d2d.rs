@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 
@@ -64,10 +66,39 @@ pub fn parse_hex_color(hex: &str, alpha: f32) -> D2D1_COLOR_F {
     rgba(112, 160, 200, alpha)
 }
 
+// The three overlay layouts use a small, fixed set of immutable formats.
+// Keep the cache local to the UI thread and never cache player text.
+const MAX_TEXT_FORMATS: usize = 32;
+const MAX_BRUSHES: usize = 64;
+
+fn with_wide_text<T>(text: &str, draw: impl FnOnce(&[u16]) -> T) -> T {
+    // UTF-8 byte length bounds the UTF-16 unit count. Most labels fit on the stack.
+    let mut units = [0u16; 96];
+    if text.len() > units.len() {
+        return draw(&text.encode_utf16().collect::<Vec<_>>());
+    }
+    let mut len = 0;
+    for unit in text.encode_utf16() {
+        units[len] = unit;
+        len += 1;
+    }
+    draw(&units[..len])
+}
+
+struct TextFormat {
+    family: Box<str>,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    align: DWRITE_TEXT_ALIGNMENT,
+    centered: bool,
+    handle: IDWriteTextFormat,
+}
+
 pub struct D2dContext {
     pub d2d_factory: ID2D1Factory,
     pub dwrite_factory: IDWriteFactory,
     pub wic_factory: IWICImagingFactory,
+    formats: RefCell<Vec<TextFormat>>,
 }
 
 impl D2dContext {
@@ -83,6 +114,7 @@ impl D2dContext {
             d2d_factory,
             dwrite_factory,
             wic_factory,
+            formats: RefCell::new(Vec::new()),
         })
     }
 
@@ -94,6 +126,12 @@ impl D2dContext {
         align: DWRITE_TEXT_ALIGNMENT,
         valign_center: bool,
     ) -> Result<IDWriteTextFormat> {
+        if let Some(hit) = self.formats.borrow().iter().find(|f| {
+            f.size.to_bits() == size.to_bits() && f.weight == weight && f.align == align
+                && f.centered == valign_center && f.family.as_ref() == family
+        }) {
+            return Ok(hit.handle.clone());
+        }
         let fam = to_wide(family);
         let loc = to_wide("zh-CN");
         unsafe {
@@ -113,19 +151,24 @@ impl D2dContext {
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR
             })?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let mut formats = self.formats.borrow_mut();
+            if formats.len() < MAX_TEXT_FORMATS {
+                formats.push(TextFormat {
+                    family: family.into(), size, weight, align, centered: valign_center, handle: fmt.clone(),
+                });
+            }
             Ok(fmt)
         }
     }
 
     pub fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        if wide.is_empty() {
+        if text.is_empty() {
             return 0.0;
         }
-        unsafe {
+        with_wide_text(text, |wide| unsafe {
             let Ok(layout): Result<IDWriteTextLayout, _> = self
                 .dwrite_factory
-                .CreateTextLayout(&wide, fmt, 4096.0, 256.0)
+                .CreateTextLayout(wide, fmt, 4096.0, 256.0)
             else {
                 return (text.chars().count() as f32) * 8.0;
             };
@@ -135,7 +178,7 @@ impl D2dContext {
             } else {
                 0.0
             }
-        }
+        })
     }
 
     /// Writes a top-down 32-bit BGRA pixel buffer directly to a PNG file via WIC.
@@ -250,6 +293,8 @@ pub struct LayeredSurface {
     round_stroke: Option<ID2D1StrokeStyle>,
     wic_factory: IWICImagingFactory,
     buffer: PresentationBuffer,
+    // Direct2D brushes belong to one render target. A resize drops this map.
+    brushes: RefCell<HashMap<[u32; 4], ID2D1SolidColorBrush>>,
 }
 
 impl LayeredSurface {
@@ -298,6 +343,7 @@ impl LayeredSurface {
             round_stroke,
             wic_factory: ctx.wic_factory.clone(),
             buffer,
+            brushes: RefCell::new(HashMap::new()),
         })
     }
 
@@ -328,7 +374,16 @@ impl LayeredSurface {
     }
 
     pub fn solid_brush(&self, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
-        Ok(unsafe { self.rt.CreateSolidColorBrush(&color, None)? })
+        let key = [color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), color.a.to_bits()];
+        if let Some(brush) = self.brushes.borrow().get(&key) {
+            return Ok(brush.clone());
+        }
+        let brush = unsafe { self.rt.CreateSolidColorBrush(&color, None)? };
+        let mut brushes = self.brushes.borrow_mut();
+        if brushes.len() < MAX_BRUSHES {
+            brushes.insert(key, brush.clone());
+        }
+        Ok(brush)
     }
 
     pub fn linear_gradient_v(
@@ -627,11 +682,20 @@ impl LayeredSurface {
         if text.is_empty() {
             return;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        with_wide_text(text, |wide| self.draw_wide(wide, fmt, rect, color));
+    }
+
+    fn draw_wide(
+        &self,
+        wide: &[u16],
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        color: D2D1_COLOR_F,
+    ) {
         if let Ok(b) = self.solid_brush(color) {
             unsafe {
                 self.rt.DrawText(
-                    &wide,
+                    wide,
                     fmt,
                     &rect,
                     &b,
@@ -658,8 +722,10 @@ impl LayeredSurface {
             right: rect.right,
             bottom: rect.bottom + 1.0,
         };
-        self.draw_text(text, fmt, shadow_rect, rgba(0, 0, 0, 0.85 * color.a));
-        self.draw_text(text, fmt, rect, color);
+        with_wide_text(text, |wide| {
+            self.draw_wide(wide, fmt, shadow_rect, rgba(0, 0, 0, 0.85 * color.a));
+            self.draw_wide(wide, fmt, rect, color);
+        });
     }
 
     pub fn copy_pixels(&mut self) -> Result<&[u8]> {
@@ -764,6 +830,42 @@ pub fn align_right() -> DWRITE_TEXT_ALIGNMENT {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+
+    #[test]
+    fn overlay_labels_preserve_unicode_on_both_sides_of_the_stack_limit() {
+        for text in [String::new(), "伤害 123".to_string(), "🗡".repeat(24), "首领🗡".repeat(25)] {
+            with_wide_text(&text, |wide| assert_eq!(String::from_utf16(wide).unwrap(), text));
+        }
+    }
+
+    #[test]
+    fn repeated_overlay_frames_reuse_formats_and_target_local_brushes() {
+        let ctx = D2dContext::new().unwrap();
+        let mut surface = ctx.create_surface(16, 16).unwrap();
+        let format = |size, align, centered| {
+            ctx.text_format("Segoe UI", size, weight_bold(), align, centered).unwrap()
+        };
+        let white = rgba(255, 255, 255, 1.0);
+        let label = format(12.0, align_left(), true);
+        let paint = surface.solid_brush(white).unwrap();
+        for _ in 0..100 {
+            assert_eq!(format(12.0, align_left(), true).as_raw(), label.as_raw());
+            assert_eq!(surface.solid_brush(white).unwrap().as_raw(), paint.as_raw());
+        }
+        assert_eq!(ctx.formats.borrow().len(), 1);
+        assert_eq!(surface.brushes.borrow().len(), 1);
+        assert_ne!(format(12.0, align_right(), true).as_raw(), label.as_raw());
+        assert_ne!(format(12.0, align_left(), false).as_raw(), label.as_raw());
+        for n in 0..100u8 {
+            let _ = format(9.0 + f32::from(n), align_center(), true);
+            let _ = surface.solid_brush(rgba(n, 0, 0, 1.0)).unwrap();
+        }
+        assert_eq!(ctx.formats.borrow().len(), MAX_TEXT_FORMATS);
+        assert_eq!(surface.brushes.borrow().len(), MAX_BRUSHES);
+        surface.ensure_size(&ctx, 24, 24).unwrap();
+        assert!(surface.brushes.borrow().is_empty());
+        assert_ne!(surface.solid_brush(white).unwrap().as_raw(), paint.as_raw());
+    }
 
     #[test]
     fn invalid_color_text_cannot_split_utf8_in_the_renderer() {

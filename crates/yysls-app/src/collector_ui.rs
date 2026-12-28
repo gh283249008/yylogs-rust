@@ -19,12 +19,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos,
+    IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
     MA_NOACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_MOUSEACTIVATE,
-    WM_TIMER, WNDCLASSW, WS_POPUP,
+    WM_APP, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 use yysls_config::{AppConfigBundle, APP_VERSION};
@@ -57,10 +58,11 @@ use yysls_storage::{
 
 use crate::collector_engine::{
     check_capture_environment, download_and_verify_npcap_installer, resolve_capture_root,
-    run_live_capture_service, CollectorUiEvent,
+    run_live_capture_service, CollectorDisplay, CollectorUiEvent,
 };
 
 const TIMER_UI_POLL: usize = 1;
+const WM_COLLECTOR_READY: u32 = WM_APP + 101;
 
 #[derive(Debug, Clone)]
 enum DragKind {
@@ -135,6 +137,7 @@ struct CollectorAppState {
     manual_subject: Arc<Mutex<Option<String>>>,
     subjects: Vec<(String, String)>,
     tray: Option<Rc<TrayHost>>,
+    display: Arc<CollectorDisplay>,
     rx: Receiver<CollectorUiEvent>,
     tx_update: Sender<Result<UpdateState, String>>,
     rx_update: Receiver<Result<UpdateState, String>>,
@@ -190,6 +193,24 @@ fn fit_saved_main(bounds: WindowBounds) -> WindowBounds {
 }
 
 impl CollectorAppState {
+    fn set_window_visible(&self, hwnd: HWND, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            self.display.set_visible(
+                IsWindowVisible(self.hwnd_main).as_bool(),
+                IsWindowVisible(self.hwnd_boss).as_bool(),
+                IsWindowVisible(self.hwnd_buff).as_bool(),
+            );
+        }
+    }
+
+    fn note_settlement(&mut self, id: String) {
+        if self.history_menu.last_settled.as_ref() != Some(&id) {
+            self.history_menu.last_settled = Some(id);
+            self.request_history_menu();
+        }
+    }
+
     fn drag_owner(&self) -> Option<HWND> {
         Some(match self.drag.as_ref()? {
             DragKind::MainMove { .. } | DragKind::MainResize { .. } => self.hwnd_main,
@@ -235,14 +256,17 @@ impl CollectorAppState {
         let channel = self.bundle.update_channel.clone();
         let tx = self.tx_update.clone();
         let stop = Arc::clone(&self.stop_flag);
+        let display = Arc::clone(&self.display);
         if let Err(e) = std::thread::Builder::new().name("update-check".into()).spawn(move || {
             if !manual { std::thread::sleep(std::time::Duration::from_millis(3500)); }
             if stop.load(Ordering::Relaxed) { return; }
             let ctx = InstallContext::resolve(product, data);
             let status = check_and_stage_update(&ctx, APP_VERSION, &channel).map_err(|e| e.to_string());
             let _ = tx.send(status);
+            display.notify();
         }) {
             let _ = self.tx_update.send(Err(e.to_string()));
+            self.display.notify();
         }
     }
 
@@ -260,6 +284,7 @@ impl CollectorAppState {
     }
 
     fn redraw_main(&mut self) {
+        if !unsafe { IsWindowVisible(self.hwnd_main) }.as_bool() { return; }
         if render_main_overlay(
             &self.d2d,
             &mut self.surf_main,
@@ -276,6 +301,7 @@ impl CollectorAppState {
     }
 
     fn redraw_buff(&mut self) {
+        if !unsafe { IsWindowVisible(self.hwnd_buff) }.as_bool() { return; }
         let area = work_area_near(self.bounds_buff.x, self.bounds_buff.y);
         let next = compute_buff_bounds(
             self.bounds_buff.x,
@@ -301,6 +327,7 @@ impl CollectorAppState {
     }
 
     fn redraw_boss(&mut self) {
+        if !unsafe { IsWindowVisible(self.hwnd_boss) }.as_bool() { return; }
         if render_boss_hp_overlay(
             &self.d2d,
             &mut self.surf_boss,
@@ -382,8 +409,10 @@ impl CollectorAppState {
         let bundle = Arc::clone(&self.bundle);
         let data = self.data_root.clone();
         let resources = self.resources_root.clone();
+        let display = Arc::clone(&self.display);
         if std::thread::Builder::new().name("tray-records".into()).spawn(move || {
             let _ = send.send(Self::build_history_menu(&bundle, &data, &resources));
+            display.notify();
         }).is_ok() {
             self.history_menu.pending = Some(receive);
         }
@@ -444,7 +473,7 @@ impl CollectorAppState {
         Some(result.and_then(|view| {
             let view = view.ok_or_else(|| anyhow!("该记录没有可用的已确认统计。"))?;
             self.replay.select(&mut self.main_state, view);
-            if unsafe { IsWindowVisible(self.hwnd_main) }.as_bool() { self.redraw_main(); }
+            self.redraw_main();
             Ok(())
         }))
     }
@@ -505,9 +534,7 @@ impl CollectorAppState {
                     );
                 }
             }
-            BossHpMenuAction::Hide => unsafe {
-                let _ = ShowWindow(self.hwnd_boss, SW_HIDE);
-            },
+            BossHpMenuAction::Hide => self.set_window_visible(self.hwnd_boss, false),
         }
         self.redraw_boss();
     }
@@ -559,7 +586,11 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction) {
             let error = with_app(|app| {
                 app.history_job = None;
                 match crate::replay::HistoryJob::start(Arc::clone(&app.bundle), path) {
-                    Ok(job) => { app.history_job = Some(job); None }
+                    Ok(job) => {
+                        app.history_job = Some(job);
+                        unsafe { SetTimer(app.hwnd_main, TIMER_UI_POLL, 100, None); }
+                        None
+                    }
                     Err(e) => Some(e),
                 }
             });
@@ -617,25 +648,25 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction) {
             restart_after_confirmation(&stop_flag);
         }
         other => with_app(|app| match other {
-            TrayAction::ShowMain => unsafe {
-                let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
+            TrayAction::ShowMain => {
+                app.set_window_visible(app.hwnd_main, true);
                 app.redraw_main();
             },
             TrayAction::ToggleMainLock => app.toggle_main_lock(),
             TrayAction::ToggleBuffWindow => unsafe {
                 if IsWindowVisible(app.hwnd_buff).as_bool() {
-                    let _ = ShowWindow(app.hwnd_buff, SW_HIDE);
+                    app.set_window_visible(app.hwnd_buff, false);
                 } else {
-                    let _ = ShowWindow(app.hwnd_buff, SW_SHOWNOACTIVATE);
+                    app.set_window_visible(app.hwnd_buff, true);
                     app.redraw_buff();
                 }
             },
             TrayAction::ToggleBuffLock => app.toggle_buff_lock(),
             TrayAction::ToggleBossHpWindow => unsafe {
                 if IsWindowVisible(app.hwnd_boss).as_bool() {
-                    let _ = ShowWindow(app.hwnd_boss, SW_HIDE);
+                    app.set_window_visible(app.hwnd_boss, false);
                 } else {
-                    let _ = ShowWindow(app.hwnd_boss, SW_SHOWNOACTIVATE);
+                    app.set_window_visible(app.hwnd_boss, true);
                     app.redraw_boss();
                 }
             },
@@ -671,14 +702,28 @@ unsafe extern "system" fn main_overlay_wndproc(
                 if let Some(h) = app.drag_owner() { app.finish_drag(h); }
                 app.bounds_main = fit_saved_main(app.bounds_main);
                 app.bounds_boss = clamp_boss_hp_bounds(app.bounds_boss);
-                if IsWindowVisible(app.hwnd_main).as_bool() { app.redraw_main(); }
-                if IsWindowVisible(app.hwnd_buff).as_bool() { app.redraw_buff(); }
-                if IsWindowVisible(app.hwnd_boss).as_bool() { app.redraw_boss(); }
+                app.redraw_main();
+                app.redraw_buff();
+                app.redraw_boss();
             });
             return LRESULT(0);
         }
-        WM_TIMER if wparam.0 == TIMER_UI_POLL => {
-            if let Some(Err(e)) = with_app(CollectorAppState::poll_history) {
+        WM_TIMER | WM_COLLECTOR_READY if msg == WM_COLLECTOR_READY || wparam.0 == TIMER_UI_POLL => {
+            let Some(history) = with_app(|app| {
+                app.display.begin_read();
+                let result = app.poll_history();
+                if msg == WM_TIMER && app.history_job.is_none() {
+                    let _ = KillTimer(hwnd, TIMER_UI_POLL);
+                }
+                Some(result)
+            }) else {
+                // A nested Win32 callback may still own APP. Retry once it returns.
+                if msg == WM_COLLECTOR_READY && hwnd != HWND::default() {
+                    SetTimer(hwnd, TIMER_UI_POLL, 100, None);
+                }
+                return LRESULT(0);
+            };
+            if let Some(Err(e)) = history {
                 msg_warn(hwnd, "读取本地记录", &e.to_string());
             }
             let requested = with_app(|app| {
@@ -707,13 +752,11 @@ unsafe extern "system" fn main_overlay_wndproc(
                         }
                         CollectorUiEvent::MainView(v) => {
                             if let Some(done) = v.as_ref().filter(|view| !view.active && !view.retained) {
-                                if app.history_menu.last_settled.as_ref() != Some(&done.encounter_id) {
-                                    app.history_menu.last_settled = Some(done.encounter_id.clone());
-                                    app.request_history_menu();
-                                }
+                                app.note_settlement(done.encounter_id.clone());
                             }
                             dirty_main |= app.replay.update(&mut app.main_state, v);
                         }
+                        CollectorUiEvent::Settled(id) => app.note_settlement(id),
                         CollectorUiEvent::BuffSnapshot(s) => {
                             if app.buff_state.snapshot != s {
                                 app.buff_state.snapshot = s;
@@ -731,13 +774,13 @@ unsafe extern "system" fn main_overlay_wndproc(
                         }
                     }
                 }
-                if dirty_main && IsWindowVisible(app.hwnd_main).as_bool() {
+                if dirty_main {
                     app.redraw_main();
                 }
-                if dirty_buff && IsWindowVisible(app.hwnd_buff).as_bool() {
+                if dirty_buff {
                     app.redraw_buff();
                 }
-                if dirty_boss && IsWindowVisible(app.hwnd_boss).as_bool() {
+                if dirty_boss {
                     app.redraw_boss();
                 }
                 app.poll_update()
@@ -762,9 +805,9 @@ unsafe extern "system" fn main_overlay_wndproc(
                     HOTKEY_TOGGLE_LOCK => app.toggle_main_lock(),
                     HOTKEY_TOGGLE_SHOW => {
                         if IsWindowVisible(app.hwnd_main).as_bool() {
-                            let _ = ShowWindow(app.hwnd_main, SW_HIDE);
+                            app.set_window_visible(app.hwnd_main, false);
                         } else {
-                            let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
+                            app.set_window_visible(app.hwnd_main, true);
                             app.redraw_main();
                         }
                     }
@@ -788,7 +831,7 @@ unsafe extern "system" fn main_overlay_wndproc(
             }
             if evt == WM_LBUTTONDBLCLK {
                 with_app(|app| {
-                    let _ = ShowWindow(app.hwnd_main, SW_SHOWNOACTIVATE);
+                    app.set_window_visible(app.hwnd_main, true);
                     app.redraw_main();
                 });
             } else if evt == WM_RBUTTONUP {
@@ -844,7 +887,7 @@ unsafe extern "system" fn main_overlay_wndproc(
                     }
                     MainOverlayHit::ToggleLock => app.toggle_main_lock(),
                     MainOverlayHit::HideWindow => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        app.set_window_visible(hwnd, false);
                     }
                     MainOverlayHit::ToggleGiven => app.toggle_show_given(),
                     MainOverlayHit::ToggleTaken => app.toggle_show_taken(),
@@ -959,7 +1002,7 @@ unsafe extern "system" fn main_overlay_wndproc(
                         MainOverlayMenuAction::ToggleTaken => app.toggle_show_taken(),
                         MainOverlayMenuAction::ToggleLock => app.toggle_main_lock(),
                         MainOverlayMenuAction::HideWindow => {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            app.set_window_visible(hwnd, false);
                         }
                     }
                 });
@@ -967,8 +1010,10 @@ unsafe extern "system" fn main_overlay_wndproc(
             return LRESULT(0);
         }
         WM_CLOSE => {
-            with_app(|app| app.finish_drag(hwnd));
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            with_app(|app| {
+                app.finish_drag(hwnd);
+                app.set_window_visible(hwnd, false);
+            });
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -1071,8 +1116,10 @@ unsafe extern "system" fn buff_overlay_wndproc(
             return LRESULT(0);
         }
         WM_CLOSE => {
-            with_app(|app| app.finish_drag(hwnd));
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            with_app(|app| {
+                app.finish_drag(hwnd);
+                app.set_window_visible(hwnd, false);
+            });
             return LRESULT(0);
         }
         _ => {}
@@ -1254,8 +1301,10 @@ unsafe extern "system" fn boss_hp_wndproc(
             return LRESULT(0);
         }
         WM_CLOSE => {
-            with_app(|app| app.finish_drag(hwnd));
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            with_app(|app| {
+                app.finish_drag(hwnd);
+                app.set_window_visible(hwnd, false);
+            });
             return LRESULT(0);
         }
         _ => {}
@@ -1386,23 +1435,31 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     let (tx, rx) = unbounded();
     let (tx_up, rx_up) = unbounded();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop_flag);
+    let target = hwnd_main.0 as usize;
+    let display = Arc::new(CollectorDisplay::new(tx, move || {
+        !stopping.load(Ordering::Relaxed) && unsafe {
+            PostMessageW(HWND(target as _), WM_COLLECTOR_READY, WPARAM(0), LPARAM(0)).is_ok()
+        }
+    }));
+
+    let surf_main = d2d.create_surface(bounds_main.width as u32, bounds_main.height as u32)?;
+    let surf_buff = d2d.create_surface(bounds_buff.width as u32, bounds_buff.height as u32)?;
+    let surf_boss = d2d.create_surface(bounds_boss.width as u32, bounds_boss.height as u32)?;
 
     // Keep the handle so normal exit cannot interrupt the last archive writes.
     let capture_worker = {
         let stop = Arc::clone(&stop_flag);
+        let display = Arc::clone(&display);
         let bundle_c = Arc::clone(&bundle);
         let res_c = resources_root.clone();
         let data_c = data_root.clone();
         let sel_c = Arc::clone(&selection);
         let subj_c = Arc::clone(&manual_subject);
         std::thread::spawn(move || {
-            run_live_capture_service(stop, tx, bundle_c, res_c, data_c, sel_c, subj_c);
+            run_live_capture_service(stop, display, bundle_c, res_c, data_c, sel_c, subj_c);
         })
     };
-
-    let surf_main = d2d.create_surface(bounds_main.width as u32, bounds_main.height as u32)?;
-    let surf_buff = d2d.create_surface(bounds_buff.width as u32, bounds_buff.height as u32)?;
-    let surf_boss = d2d.create_surface(bounds_boss.width as u32, bounds_boss.height as u32)?;
 
     let col_prefs = MainOverlayColumnPrefs::load(&data_root.join("overlay-columns.json"));
     let mut state = CollectorAppState {
@@ -1439,6 +1496,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         manual_subject,
         subjects: Vec::new(),
         tray: Some(Rc::new(tray)),
+        display,
         rx,
         tx_update: tx_up,
         rx_update: rx_up,
@@ -1451,20 +1509,21 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
 
     state.request_history_menu();
     state.check_update(false);
-    state.redraw_main();
-    state.redraw_buff();
-    state.redraw_boss();
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(state);
     });
 
-    unsafe {
-        let _ = ShowWindow(hwnd_main, SW_SHOWNOACTIVATE);
-        let _ = ShowWindow(hwnd_buff, SW_SHOWNOACTIVATE);
-        let _ = ShowWindow(hwnd_boss, SW_SHOWNOACTIVATE);
-        SetTimer(hwnd_main, TIMER_UI_POLL, 100, None);
+    with_app(|app| {
+        app.set_window_visible(hwnd_main, true);
+        app.set_window_visible(hwnd_buff, true);
+        app.set_window_visible(hwnd_boss, true);
+        app.redraw_main();
+        app.redraw_buff();
+        app.redraw_boss();
+    });
 
+    unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
@@ -1568,6 +1627,7 @@ mod tests {
                 assert_eq!(result.0, MA_NOACTIVATE as isize);
                 main_overlay_wndproc(h, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
                 main_overlay_wndproc(h, WM_TIMER, WPARAM(TIMER_UI_POLL), LPARAM(0));
+                main_overlay_wndproc(h, WM_COLLECTOR_READY, WPARAM(0), LPARAM(0));
                 main_overlay_wndproc(h, WM_TRAY_ICON, WPARAM(0), LPARAM(WM_RBUTTONUP as isize));
                 main_overlay_wndproc(h, WM_RBUTTONUP, WPARAM(0), LPARAM(0));
                 boss_hp_wndproc(h, WM_RBUTTONUP, WPARAM(0), LPARAM(0));
