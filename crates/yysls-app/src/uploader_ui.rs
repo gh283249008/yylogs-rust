@@ -9,8 +9,8 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, FillRect, InvalidateRect, SetBkColor, SetTextColor, DT_RIGHT, HDC,
-    PAINTSTRUCT,
+    BeginPaint, EndPaint, FillRect, InvalidateRect, SetBkColor, SetTextColor, UpdateWindow,
+    DT_RIGHT, HDC, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PeekMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, UpdateWindow, BS_OWNERDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
+    TranslateMessage, BS_OWNERDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
     ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, HMENU, IDC_ARROW, LBS_EXTENDEDSEL,
     LBS_HASSTRINGS, LBS_MULTIPLESEL, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT,
     LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETITEMHEIGHT, LB_SETSEL, MSG, PM_REMOVE,
