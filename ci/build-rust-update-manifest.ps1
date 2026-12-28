@@ -58,6 +58,9 @@ function Test-AllowedRustRelPath([string]$rel) {
     if ($parts.Count -eq 2) {
         return $base -eq 'logo.ico'
     }
+    if ($rel -eq 'resources/app/package.json') {
+        return $true
+    }
     return $allowedResDirs -contains $parts[1]
 }
 

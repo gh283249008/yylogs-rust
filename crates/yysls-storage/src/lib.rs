@@ -7,8 +7,10 @@ pub mod upload_client;
 pub mod yylogs_pkg;
 
 pub use ledger::{
-    atomic_write_json, compute_battle_id, now_iso, read_json_value, BattleArchive,
-    CaptureLocationConfig, IdentityCache, JsonlWriter, ServiceStatus, SessionLedger,
+    atomic_write_json, compute_battle_id, compute_commander_session_id, now_iso, read_json_value,
+    strip_extended_win_prefix, write_commander_session_files, BattleArchive, CaptureLocationConfig,
+    CommanderSessionSpec, CommanderSessionWritten, IdentityCache, JsonlWriter, ServiceStatus,
+    SessionLedger,
 };
 pub use preparser::{
     build_parsed_package_from_reader, create_parsed_from_source, PreparserContext,
@@ -173,8 +175,9 @@ mod tests {
         assert!(!is_rust_binary_path("resources/config/rdps-simple-v1.json"));
 
         // Rejected Electron / arbitrary executables / secrets / path traversal
+        assert!(is_allowed_update_path("resources/app/package.json"));
         assert!(!is_allowed_update_path("evil.exe"));
-        assert!(!is_allowed_update_path("resources/app/package.json"));
+        assert!(!is_allowed_update_path("resources/app/main.cjs"));
         assert!(!is_allowed_update_path("resources/tools/p2-runtime.cjs"));
         assert!(!is_allowed_update_path("resources/config/evil.exe"));
         assert!(!is_allowed_update_path("resources/config/evil.dll"));
@@ -329,6 +332,80 @@ mod tests {
         assert!(apply_verified_stage(&ctx, "0.6.1", &pub_pem).is_err());
         // Original binary remains intact!
         assert_eq!(std::fs::read(prod.join("燕云 Logs.exe")).unwrap(), new_exe);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn commander_023_session_files_and_capture_location_contract() {
+        let tmp = std::env::temp_dir().join(format!("yysls-cmd-contract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        let sessions_root = tmp.join("custom-sessions");
+        let session_dir = sessions_root.join("2026-12-28T10-00-00-123Z-4321");
+        let resources = tmp.join("pkg").join("resources");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&resources).unwrap();
+
+        // 1. capture-location.json must emit schemaVersion=1 + roots array
+        CaptureLocationConfig::save(&data, &sessions_root).unwrap();
+        let loc_json = read_json_value(&data.join("capture-location.json")).unwrap();
+        assert_eq!(loc_json["schemaVersion"], 1);
+        assert!(loc_json["roots"].is_array());
+        assert!(!loc_json["roots"].as_array().unwrap().is_empty());
+
+        // 2. Write Commander 0.2.3 anchor + session.private.json + manifest.json
+        let rc4_s: [u8; 256] = core::array::from_fn(|i| i as u8);
+        let flow = json!({
+            "clientAddress": "10.0.0.2",
+            "clientPort": 54321,
+            "serverAddress": "1.2.3.4",
+            "serverPort": 20001
+        });
+        let written = write_commander_session_files(&CommanderSessionSpec {
+            session_dir: &session_dir,
+            data_root: &data,
+            resources_root: &resources,
+            pid: 4321,
+            process_start_utc: "2026-12-28T09:00:00.000Z",
+            process_path: &tmp.join("yysls.exe"),
+            client_build_sha256: &"a".repeat(64),
+            game_data_manifest_sha256: Some(&"b".repeat(64)),
+            transport: "tcp",
+            flow: flow.clone(),
+            capture_interface: r"\Device\NPF_{TEST}",
+            server_encrypted_origin: 1000,
+            kcp_meta: None,
+            rc4_i: 5,
+            rc4_j: 9,
+            rc4_s: &rc4_s,
+            anchor_records: 8,
+            buff_schema_evidence: vec![],
+            property_schema_profile: json!({
+                "id": "cn-test",
+                "count": 11180,
+                "file": "config/schema-index-cn-test.json",
+                "sha256": "c".repeat(64),
+                "clientBuildSha256": "a".repeat(64),
+                "gameDataSha256": "b".repeat(64),
+                "legacyReplayFallback": false
+            }),
+            decoder_envelope: None,
+            remote_verified_schema_bytes: None,
+        })
+        .unwrap();
+
+        assert_eq!(written.session_id.len(), 24);
+        let cfg = read_json_value(&session_dir.join("session.private.json")).unwrap();
+        let man = read_json_value(&session_dir.join("capture/manifest.json")).unwrap();
+        assert_eq!(man["sessionId"], written.session_id);
+        assert_eq!(man["configSha256"], written.config_sha256);
+        assert_eq!(man["initialStateSha256"], written.initial_state_sha256);
+        assert_eq!(cfg["cipherStateKind"], "validated-midstream");
+        let rep = read_json_value(&session_dir.join("initialization/cipher-anchor-report.json")).unwrap();
+        assert_eq!(rep["unique"], true);
+        assert_eq!(rep["roundTrip"], true);
+        assert_eq!(rep["anchor"]["records"], 8);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

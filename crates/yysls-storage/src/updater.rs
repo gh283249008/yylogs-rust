@@ -175,6 +175,10 @@ pub fn is_allowed_update_path(rel_path: &str) -> bool {
     if parts.len() == 2 {
         return ALLOWED_RESOURCE_ROOT_FILES.contains(&lower_base.as_str());
     }
+    // Allow ONLY the static 44-byte identity marker `resources/app/package.json` used by YyslsCommander 0.2.3
+    if parts.len() == 3 && parts[1] == "app" && lower_base == "package.json" {
+        return true;
+    }
     if !ALLOWED_RESOURCE_DIRS.contains(&parts[1]) {
         return false;
     }

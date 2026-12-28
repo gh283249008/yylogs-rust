@@ -179,16 +179,19 @@ fn try_align_with_fallback<F>(
     min_cursor: usize,
     max_cursor: usize,
     initial_max_prefix: usize,
+    allow_low_record_fallback: bool,
     verify_bodies: &mut F,
 ) -> Result<Option<AlignmentAnchor>>
 where
     F: FnMut(&[&[u8]], usize) -> bool,
 {
-    let attempts = [
+    let mut attempts = vec![
         (initial_max_prefix, 6usize),
         (initial_max_prefix.max(4096), 6usize),
-        (initial_max_prefix.max(4096), 3usize),
     ];
+    if allow_low_record_fallback {
+        attempts.push((initial_max_prefix.max(4096), 3usize));
+    }
     for (max_prefix, min_records) in attempts {
         let bounds = AlignmentSearchBounds {
             min_cursor,
@@ -225,6 +228,21 @@ pub fn align_tcp_midstream<F>(
     packets: &[ParsedTcpPacket],
     rc4_snapshot: &Rc4State,
     snapshot_time_secs: f64,
+    verify_bodies: F,
+) -> Result<Option<AlignedTcpStream>>
+where
+    F: FnMut(&[&[u8]], usize) -> bool,
+{
+    align_tcp_midstream_opts(packets, rc4_snapshot, snapshot_time_secs, true, verify_bodies)
+}
+
+/// Same as `align_tcp_midstream`, with explicit control over quiet-town `< 6` record fallback
+/// so Commander 0.2.3 (`records >= 6` requirement) is prioritized when traffic is flowing.
+pub fn align_tcp_midstream_opts<F>(
+    packets: &[ParsedTcpPacket],
+    rc4_snapshot: &Rc4State,
+    snapshot_time_secs: f64,
+    allow_low_record_fallback: bool,
     mut verify_bodies: F,
 ) -> Result<Option<AlignedTcpStream>>
 where
@@ -249,6 +267,7 @@ where
             min_c,
             max_c,
             256,
+            allow_low_record_fallback,
             &mut verify_bodies,
         )? {
             matches.push(AlignedTcpStream {
@@ -273,6 +292,28 @@ pub fn align_kcp_midstream<F>(
     candidate: &ConnectionCandidate,
     rc4_snapshot: &Rc4State,
     snapshot_time_secs: f64,
+    verify_bodies: F,
+) -> Result<Option<AlignedKcpStream>>
+where
+    F: FnMut(&[&[u8]], usize) -> bool,
+{
+    align_kcp_midstream_opts(
+        packets,
+        candidate,
+        rc4_snapshot,
+        snapshot_time_secs,
+        true,
+        verify_bodies,
+    )
+}
+
+/// Same as `align_kcp_midstream`, with explicit control over quiet-town `< 6` record fallback.
+pub fn align_kcp_midstream_opts<F>(
+    packets: &[ParsedRawUdpPacket],
+    candidate: &ConnectionCandidate,
+    rc4_snapshot: &Rc4State,
+    snapshot_time_secs: f64,
+    allow_low_record_fallback: bool,
     mut verify_bodies: F,
 ) -> Result<Option<AlignedKcpStream>>
 where
@@ -350,6 +391,7 @@ where
             min_c,
             max_c,
             4096,
+            allow_low_record_fallback,
             &mut verify_bodies,
         )? {
             matches.push(AlignedKcpStream {

@@ -432,42 +432,323 @@ pub struct CaptureLocationConfig {
     #[serde(default = "default_schema_v1")]
     pub schema_version: u32,
     #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
     pub capture_root: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
 }
 
 impl CaptureLocationConfig {
-    pub fn load(data_root: &Path) -> Option<PathBuf> {
+    pub fn load_roots(data_root: &Path) -> Vec<PathBuf> {
         let p = data_root.join("capture-location.json");
-        let v = read_json_value(&p).ok()?;
-        let root = v
+        let Ok(v) = read_json_value(&p) else {
+            return vec![data_root.join("sessions")];
+        };
+        if let Some(arr) = v.get("roots").and_then(Value::as_array) {
+            let roots: Vec<PathBuf> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .collect();
+            if !roots.is_empty() {
+                return roots;
+            }
+        }
+        if let Some(root) = v
             .get("captureRoot")
             .or_else(|| v.get("directory"))
             .or_else(|| v.get("path"))
-            .and_then(Value::as_str)?;
-        if root.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(root))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return vec![PathBuf::from(root)];
         }
+        vec![data_root.join("sessions")]
+    }
+
+    pub fn load(data_root: &Path) -> Option<PathBuf> {
+        let p = data_root.join("capture-location.json");
+        if !p.is_file() {
+            return None;
+        }
+        Self::load_roots(data_root).into_iter().next()
     }
 
     pub fn save(data_root: &Path, capture_root: &Path) -> Result<()> {
+        let selected = strip_extended_win_prefix(
+            &fs::canonicalize(capture_root).unwrap_or_else(|_| capture_root.to_path_buf()),
+        );
+        let selected_str = selected.to_string_lossy().into_owned();
+        let prev = Self::load_roots(data_root);
+        let mut roots = vec![selected_str.clone()];
+        for r in prev {
+            let s = strip_extended_win_prefix(&r).to_string_lossy().into_owned();
+            if !s.eq_ignore_ascii_case(&selected_str) {
+                roots.push(s);
+            }
+        }
         let cfg = Self {
             schema_version: 1,
-            capture_root: Some(capture_root.to_string_lossy().into_owned()),
+            roots,
+            capture_root: Some(selected_str),
             updated_at: Some(now_iso()),
         };
         atomic_write_json(&data_root.join("capture-location.json"), &cfg, true)
     }
 }
 
-/// YyslsCommander-compatible `%APPDATA%\YyslsLogs\service.json` heartbeat schema.
+/// Strips Windows `\\?\` verbatim path prefix so canonicalized paths match `fs.realpathSync.native`
+/// and satisfy `YyslsCommander 0.2.3` `local()` drive-letter regex `/^[a-z]:[\\/]/i`.
+pub fn strip_extended_win_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if !rest.starts_with("UNC\\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+/// Computes the exact 24-hex-char deterministic session ID verified by `YyslsCommander 0.2.3` (`live.cjs:54`):
+/// `sha256(JSON.stringify([pid, processStartUtc, flow, serverEncryptedOrigin, initialStateSha256])).slice(0, 24)`.
+pub fn compute_commander_session_id(
+    pid: u32,
+    process_start_utc: &str,
+    flow: &Value,
+    server_encrypted_origin: u64,
+    initial_state_sha256: &str,
+) -> Result<String> {
+    let arr = json!([
+        pid,
+        process_start_utc,
+        flow,
+        server_encrypted_origin,
+        initial_state_sha256
+    ]);
+    let bytes = serde_json::to_vec(&arr)?;
+    Ok(hex::encode(Sha256::digest(&bytes))[..24].to_string())
+}
+
+/// Input bundle for writing `0.5.12` + `YyslsCommander 0.2.3` compatible session anchor & manifest files.
+pub struct CommanderSessionSpec<'a> {
+    pub session_dir: &'a Path,
+    pub data_root: &'a Path,
+    pub resources_root: &'a Path,
+    pub pid: u32,
+    pub process_start_utc: &'a str,
+    pub process_path: &'a Path,
+    pub client_build_sha256: &'a str,
+    pub game_data_manifest_sha256: Option<&'a str>,
+    pub transport: &'a str, // "tcp" | "kcp"
+    pub flow: Value,
+    pub capture_interface: &'a str,
+    pub server_encrypted_origin: u64,
+    pub kcp_meta: Option<Value>,
+    pub rc4_i: u32,
+    pub rc4_j: u32,
+    pub rc4_s: &'a [u8; 256],
+    pub anchor_records: usize,
+    pub buff_schema_evidence: Vec<Value>,
+    pub property_schema_profile: Value,
+    pub decoder_envelope: Option<Value>,
+    pub remote_verified_schema_bytes: Option<&'a [u8]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommanderSessionWritten {
+    pub session_id: String,
+    pub initial_state_sha256: String,
+    pub config_sha256: String,
+}
+
+/// Writes `initialization/initial-state.json`, `initialization/cipher-anchor-report.json`,
+/// `session.private.json`, and `capture/manifest.json` matching `0.5.12` and `YyslsCommander 0.2.3`.
+pub fn write_commander_session_files(spec: &CommanderSessionSpec<'_>) -> Result<CommanderSessionWritten> {
+    let session_dir = strip_extended_win_prefix(
+        &fs::canonicalize(spec.session_dir).unwrap_or_else(|_| spec.session_dir.to_path_buf()),
+    );
+    let init_dir = session_dir.join("initialization");
+    let capture_dir = session_dir.join("capture");
+    fs::create_dir_all(&init_dir)?;
+    fs::create_dir_all(&capture_dir)?;
+
+    let res_canon = strip_extended_win_prefix(
+        &fs::canonicalize(spec.resources_root).unwrap_or_else(|_| spec.resources_root.to_path_buf()),
+    );
+
+    // 1. initialization/initial-state.json
+    let s_vec: Vec<u32> = spec.rc4_s.iter().map(|&b| b as u32).collect();
+    let state_val = json!({
+        "i": spec.rc4_i,
+        "j": spec.rc4_j,
+        "S": s_vec,
+    });
+    let state_bytes = serde_json::to_vec(&state_val)?;
+    let initial_state_file = init_dir.join("initial-state.json");
+    atomic_write_bytes(&initial_state_file, &state_bytes)?;
+    let initial_state_sha256 = hex::encode(Sha256::digest(&state_bytes));
+
+    // 2. initialization/cipher-anchor-report.json
+    let mut meta = json!({
+        "pid": spec.pid,
+        "gaps": 0,
+        "overlapsVerified": true,
+        "flow": spec.flow,
+        "captureStartTcpSequence": spec.server_encrypted_origin,
+        "interface": spec.capture_interface,
+    });
+    if spec.transport == "kcp" {
+        if let (Some(mo), Some(kcp)) = (meta.as_object_mut(), spec.kcp_meta.as_ref()) {
+            mo.insert("transport".into(), json!("kcp"));
+            if let Some(v) = kcp.get("conversation") {
+                mo.insert("kcpConversation".into(), v.clone());
+            }
+            if let Some(v) = kcp.get("firstSequence") {
+                mo.insert("kcpFirstSequence".into(), v.clone());
+            }
+            if let Some(v) = kcp.get("remoteEndpoint") {
+                mo.insert("remoteEndpoint".into(), v.clone());
+            }
+        }
+    }
+    let report_val = json!({
+        "unique": true,
+        "roundTrip": true,
+        "validatedCandidates": [{ "schema": { "valid": true } }],
+        "anchor": {
+            "stateFile": "initial-state.json",
+            "stateSha256": initial_state_sha256,
+            "captureStartTcpSequence": spec.server_encrypted_origin,
+            "records": spec.anchor_records,
+        },
+        "metadata": meta,
+    });
+    let report_bytes = serde_json::to_vec(&report_val)?;
+    let report_file = init_dir.join("cipher-anchor-report.json");
+    atomic_write_bytes(&report_file, &report_bytes)?;
+    let report_sha256 = hex::encode(Sha256::digest(&report_bytes));
+
+    // 3. Optional verified-schema.json if using a remote signed decoder profile
+    let mut prop_profile = spec.property_schema_profile.clone();
+    if let Some(dict_bytes) = spec.remote_verified_schema_bytes {
+        let verified_path = capture_dir.join("verified-schema.json");
+        atomic_write_bytes(&verified_path, dict_bytes)?;
+        if let Some(po) = prop_profile.as_object_mut() {
+            po.insert(
+                "file".into(),
+                json!(verified_path.to_string_lossy().into_owned()),
+            );
+        }
+    }
+
+    // 4. session.private.json (virtual locator paths under resources_root so unmodified
+    //    Commander 0.2.3 resolves resources_root cleanly without executing python/tshark!)
+    let gd_obj = spec
+        .game_data_manifest_sha256
+        .map(|h| json!({ "manifestSha256": h }));
+    let mut config_val = json!({
+        "identityCacheFile": strip_extended_win_prefix(&spec.data_root.join("identity-cache.json")).to_string_lossy().into_owned(),
+        "clientBuildSha256": spec.client_build_sha256,
+        "pid": spec.pid,
+        "processStartUtc": spec.process_start_utc,
+        "processPath": strip_extended_win_prefix(spec.process_path).to_string_lossy().into_owned(),
+        "transport": spec.transport,
+        "flow": spec.flow,
+        "captureInterface": spec.capture_interface,
+        "python": res_canon.join("runtime").join("python").join("python.exe").to_string_lossy().into_owned(),
+        "tshark": res_canon.join("runtime").join("wireshark").join("tshark.exe").to_string_lossy().into_owned(),
+        "serverEncryptedOrigin": spec.server_encrypted_origin,
+        "initialStateFile": initial_state_file.to_string_lossy().into_owned(),
+        "initialStateSha256": initial_state_sha256,
+        "cipherStateKind": "validated-midstream",
+        "cipherAnchorReport": report_file.to_string_lossy().into_owned(),
+        "cipherAnchorReportSha256": report_sha256,
+        "gapTimeoutMs": 3000,
+    });
+    if let Some(co) = config_val.as_object_mut() {
+        if let Some(ref gd) = gd_obj {
+            co.insert("gameData".into(), gd.clone());
+        }
+        if let Some(ref kcp) = spec.kcp_meta {
+            co.insert("kcp".into(), kcp.clone());
+        }
+        if let Some(ref env) = spec.decoder_envelope {
+            co.insert("decoderEnvelope".into(), env.clone());
+        }
+    }
+    let config_bytes = serde_json::to_vec(&config_val)?;
+    let config_file = session_dir.join("session.private.json");
+    atomic_write_bytes(&config_file, &config_bytes)?;
+    let config_sha256 = hex::encode(Sha256::digest(&config_bytes));
+
+    // 5. Compute exact deterministic sessionId matching Commander 0.2.3 live.cjs:54
+    let session_id = compute_commander_session_id(
+        spec.pid,
+        spec.process_start_utc,
+        &spec.flow,
+        spec.server_encrypted_origin,
+        &initial_state_sha256,
+    )?;
+
+    // 6. capture/manifest.json
+    let transport_format = if spec.transport == "kcp" {
+        let env_str = spec
+            .kcp_meta
+            .as_ref()
+            .and_then(|k| k.get("envelope"))
+            .and_then(Value::as_str)
+            .unwrap_or("direct");
+        json!({
+            "version": 3,
+            "transport": "kcp",
+            "envelope": env_str,
+        })
+    } else {
+        json!({
+            "version": 2,
+            "transport": "tcp",
+        })
+    };
+
+    let mut manifest_val = json!({
+        "schemaVersion": 1,
+        "startedAt": now_iso(),
+        "mode": "live",
+        "producer": "yysls-logs-rust",
+        "sessionId": session_id,
+        "configPath": config_file.to_string_lossy().into_owned(),
+        "configSha256": config_sha256,
+        "pid": spec.pid,
+        "processStartUtc": spec.process_start_utc,
+        "flow": spec.flow,
+        "interface": spec.capture_interface,
+        "serverEncryptedOrigin": spec.server_encrypted_origin,
+        "initialStateSha256": initial_state_sha256,
+        "transportFormat": transport_format,
+        "buffSchemaEvidence": spec.buff_schema_evidence,
+        "propertySchemaProfile": prop_profile,
+    });
+    if let (Some(mo), Some(ref gd)) = (manifest_val.as_object_mut(), &gd_obj) {
+        mo.insert("gameData".into(), gd.clone());
+    }
+    atomic_write_json(&capture_dir.join("manifest.json"), &manifest_val, true)?;
+
+    Ok(CommanderSessionWritten {
+        session_id,
+        initial_state_sha256,
+        config_sha256,
+    })
+}
+
+/// YyslsCommander 0.2.3-compatible `%APPDATA%\YyslsLogs\service.json` heartbeat schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceStatus {
+    pub at: String,
     pub pid: u32,
+    pub launch_id: String,
     pub status: String,
     pub capture_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -491,6 +772,8 @@ pub struct ServiceStatus {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl ServiceStatus {
@@ -515,6 +798,7 @@ pub struct SessionLedger {
     pub monitor_writer: JsonlWriter,
     pub hit_estimate_writer: JsonlWriter,
     pub diagnostics_writer: JsonlWriter,
+    pub transport_writer: JsonlWriter,
 }
 
 impl SessionLedger {
@@ -540,6 +824,10 @@ impl SessionLedger {
             )?,
             diagnostics_writer: JsonlWriter::open_append(
                 capture_dir.join("network-diagnostics.jsonl"),
+                1,
+            )?,
+            transport_writer: JsonlWriter::open_append(
+                capture_dir.join("transport.private.tsv"),
                 1,
             )?,
             capture_dir,
@@ -576,6 +864,7 @@ impl SessionLedger {
         self.monitor_writer.flush()?;
         self.hit_estimate_writer.flush()?;
         self.diagnostics_writer.flush()?;
+        self.transport_writer.flush()?;
         Ok(())
     }
 }

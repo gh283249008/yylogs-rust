@@ -43,6 +43,12 @@ $rustChannelSrc = Join-Path $Workspace 'ci\rust-update-channel.json'
 if (Test-Path -LiteralPath $rustChannelSrc) {
     Copy-Item -Force -LiteralPath $rustChannelSrc -Destination (Join-Path $stage 'resources\config\rust-update-channel.json')
 }
+$appMarkerSrc = Join-Path $Workspace 'ci\app-package-marker.json'
+if (Test-Path -LiteralPath $appMarkerSrc) {
+    $appMarkerDir = Join-Path $stage 'resources\app'
+    New-Item -ItemType Directory -Force -Path $appMarkerDir | Out-Null
+    Copy-Item -Force -LiteralPath $appMarkerSrc -Destination (Join-Path $appMarkerDir 'package.json')
+}
 Set-Content -Path (Join-Path $stage 'VERSION.txt') -Value $Version -Encoding UTF8
 
 # Generate build-manifest.json with exact file hashes

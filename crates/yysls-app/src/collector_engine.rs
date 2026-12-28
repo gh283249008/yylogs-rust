@@ -18,7 +18,7 @@ use yysls_capture::kcp_stream::{
     parse_segments, unwrap_datagram, KcpEndpoint, KcpStream,
 };
 use yysls_capture::late_attach::{
-    align_kcp_midstream, align_tcp_midstream, AlignedKcpStream, AlignedTcpStream,
+    align_kcp_midstream_opts, align_tcp_midstream_opts, AlignedKcpStream, AlignedTcpStream,
 };
 use yysls_capture::npcap::{
     extract_npcap_installer_url, npcap_dll_path, parse_tcp_tsv_row, verify_authenticode_trust,
@@ -30,7 +30,7 @@ use yysls_capture::ordered_cipher::{
 };
 use yysls_capture::rc4::Rc4State;
 use yysls_config::crypto::sha256_hex;
-use yysls_config::AppConfigBundle;
+use yysls_config::{AppConfigBundle, PROTOCOL_DESCRIPTORS};
 use yysls_domain::attribution_stream::{
     parse_rfc3339_ms, AttributionEstimateSnapshot, CumulativeCounterActor,
     CumulativeCounterSnapshot, SimpleRdpsStream,
@@ -66,7 +66,8 @@ use yysls_proto::msgpack_dec::{
 use yysls_proto::wire::verify_rpc_bodies_offline;
 use yysls_storage::http_win::WinHttpClient;
 use yysls_storage::{
-    atomic_write_json, now_iso, CaptureLocationConfig, IdentityCache, ServiceStatus, SessionLedger,
+    atomic_write_json, now_iso, strip_extended_win_prefix, write_commander_session_files,
+    CaptureLocationConfig, CommanderSessionSpec, IdentityCache, ServiceStatus, SessionLedger,
 };
 
 pub fn now_ms() -> f64 {
@@ -241,6 +242,7 @@ pub struct LivePipelineState {
     pub buff_feed: BuffMonitorFeed,
     pub boss_hp_feed: BossHpFeed,
     pub identities: HashMap<String, String>,
+    pub identity_sources: HashMap<String, String>,
     pub ledger: Option<SessionLedger>,
     pub record_ordinal: u64,
     pub damage_seq: u64,
@@ -259,6 +261,7 @@ impl LivePipelineState {
         mode: String,
         client_build_sha: Option<&str>,
         game_data_sha: Option<String>,
+        remote_schema: Option<&yysls_config::schema_profiles::RemoteVerifiedSchema>,
         monitor_selection: &[MonitorSelectionItem],
         ledger: Option<SessionLedger>,
     ) -> Result<Self> {
@@ -274,7 +277,7 @@ impl LivePipelineState {
             resources_root,
             client_build_sha,
             game_data_sha.as_deref(),
-            None,
+            remote_schema,
         )?;
         let decoder = LiveProtoDecoder::new(
             resources_root,
@@ -318,6 +321,7 @@ impl LivePipelineState {
             buff_feed,
             boss_hp_feed,
             identities: HashMap::new(),
+            identity_sources: HashMap::new(),
             ledger,
             record_ordinal: 0,
             damage_seq: 0,
@@ -331,9 +335,23 @@ impl LivePipelineState {
     pub fn handle_transport_gap(&mut self) {
         let reset = self.decoder.transport_gap();
         self.rdps.mark_gap();
+        self.recorded.reset();
+        let at = now_iso();
         for ev in &reset.monitor_events {
+            let mut ev_full = ev.clone();
+            if let Some(o) = ev_full.as_object_mut() {
+                o.entry("schemaVersion").or_insert_with(|| json!(1));
+                o.entry("source")
+                    .or_insert_with(|| json!({ "mode": self.mode, "sessionId": self.session_id }));
+                o.entry("observedAt").or_insert_with(|| json!(at));
+                o.entry("transportRecordOrdinal")
+                    .or_insert_with(|| json!(self.record_ordinal));
+            }
             self.buff_feed
-                .consume(ev, Some(&self.session_id), now_ms());
+                .consume(&ev_full, Some(&self.session_id), now_ms());
+            if let Some(ref mut ledger) = self.ledger {
+                let _ = ledger.monitor_writer.write_value(&ev_full);
+            }
         }
         let gap_attr = json!({ "status": "invalidated", "reason": "transport_gap" });
         self.boss_hp_feed
@@ -356,6 +374,10 @@ impl LivePipelineState {
             if !row.id_hash.is_empty() && !row.name.trim().is_empty() {
                 self.identities
                     .insert(row.id_hash.clone(), row.name.clone());
+                if !row.name_source.is_empty() {
+                    self.identity_sources
+                        .insert(row.id_hash.clone(), row.name_source.clone());
+                }
                 changed = true;
             }
         }
@@ -364,7 +386,10 @@ impl LivePipelineState {
                 if let Ok(rows) = names_from_match_wrapper(&w.data, w.method_index) {
                     for r in rows {
                         if !r.id_hash.is_empty() && !r.name.trim().is_empty() {
-                            self.identities.insert(r.id_hash, r.name);
+                            self.identities.insert(r.id_hash.clone(), r.name);
+                            if !r.name_source.is_empty() {
+                                self.identity_sources.insert(r.id_hash, r.name_source);
+                            }
                             changed = true;
                         }
                     }
@@ -408,6 +433,16 @@ impl LivePipelineState {
                         clk.end_observed_at = Some(observed_at.to_string());
                     }
                 }
+            } else if kind == "encounter-identity" {
+                if let Some(ref mut clk) = self.active_clock {
+                    let sh = ev_full
+                        .get("spaceHash")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !sh.is_empty() && clk.space_hash == sh && clk.end_observed_at.is_none() {
+                        clk.identity_context = Some(ev_full.clone());
+                    }
+                }
             }
             self.rdps.observe_encounter(&ev_full);
             self.boss_hp_feed
@@ -425,6 +460,9 @@ impl LivePipelineState {
         for ev in &out.attribute_events {
             let mut ev_full = ev.clone();
             if let Some(o) = ev_full.as_object_mut() {
+                o.entry("schemaVersion").or_insert_with(|| json!(1));
+                o.entry("source")
+                    .or_insert_with(|| json!({ "mode": self.mode, "sessionId": self.session_id }));
                 o.entry("observedAt").or_insert_with(|| json!(observed_at));
                 o.entry("transportRecordOrdinal")
                     .or_insert_with(|| json!(ord));
@@ -448,6 +486,9 @@ impl LivePipelineState {
         for ev in &out.buff_events {
             let mut ev_full = ev.clone();
             if let Some(o) = ev_full.as_object_mut() {
+                o.entry("schemaVersion").or_insert_with(|| json!(1));
+                o.entry("source")
+                    .or_insert_with(|| json!({ "mode": self.mode, "sessionId": self.session_id }));
                 o.entry("observedAt").or_insert_with(|| json!(observed_at));
                 o.entry("transportRecordOrdinal")
                     .or_insert_with(|| json!(ord));
@@ -462,10 +503,19 @@ impl LivePipelineState {
             }
         }
         for ev in &out.monitor_events {
+            let mut ev_full = ev.clone();
+            if let Some(o) = ev_full.as_object_mut() {
+                o.entry("schemaVersion").or_insert_with(|| json!(1));
+                o.entry("source")
+                    .or_insert_with(|| json!({ "mode": self.mode, "sessionId": self.session_id }));
+                o.entry("observedAt").or_insert_with(|| json!(observed_at));
+                o.entry("transportRecordOrdinal")
+                    .or_insert_with(|| json!(ord));
+            }
             self.buff_feed
-                .consume(ev, Some(&self.session_id), obs_ms);
+                .consume(&ev_full, Some(&self.session_id), obs_ms);
             if let Some(ref mut ledger) = self.ledger {
-                let _ = ledger.monitor_writer.write_value(ev);
+                let _ = ledger.monitor_writer.write_value(&ev_full);
             }
         }
 
@@ -611,6 +661,22 @@ impl LivePipelineState {
                     }
 
                     if let Some(ref mut ledger) = self.ledger {
+                        let source_obj = json!({
+                            "mode": self.mode,
+                            "sessionId": self.session_id,
+                            "gameData": { "manifestSha256": self.game_data_sha },
+                        });
+                        let clock_val = self.active_clock.as_ref().map(|clk| {
+                            json!({
+                                "sessionId": clk.session_id,
+                                "source": source_obj,
+                                "spaceHash": clk.space_hash,
+                                "startObservedAt": clk.start_observed_at,
+                                "endObservedAt": clk.end_observed_at,
+                                "npcNo": clk.npc_no,
+                                "identityContext": clk.identity_context,
+                            })
+                        });
                         let snap_val = json!({
                             "schemaVersion": 1,
                             "observedAt": observed_at,
@@ -619,27 +685,45 @@ impl LivePipelineState {
                             "sequence": self.stats_seq,
                             "npcNo": stat.npc_no,
                             "timeCostSeconds": stat.time_cost_seconds,
-                            "source": {
-                                "mode": self.mode,
-                                "sessionId": self.session_id,
-                                "gameData": { "manifestSha256": self.game_data_sha },
-                            },
+                            "source": source_obj,
                             "health": { "status": "healthy", "session": "valid", "gap": false, "stale": false },
-                            "encounterClock": self.active_clock,
-                            "actors": stat.actors.iter().map(|a| json!({
-                                "idHash": a.id_hash,
-                                "damage": a.damage,
-                                "heal": a.heal,
-                                "absorbDmg": a.absorb_dmg,
-                            })).collect::<Vec<_>>(),
+                            "encounterClock": clock_val,
+                            "actors": stat.actors.iter().map(|a| {
+                                let mut ao = json!({
+                                    "idHash": a.id_hash,
+                                    "damage": a.damage,
+                                    "heal": a.heal,
+                                    "absorbDmg": a.absorb_dmg,
+                                });
+                                if let Some(name) = self.identities.get(&a.id_hash) {
+                                    if let Some(m) = ao.as_object_mut() {
+                                        m.insert("name".into(), json!(name));
+                                        if let Some(ns) = self.identity_sources.get(&a.id_hash) {
+                                            m.insert("nameSource".into(), json!(ns));
+                                        }
+                                    }
+                                }
+                                ao
+                            }).collect::<Vec<_>>(),
                         });
                         let _ = ledger.write_latest(&snap_val);
                         let id_arr: Vec<Value> = self
                             .identities
                             .iter()
-                            .map(|(k, v)| json!({ "idHash": k, "name": v }))
+                            .map(|(k, v)| {
+                                let mut row = json!({ "idHash": k, "name": v, "observedAt": observed_at });
+                                if let Some(ns) = self.identity_sources.get(k) {
+                                    if let Some(m) = row.as_object_mut() {
+                                        m.insert("nameSource".into(), json!(ns));
+                                    }
+                                }
+                                row
+                            })
                             .collect();
-                        let _ = ledger.write_identities(&json!({ "names": id_arr }));
+                        let _ = ledger.write_identities(&json!({
+                            "source": { "sessionId": self.session_id, "mode": self.mode },
+                            "names": id_arr,
+                        }));
                         let est_val = serde_json::to_value(&applied).ok();
                         let _ = ledger
                             .battle_archive
@@ -801,6 +885,47 @@ enum AlignedInit {
     Kcp(AlignedKcpStream),
 }
 
+fn to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn format_tcp_tsv_line(p: &ParsedTcpPacket) -> String {
+    format!(
+        "{}\t{:.6}\t0\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        p.frame,
+        p.time_secs,
+        p.src,
+        p.sport,
+        p.dst,
+        p.dport,
+        p.seq,
+        p.data.len(),
+        u8::from(p.syn),
+        u8::from(p.fin),
+        u8::from(p.rst),
+        to_hex_lower(&p.data),
+    )
+}
+
+fn format_udp_tsv_line(p: &ParsedRawUdpPacket) -> String {
+    format!(
+        "{}\t{:.6}\t0\t{}\t{}\t{}\t{}\t{}",
+        p.frame,
+        p.time_secs,
+        p.src,
+        p.sport,
+        p.dst,
+        p.dport,
+        to_hex_lower(&p.data),
+    )
+}
+
 fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     let deadline = std::time::Instant::now() + total;
     while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
@@ -820,6 +945,7 @@ pub fn run_live_capture_service(
     selection: Arc<std::sync::Mutex<Vec<MonitorSelectionItem>>>,
     manual_subject: Arc<std::sync::Mutex<Option<String>>>,
 ) {
+    let launch_id = format!("rust-{}-{}", std::process::id(), now_ms() as u64);
     let send_status = |status: &str, message: &str, detail: &str, active: bool| {
         let _ = tx.send(CollectorUiEvent::Status {
             status: status.to_string(),
@@ -827,8 +953,11 @@ pub fn run_live_capture_service(
             detail: detail.to_string(),
             capture_active: active,
         });
+        let now_str = now_iso();
         let svc = ServiceStatus {
+            at: now_str.clone(),
             pid: std::process::id(),
+            launch_id: launch_id.clone(),
             status: status.to_string(),
             capture_active: active,
             session_id: None,
@@ -839,9 +968,10 @@ pub fn run_live_capture_service(
             buff_events_path: None,
             attribute_events_path: None,
             monitor_events_path: None,
-            updated_at: now_iso(),
+            updated_at: now_str,
             version: Some(yysls_config::APP_VERSION.to_string()),
             message: Some(message.to_string()),
+            detail: Some(detail.to_string()),
         };
         let _ = svc.write(&data_root);
     };
@@ -964,8 +1094,8 @@ pub fn run_live_capture_service(
             },
         );
 
-        let profile = match resolved {
-            ClientResolveResult::Resolved { profile, .. } => profile,
+        let (profile, approved_remote) = match resolved {
+            ClientResolveResult::Resolved { profile, approved, .. } => (profile, approved),
             ClientResolveResult::WaitingCharacter { .. } => {
                 send_status(
                     "waiting-character",
@@ -1254,22 +1384,25 @@ pub fn run_live_capture_service(
             {
                 last_align_try = std::time::Instant::now();
                 last_tried_bytes = init_payload_bytes;
+                let allow_low_fallback = elapsed_post >= Duration::from_secs(7);
                 let res = if is_kcp {
-                    align_kcp_midstream(
+                    align_kcp_midstream_opts(
                         &init_udp,
                         &cand,
                         &rc4_snapshot,
                         snapshot_time_secs,
+                        allow_low_fallback,
                         |bodies, min_rec| verify_rpc_bodies_offline(bodies, min_rec).valid,
                     )
                     .ok()
                     .flatten()
                     .map(AlignedInit::Kcp)
                 } else {
-                    align_tcp_midstream(
+                    align_tcp_midstream_opts(
                         &init_tcp,
                         &rc4_snapshot,
                         snapshot_time_secs,
+                        allow_low_fallback,
                         |bodies, min_rec| verify_rpc_bodies_offline(bodies, min_rec).valid,
                     )
                     .ok()
@@ -1300,17 +1433,130 @@ pub fn run_live_capture_service(
         next_hint.save(&hint_path);
         routing_hint = Some(next_hint);
 
-        let session_id = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
-            .format("%Y-%m-%dT%H-%M-%S-000Z")
-            .to_string();
-        let capture_root = resolve_capture_root(&data_root);
-        let session_dir = capture_root.join(&session_id);
+        // Session folder follows exact 0.5.12 + YyslsCommander 0.2.3 convention: YYYY-MM-DDTHH-MM-SS-MMMZ-<pid>
+        let session_dir_name = format!(
+            "{}-{}",
+            chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
+                .format("%Y-%m-%dT%H-%M-%S-%3fZ"),
+            game.pid
+        );
+        let capture_root = strip_extended_win_prefix(
+            &fs::canonicalize(resolve_capture_root(&data_root))
+                .unwrap_or_else(|_| resolve_capture_root(&data_root)),
+        );
+        let session_dir = capture_root.join(&session_dir_name);
+
+        // Pre-resolve schema dictionary metadata so manifest.json & session.private.json match Commander 0.2.3
+        let remote_schema_ref = approved_remote.as_ref().map(|a| &a.schema);
+        let schema_meta_json = bundle
+            .schema_profiles
+            .load_dictionary(
+                &resources_root,
+                Some(&image_sha256),
+                gd_sha.as_deref(),
+                remote_schema_ref,
+            )
+            .ok()
+            .map(|sd| {
+                let mut obj = json!({
+                    "id": sd.id,
+                    "count": sd.count,
+                    "file": sd.file,
+                    "sha256": sd.sha256,
+                    "clientBuildSha256": image_sha256,
+                    "legacyReplayFallback": sd.legacy_replay_fallback,
+                });
+                if let (Some(o), Some(ref gd)) = (obj.as_object_mut(), &gd_sha) {
+                    o.insert("gameDataSha256".into(), json!(gd));
+                }
+                obj
+            })
+            .unwrap_or_else(|| json!({}));
+
+        let buff_schema_evidence: Vec<Value> = PROTOCOL_DESCRIPTORS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, rel)| {
+                bundle
+                    .descriptor_hashes
+                    .get(i)
+                    .map(|h| json!({ "file": rel, "sha256": h }))
+            })
+            .collect();
+
+        let (transport_str, flow_val, origin_u64, kcp_meta_val, anchor_ref) = match &aligned {
+            AlignedInit::Tcp(a) => (
+                "tcp",
+                json!({
+                    "clientAddress": a.flow.dst,
+                    "clientPort": a.flow.dport,
+                    "serverAddress": a.flow.src,
+                    "serverPort": a.flow.sport,
+                }),
+                a.origin,
+                None,
+                &a.anchor,
+            ),
+            AlignedInit::Kcp(a) => (
+                "kcp",
+                json!({
+                    "clientAddress": a.dst,
+                    "clientPort": a.dport,
+                    "serverAddress": a.src,
+                    "serverPort": a.sport,
+                }),
+                0u64,
+                Some(json!({
+                    "conversation": a.conversation,
+                    "firstSequence": a.first_sequence,
+                    "envelope": a.envelope.as_str(),
+                    "remoteEndpoint": kcp_ep.as_ref().map(|e| json!({
+                        "address": e.address,
+                        "port": e.port,
+                    })),
+                })),
+                &a.anchor,
+            ),
+        };
+
+        let commander_written = write_commander_session_files(&CommanderSessionSpec {
+            session_dir: &session_dir,
+            data_root: &data_root,
+            resources_root: &resources_root,
+            pid: game.pid,
+            process_start_utc: &game.process_start_utc,
+            process_path: &game.module_path,
+            client_build_sha256: &image_sha256,
+            game_data_manifest_sha256: gd_sha.as_deref(),
+            transport: transport_str,
+            flow: flow_val,
+            capture_interface: cand.interface(),
+            server_encrypted_origin: origin_u64,
+            kcp_meta: kcp_meta_val,
+            rc4_i: anchor_ref.state_at_start.i as u32,
+            rc4_j: anchor_ref.state_at_start.j as u32,
+            rc4_s: &anchor_ref.state_at_start.s,
+            anchor_records: anchor_ref.records,
+            buff_schema_evidence,
+            property_schema_profile: schema_meta_json,
+            decoder_envelope: approved_remote
+                .as_ref()
+                .and_then(|a| serde_json::to_value(&a.envelope).ok()),
+            remote_verified_schema_bytes: approved_remote
+                .as_ref()
+                .map(|a| a.schema.dictionary_bytes.as_slice()),
+        });
+
+        let session_id = match commander_written {
+            Ok(w) => w.session_id,
+            Err(_) => session_dir_name.clone(),
+        };
         let source = json!({
             "mode": "live",
             "sessionId": session_id,
             "gameData": { "manifestSha256": gd_sha },
         });
-        let ledger = SessionLedger::open(&session_dir, source).ok();
+        let ledger = SessionLedger::open(&session_dir, source.clone()).ok();
         let mut last_sel_snapshot = selection.lock().unwrap().clone();
         // Manual subject selection is per-session only; clear stale value from prior session.
         if let Ok(mut g) = manual_subject.lock() {
@@ -1324,6 +1570,7 @@ pub fn run_live_capture_service(
             "live".to_string(),
             Some(&image_sha256),
             gd_sha.clone(),
+            remote_schema_ref,
             &last_sel_snapshot,
             ledger,
         ) else {
@@ -1333,47 +1580,84 @@ pub fn run_live_capture_service(
         };
         for (k, v) in &id_cache.names {
             pipe.identities.insert(k.clone(), v.name.clone());
+            if let Some(ref ns) = v.source {
+                if ns.starts_with("wire.") {
+                    pipe.identity_sources.insert(k.clone(), ns.clone());
+                }
+            }
         }
 
-        // Write YyslsCommander-compatible service.json
+        // Write initial latest.json + identities.json immediately so Commander 0.2.3 never hits ENOENT
+        if let Some(ref ledger) = pipe.ledger {
+            let now_str = now_iso();
+            let _ = ledger.write_latest(&json!({
+                "schemaVersion": 1,
+                "observedAt": now_str,
+                "publishedAt": now_str,
+                "npcNo": null,
+                "timeCostSeconds": 0,
+                "sequence": 0,
+                "source": source,
+                "health": { "status": "healthy", "session": "valid", "gap": false, "stale": false },
+                "actors": [],
+            }));
+            let id_arr: Vec<Value> = pipe
+                .identities
+                .iter()
+                .map(|(k, v)| json!({ "idHash": k, "name": v }))
+                .collect();
+            let _ = ledger.write_identities(&json!({
+                "source": { "sessionId": session_id, "mode": "live" },
+                "names": id_arr,
+            }));
+        }
+
+        // Write YyslsCommander 0.2.3-compatible service.json heartbeat (refreshed every 2s!)
         let cap_dir = session_dir.join("capture");
-        let svc = ServiceStatus {
-            pid: std::process::id(),
-            status: "capturing".to_string(),
-            capture_active: true,
-            session_id: Some(session_id.clone()),
-            session_dir: Some(session_dir.to_string_lossy().into_owned()),
-            capture_dir: Some(cap_dir.to_string_lossy().into_owned()),
-            latest_path: Some(cap_dir.join("latest.json").to_string_lossy().into_owned()),
-            encounter_events_path: Some(
-                cap_dir
-                    .join("encounter-events.jsonl")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            buff_events_path: Some(
-                cap_dir
-                    .join("buff-events.jsonl")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            attribute_events_path: Some(
-                cap_dir
-                    .join("attribute-events.jsonl")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            monitor_events_path: Some(
-                cap_dir
-                    .join("monitor-events.jsonl")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            updated_at: now_iso(),
-            version: Some(yysls_config::APP_VERSION.to_string()),
-            message: Some("实时采集中".to_string()),
+        let write_capturing_heartbeat = |cap_dir: &Path, session_dir: &Path, session_id: &str| {
+            let now_str = now_iso();
+            let svc = ServiceStatus {
+                at: now_str.clone(),
+                pid: std::process::id(),
+                launch_id: launch_id.clone(),
+                status: "capturing".to_string(),
+                capture_active: true,
+                session_id: Some(session_id.to_string()),
+                session_dir: Some(session_dir.to_string_lossy().into_owned()),
+                capture_dir: Some(cap_dir.to_string_lossy().into_owned()),
+                latest_path: Some(cap_dir.join("latest.json").to_string_lossy().into_owned()),
+                encounter_events_path: Some(
+                    cap_dir
+                        .join("encounter-events.jsonl")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                buff_events_path: Some(
+                    cap_dir
+                        .join("buff-events.jsonl")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                attribute_events_path: Some(
+                    cap_dir
+                        .join("attribute-events.jsonl")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                monitor_events_path: Some(
+                    cap_dir
+                        .join("monitor-events.jsonl")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                updated_at: now_str,
+                version: Some(yysls_config::APP_VERSION.to_string()),
+                message: Some("实时采集中".to_string()),
+                detail: Some(format!("已对齐会话 · 被动单连接采集 ({})", proto)),
+            };
+            let _ = svc.write(&data_root);
         };
-        let _ = svc.write(&data_root);
+        write_capturing_heartbeat(&cap_dir, &session_dir, &session_id);
         let _ = tx.send(CollectorUiEvent::Status {
             status: "capturing".to_string(),
             message: "实时采集中".to_string(),
@@ -1419,6 +1703,13 @@ pub fn run_live_capture_service(
                             && t.dst == a.flow.dst
                             && t.dport == a.flow.dport
                         {
+                            if !t.is_connection_boundary() && !t.data.is_empty() {
+                                if let Some(ref mut ledger) = pipe.ledger {
+                                    let _ = ledger
+                                        .transport_writer
+                                        .write_raw_line(&format_tcp_tsv_line(&t));
+                                }
+                            }
                             let _ = oc.push(
                                 CipherPacket {
                                     seq: t.seq as u64,
@@ -1458,6 +1749,13 @@ pub fn run_live_capture_service(
                         if let Ok(un) = unwrap_datagram(&u.data, kcp_ep.as_ref(), Some(a.envelope))
                         {
                             if let Ok(segs) = parse_segments(un.body) {
+                                if segs.iter().all(|s| s.conversation == a.conversation) {
+                                    if let Some(ref mut ledger) = pipe.ledger {
+                                        let _ = ledger
+                                            .transport_writer
+                                            .write_raw_line(&format_udp_tsv_line(&u));
+                                    }
+                                }
                                 for seg in segs {
                                     if seg.conversation != a.conversation {
                                         continue;
@@ -1522,6 +1820,11 @@ pub fn run_live_capture_service(
                             if tcp.data.is_empty() {
                                 continue;
                             }
+                            if let Some(ref mut ledger) = pipe.ledger {
+                                let _ = ledger
+                                    .transport_writer
+                                    .write_raw_line(&format_tcp_tsv_line(&tcp));
+                            }
                             if oc
                                 .push(
                                     CipherPacket {
@@ -1565,6 +1868,13 @@ pub fn run_live_capture_service(
                             let Ok(segs) = parse_segments(unwrapped.body) else {
                                 continue;
                             };
+                            if segs.iter().all(|s| s.conversation == a.conversation) {
+                                if let Some(ref mut ledger) = pipe.ledger {
+                                    let _ = ledger
+                                        .transport_writer
+                                        .write_raw_line(&format_udp_tsv_line(&udp));
+                                }
+                            }
                             let mut kcp_err = false;
                             for seg in segs {
                                 if seg.conversation != a.conversation {
@@ -1693,12 +2003,14 @@ pub fn run_live_capture_service(
                 }
             }
 
-            // Periodically verify game process & bound connection are still alive (auto re-attach on reconnect!)
+            // Periodically verify game process & bound connection are still alive + refresh Commander 0.2.3 heartbeat (<8s)
             if last_bind_check.elapsed() >= Duration::from_secs(2) {
                 last_bind_check = std::time::Instant::now();
                 let kcp_pair = kcp_ep.as_ref().map(|e| (e.address.as_str(), e.port));
                 match discover_game(Some(game.pid), Some(game.process_start_filetime), kcp_pair) {
-                    DiscoveryStatus::Running(cur) if still_bound(&cur, &cand) => {}
+                    DiscoveryStatus::Running(cur) if still_bound(&cur, &cand) => {
+                        write_capturing_heartbeat(&cap_dir, &session_dir, &session_id);
+                    }
                     _ => {
                         send_status(
                             "reconnecting",
@@ -1715,7 +2027,12 @@ pub fn run_live_capture_service(
         stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
 
         for (k, v) in &pipe.identities {
-            id_cache.record(k, v, Some("live"));
+            let src = pipe
+                .identity_sources
+                .get(k)
+                .map(|s| s.as_str())
+                .or(Some("live"));
+            id_cache.record(k, v, src);
         }
         let _ = id_cache.save(&data_root.join("identity-cache.json"));
         if let Some(ref mut ledger) = pipe.ledger {
@@ -1754,6 +2071,7 @@ pub fn replay_saved_tsv_with_rc4(
         "replay".to_string(),
         client_build_sha,
         game_data_sha,
+        None,
         &selection,
         None,
     )?;
