@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -425,6 +425,7 @@ impl SourceReader {
     }
 
     fn resolve_capture_file(capture_dir: &Path, rel: &str) -> Option<(PathBuf, bool)> {
+        if !is_analysis_file(rel) { return None; }
         let plain = capture_dir.join(rel);
         if plain.is_file() {
             return Some((plain, false));
@@ -772,6 +773,13 @@ pub fn assemble_yylogs_file(
     limits: &UploadFormatLimits,
     destination: &Path,
 ) -> Result<u64> {
+    anyhow::ensure!(manifest.files.len() <= limits.file_count, "分析文件数量超过上传包上限");
+    let mut expanded = 0u64;
+    for member in &manifest.files {
+        assert_member_sizes(member, limits)?;
+        expanded = expanded.checked_add(member.raw_size).filter(|n| *n <= limits.expanded_package_bytes)
+            .ok_or_else(|| anyhow!("解压后总大小超过上限"))?;
+    }
     let header = serde_json::to_vec(manifest)?;
     if header.len() as u64 > limits.manifest_bytes {
         bail!("Manifest too large");
@@ -798,6 +806,17 @@ pub fn assemble_yylogs_file(
         let _ = fs::remove_file(&assembled);
     }
     Ok(fs::metadata(destination)?.len())
+}
+
+pub(crate) fn package_workspace(destination: &Path, operation: &str) -> Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = destination.parent() { fs::create_dir_all(parent)?; }
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos();
+    let work = destination.with_extension(format!("{operation}-{}-{stamp}-{}", std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    // Cleanup must only ever operate on a directory owned by this build.
+    fs::create_dir(&work)?;
+    Ok(work)
 }
 
 /// Exact port of `modules/storage/upload-package.cjs` (`createUploadPackage`).
@@ -875,15 +894,7 @@ where
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    let work_dir = destination.with_extension(format!(
-        "work-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    fs::create_dir_all(&work_dir)?;
+    let work_dir = package_workspace(destination, "work")?;
 
     let res = (|| -> Result<PackageBuildResult> {
         let payload_path = work_dir.join("payload.bin");
@@ -1022,60 +1033,16 @@ where
     if destination.exists() {
         bail!("Destination already exists");
     }
-    let selected_set: HashSet<String> = selected_paths.iter().cloned().collect();
-    if selected_set.is_empty() {
-        bail!("请至少勾选一场战斗");
-    }
-
-    // Load battles/index.jsonl and filter to selected entries
-    let mut index_entries: Vec<(Value, String)> = Vec::new();
-    reader.each_jsonl("battles/index.jsonl", None, |row| {
-        if let Some(p) = row.get("path").and_then(Value::as_str).map(str::to_string) {
-            if selected_set.contains(&p) {
-                index_entries.push((row, p));
-            }
-        }
-        Ok(true)
-    })?;
-    if index_entries.is_empty() {
-        bail!("未找到勾选的战斗记录");
-    }
-
-    // Compute time windows per selected battle for sidecar filtering
-    let mut windows: Vec<(i64, i64)> = Vec::new();
-    let mut battle_jsons: BTreeMap<String, Value> = BTreeMap::new();
-    for (_, bpath) in &index_entries {
-        let rel = format!("battles/{bpath}/battle.json");
-        if let Some(bj) = reader.read_json(&rel)? {
-            let start = bj
-                .get("clock")
-                .and_then(|c| c.get("startObservedAt"))
-                .and_then(Value::as_str)
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.timestamp_millis());
-            let end = bj
-                .get("clock")
-                .and_then(|c| c.get("endObservedAt"))
-                .or_else(|| bj.get("statistics").and_then(|s| s.get("observedAt")))
-                .and_then(Value::as_str)
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.timestamp_millis());
-            if let (Some(s), Some(e)) = (start, end) {
-                windows.push((s - 65_000, e + 15_000));
-            }
-            battle_jsons.insert(bpath.clone(), bj);
-        }
-    }
-
-    let work_dir = destination.with_extension(format!("filter-{}", std::process::id()));
-    fs::create_dir_all(&work_dir)?;
+    let selection = crate::selection::Selection::read(reader, selected_paths)?;
+    let index_entries = &selection.entries;
+    let work_dir = package_workspace(destination, "filter")?;
 
     let res = (|| -> Result<PackageBuildResult> {
         let payload_path = work_dir.join("payload.bin");
         let mut payload_file = File::create(&payload_path)?;
 
         let mut plan: Vec<String> = vec!["battles/index.jsonl".to_string()];
-        for (_, bpath) in &index_entries {
+        for (_, bpath) in index_entries {
             for leaf in ["battle.json", "statistics.jsonl", "snapshots.jsonl"] {
                 let rel = format!("battles/{bpath}/{leaf}");
                 if reader.has(&rel) {
@@ -1084,7 +1051,7 @@ where
             }
         }
         for sidecar in SIDECARS {
-            if reader.has(sidecar) {
+            if reader.has(sidecar) || (*sidecar == "fight-outcome-events.jsonl" && !selection.completions.is_empty()) {
                 plan.push((*sidecar).to_string());
             }
         }
@@ -1103,47 +1070,24 @@ where
         for (idx, rel) in plan.iter().enumerate() {
             let mut w = GzipMemberWriter::create(&work_dir, rel)?;
             if rel == "battles/index.jsonl" {
-                for (entry, _) in &index_entries {
+                for (entry, _) in index_entries {
                     let s = serde_json::to_string(entry)?;
                     w.write_chunk(s.as_bytes())?;
                     w.write_chunk(b"\n")?;
                 }
-            } else if rel.ends_with(".json") {
-                if let Some(v) = reader.read_json(rel)? {
-                    let s = serde_json::to_string(&v)?;
-                    w.write_chunk(s.as_bytes())?;
-                } else {
-                    w.write_chunk(b"{}")?;
-                }
-            } else if rel.starts_with("battles/") || rel == "fight-outcome-events.jsonl" || rel == "settlement-details.jsonl" {
+            } else if rel == "identities.json" || (rel.starts_with("battles/") && rel.ends_with(".json")) {
+                // Retain the source object order for older revision digests.
+                let raw = reader.read_json_bytes(rel)?.context("缺少战斗元数据")?;
+                let _: Value = serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))?;
+                w.write_chunk(&raw)?;
+            } else if rel.starts_with("battles/") {
                 reader.each_jsonl(rel, None, |row| {
-                    let s = serde_json::to_string(&row)?;
-                    w.write_chunk(s.as_bytes())?;
+                    w.write_chunk(&serde_json::to_vec(&row)?)?;
                     w.write_chunk(b"\n")?;
                     Ok(true)
                 })?;
             } else {
-                // Time-window filter large event sidecars
-                reader.each_jsonl(rel, None, |row| {
-                    let keep = if windows.is_empty() {
-                        true
-                    } else if let Some(ts) = row
-                        .get("observedAt")
-                        .and_then(Value::as_str)
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|d| d.timestamp_millis())
-                    {
-                        windows.iter().any(|(lo, hi)| ts >= *lo && ts <= *hi)
-                    } else {
-                        true
-                    };
-                    if keep {
-                        let s = serde_json::to_string(&row)?;
-                        w.write_chunk(s.as_bytes())?;
-                        w.write_chunk(b"\n")?;
-                    }
-                    Ok(true)
-                })?;
+                selection.write_sidecar(reader, rel, &mut w)?;
             }
             let member = w.finish_append_to(&mut payload_file)?;
             manifest.files.push(member);

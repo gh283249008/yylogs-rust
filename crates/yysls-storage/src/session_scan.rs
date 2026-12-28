@@ -382,17 +382,14 @@ pub fn compute_outcomes(
     map
 }
 
-pub fn inspect_reader_battles(
+pub(crate) fn load_battle_index(
     reader: &mut SourceReader,
-    schemas: &SchemaProfilesCatalog,
-    scoped: &ScopedCatalog,
-    display_names: &EncounterDisplayNamesConfig,
-    challenge_ids: &HashSet<i64>,
-) -> Result<InspectedBattles> {
+) -> Result<(Vec<LoadedBattle>, HashMap<String, BattleOutcomeInfo>)> {
     let mut index_rows = Vec::new();
     let mut seen_paths = HashSet::new();
     reader.each_jsonl("battles/index.jsonl", None, |row| {
         if let Some(p) = row.get("path").and_then(Value::as_str).map(str::to_string) {
+            anyhow::ensure!(crate::yylogs_pkg::is_valid_battle_key(&p), "无效的战斗索引路径");
             if seen_paths.insert(p.clone()) {
                 index_rows.push((row, p));
             }
@@ -413,12 +410,17 @@ pub fn inspect_reader_battles(
     }
 
     let mut outcome_events = Vec::new();
-    if reader.has("fight-outcome-events.jsonl") {
+    for source in ["fight-outcome-events.jsonl", "encounter-events.jsonl"] {
+        if !reader.has(source) { continue; }
         reader.each_jsonl(
-            "fight-outcome-events.jsonl",
+            source,
             Some("dungeon-completed"),
             |row| {
-                if row.get("kind").and_then(Value::as_str) == Some("dungeon-completed") {
+                if row.get("kind").and_then(Value::as_str) == Some("dungeon-completed")
+                    && row.get("initial").and_then(Value::as_bool) == Some(false)
+                    && row.get("spaceHash").and_then(Value::as_str).is_some_and(|v| !v.is_empty())
+                    && row.get("observedAt").and_then(Value::as_str).and_then(parse_ms).is_some()
+                {
                     outcome_events.push(row);
                 }
                 Ok(true)
@@ -429,6 +431,17 @@ pub fn inspect_reader_battles(
     let raw_battles: Vec<Value> = loaded.iter().map(|x| x.battle.clone()).collect();
     let outcomes = compute_outcomes(&raw_battles, &outcome_events);
 
+    Ok((loaded, outcomes))
+}
+
+pub fn inspect_reader_battles(
+    reader: &mut SourceReader,
+    schemas: &SchemaProfilesCatalog,
+    scoped: &ScopedCatalog,
+    display_names: &EncounterDisplayNamesConfig,
+    challenge_ids: &HashSet<i64>,
+) -> Result<InspectedBattles> {
+    let (loaded, outcomes) = load_battle_index(reader)?;
     let mut summaries = Vec::with_capacity(loaded.len());
     for (idx, item) in loaded.iter().enumerate() {
         let b = &item.battle;
@@ -446,7 +459,7 @@ pub fn inspect_reader_battles(
         let start_ms = start_iso.as_deref().and_then(parse_ms).unwrap_or(f64::NAN);
         let end_ms = b
             .get("clock")
-            .and_then(|c| c.get("endObservedAt"))
+            .and_then(|c| c.get("endObservedAt")).filter(|v| v.is_string())
             .or_else(|| b.get("statistics").and_then(|s| s.get("observedAt")))
             .and_then(Value::as_str)
             .and_then(parse_ms)

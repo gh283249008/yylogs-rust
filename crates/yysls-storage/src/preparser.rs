@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
@@ -1551,7 +1550,7 @@ where
     }
     let chosen: Vec<LoadedBattle> = if let Some(sel) = selected_paths {
         if sel.is_empty() {
-            inspected.loaded
+            bail!("请至少勾选一场战斗");
         } else {
             let set: HashSet<&str> = sel.iter().map(String::as_str).collect();
             let filtered: Vec<LoadedBattle> = inspected
@@ -1647,15 +1646,7 @@ where
     }
     let revisions_doc = json!({ "schemaVersion": 1, "revisions": merged_revs });
 
-    let work_dir = destination.with_extension(format!(
-        "parse-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    fs::create_dir_all(&work_dir)?;
+    let work_dir = crate::yylogs_pkg::package_workspace(destination, "parse")?;
 
     let res = (|| -> Result<PackageBuildResult> {
         let mut spill = SpillStore::create(&work_dir.join("fights.spill"))?;

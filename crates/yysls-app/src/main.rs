@@ -79,6 +79,17 @@ fn dispatch() -> Result<()> {
         return verify::run_verify_saved_capture(&cap_dir, &out_dir);
     }
 
+    if let Some(source) = verify::resolve_arg_path(&args, "--verify-selection") {
+        let selected: Vec<_> = args.windows(2).filter(|args| args[0] == "--battle")
+            .map(|args| args[1].to_owned()).collect();
+        let output = verify::resolve_arg_path(&args, "--out")
+            .ok_or_else(|| anyhow::anyhow!("--verify-selection requires --out"))?;
+        return verify::run_verify_selection(&source, &selected, &output);
+    }
+    if args.iter().any(|a| a.starts_with("--verify-")) {
+        anyhow::bail!("unknown or incomplete verification arguments");
+    }
+
     // If respawned by an updating prior instance, wait for it to exit cleanly before applying update & taking mutex
     wait_for_parent_exit(&args);
 

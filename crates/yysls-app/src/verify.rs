@@ -556,6 +556,37 @@ pub fn verify_all_schema_dictionaries() -> Result<Value> {
     }))
 }
 
+/// Round-trip a subset of an existing package or saved directory without a UI or any network calls.
+pub fn run_verify_selection(source: &Path, selected: &[String], output: &Path) -> Result<()> {
+    let limits = UploadFormatLimits::default();
+    let mut input = yysls_storage::SourceReader::open(source, false, limits.clone())?;
+    let path = output.join("verify-selection.yylogs");
+    let report = output.join("verify-selection.parsed.yylogs");
+    anyhow::ensure!(!path.exists() && !report.exists(), "choose an unused output directory");
+    let raw = yysls_storage::export_filtered_package(&mut input, &path, selected, &limits, |_| {})?;
+    let index = inspect_package(&path, &limits)?;
+    index.verify_members(|| false)?;
+    let bundle = AppConfigBundle::load(&resolve_resources_root())?;
+    let ctx = PreparserContext {
+        schemas: &bundle.schema_profiles, scoped: &bundle.scoped_catalog,
+        display_names: &bundle.encounter_display_names, activity_lead_ins: &bundle.activity_lead_ins,
+        rdps_legacy: &bundle.rdps_legacy, rdps_v49: &bundle.rdps_v49,
+        baseline: &bundle.baseline, limits: limits.clone(),
+    };
+    let parsed = create_parsed_from_source(&path, &report, None, false, &ctx, |_| {})?;
+    let info = inspect_package(&report, &limits)?;
+    info.verify_members(|| false)?;
+    let requested: std::collections::HashSet<_> = selected.iter().map(String::as_str).collect();
+    for package in [&info, &index] {
+        let paths: std::collections::HashSet<_> = package.by_path.keys()
+            .filter_map(|p| p.strip_prefix("battles/")?.strip_suffix("/battle.json")).collect();
+        anyhow::ensure!(paths == requested && !paths.is_empty(), "selected fight mismatch");
+    }
+    println!("{}", json!({"passed":true, "fights":requested.len(), "rawBytes":raw.bytes,
+        "parsedBytes":parsed.bytes, "rawWarnings":raw.warnings.len()}));
+    Ok(())
+}
+
 pub fn run_verify_configs() -> Result<()> {
     let v = verify_all_schema_dictionaries()?;
     println!("{}", serde_json::to_string_pretty(&v)?);

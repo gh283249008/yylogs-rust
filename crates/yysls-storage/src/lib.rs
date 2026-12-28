@@ -1,6 +1,7 @@
 pub mod http_win;
 pub mod ledger;
 pub mod preparser;
+mod selection;
 pub mod session_scan;
 pub mod updater;
 pub mod upload_client;
