@@ -1,0 +1,23 @@
+[package]
+name = "yysls-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "yysls-logs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+yysls-config = { path = "../yysls-config" }
+yysls-memory = { path = "../yysls-memory" }
+yysls-capture = { path = "../yysls-capture" }
+yysls-proto = { path = "../yysls-proto" }
+yysls-domain = { path = "../yysls-domain" }
+yysls-storage = { path = "../yysls-storage" }
+yysls-overlay = { path = "../yysls-overlay" }

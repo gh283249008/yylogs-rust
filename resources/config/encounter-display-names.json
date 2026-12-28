@@ -1,0 +1,2996 @@
+{
+  "schemaVersion": 1,
+  "legacyWithoutMarker": "existing-catalog-only",
+  "profiles": {
+    "94a090d784fc4f1d5dd479ee818d024d3da0c1e6889f89a236da94cdb28f09d9": {
+      "schemaProfileIds": [
+        "cn-20261021-r64304-preset10207",
+        "cn-20261106-preset10269"
+      ],
+      "entries": [
+        {
+          "bossName": "桃靥剑姬",
+          "match": {
+            "dungeonSid": 188,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 116,
+            "npcTemplateNo": 24900001,
+            "customValueId": 6930060,
+            "serialId": 26,
+            "dungeonSerialId": 26
+          },
+          "evidence": {
+            "entityRowSha256": "b3342cf514f1c1e4f1fe75b5958db7b19a8c161724edac83bc299ccb58c3b5b1",
+            "billboardRowSha256": "128315258f60a2f36310d86ae581736db6a51345d5451c916b6f224bb2c6fbb7",
+            "locale": {
+              "id": "6232988482257382769",
+              "text": "桃靥剑姬",
+              "file": "locale/translate_words_map_zh_cn",
+              "page": 878,
+              "slot": 63,
+              "offset": 9624,
+              "length": 12,
+              "pageSha256": "b54906f970931dc4f52b8e497ae67e8a5fdedf57b9028f309604872eaa399f0a"
+            }
+          }
+        },
+        {
+          "bossName": "耶律阿不里",
+          "match": {
+            "dungeonSid": 189,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 117,
+            "npcTemplateNo": 210000200,
+            "customValueId": 6930063,
+            "serialId": 100,
+            "dungeonSerialId": 100
+          },
+          "evidence": {
+            "entityRowSha256": "0b4fdfe3e1321ffcc327242b72e02c583151a2c169dfd41e8248376cb56244a9",
+            "billboardRowSha256": "beeb89273688b48d25c36dae5c01d85e44ff38ef85a4b26cd04f5febc53ae0ff",
+            "locale": {
+              "id": "-4641622659831485768",
+              "text": "耶律阿不里",
+              "file": "locale/translate_words_map_zh_cn",
+              "page": 1397,
+              "slot": 90,
+              "offset": 13493,
+              "length": 15,
+              "pageSha256": "147d4c46690031f58c498bd193f53d19bee66d0c0ed72df49422ad527e259c96"
+            }
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 258,
+            "dungeonGameId": 602,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000132,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "2a747eea21c2247701a2a7e31e80dadb3520ed7bc526e3778c53643c906ca6d0",
+              "locale": {
+                "id": "-614792456993917894",
+                "text": "多人巫女-10人-挑战竞速",
+                "ref": {
+                  "key": "-614792456993917894",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 103155,
+                  "file": 1008,
+                  "page": 417,
+                  "offset": 16240,
+                  "length": 48
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "92bdb2a385f9272c3ee1649b2f9430321fce2b212fa076d99b20ca7c2669ebb5",
+                "pageSha256": "70c5fcf619ab434f26862b36fa82d13dbccaca3f91f1e25fd21903a191178a12"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 257,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "51c7b210cbc4b2bd4616fbc49091396b6aa867888885742c97ed0df63b33b115",
+              "locale": {
+                "id": "6465872213562201846",
+                "text": "多人巫女-10人",
+                "ref": {
+                  "key": "6465872213562201846",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 115842,
+                  "file": 1008,
+                  "page": 457,
+                  "offset": 992,
+                  "length": 32
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "326101724566658460fe9d17f6eff84a5a82d0ba04d54c97a01f334c357049b0",
+                "pageSha256": "ffcecc95d3bba7290d2e972cd6e7e0a92d35bb30fe92c1bf40738f51ff1845aa"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 263,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "7753de59079aa0aacf1524065a0cbdfe200259228a7b949f32447e4f5483f2d0",
+            "billboardRowSha256": "ea0d10b8d137e70582e635f796e8fb293ccba1bbe1b24ded2098601de53b08e6",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "af8de07018250ba041a0b17dd632d8201d2d192c050a36751616b5eba2ace868",
+              "locale": {
+                "id": "2940747839455321418",
+                "text": "多人-扫地童子-5人",
+                "ref": {
+                  "key": "2940747839455321418",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 181765,
+                  "file": 1008,
+                  "page": 437,
+                  "offset": 9888,
+                  "length": 32
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "c920a8406de3a909c41714ba920dc230dd39020e720e7abc09a212a1700db19b",
+                "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "枕月",
+          "match": {
+            "dungeonSid": 259,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 152,
+            "npcTemplateNo": 117000001,
+            "customValueId": null,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "entityRowSha256": "36b23b891d978c8c0c6ca779bc62ec7321f40f205aab86d1a2e7f9de4dd432dd",
+            "billboardRowSha256": "82be8dbf4cc6eeb8c4d4fdeff83891afd31270f971a1c9719f258f16f1e61f48",
+            "locale": {
+              "id": "5207912733523151262",
+              "text": "枕月",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "5207912733523151262",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 141644,
+                "file": 1008,
+                "page": 450,
+                "offset": 4336,
+                "length": 16
+              },
+              "rowSha256": "5c2688a5539ce5250e8ef1a31d049fe5ef3b339efe48d12125461d671b5ee616",
+              "pageSha256": "a6c5b1166b4ecf80063675eb97b66718805367142ed707b202358f0c6200740b"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "29d08f77b5610cfe1f328c8cabb173f471a7d4ce60f2ffb33fc3e4e74cf53e3a",
+              "locale": {
+                "id": "-7525513649017609876",
+                "text": "多人水母-10人",
+                "ref": {
+                  "key": "-7525513649017609876",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 41174,
+                  "file": 1007,
+                  "page": 1288,
+                  "offset": 6560,
+                  "length": 32
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "8773ab08eed1e4bf5b521286274de50c6017d16abe70375a3562e2a6c4d7ba88",
+                "pageSha256": "ce36a57628ac65fb993f5d9205cf97e45096510f3496e1300d7de15a0cddae99"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 256,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005002,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "967541095874f8041814ecea6e974887c7546ec7477e59934f394a8e86872227",
+              "locale": {
+                "id": "-6580138805949784788",
+                "text": "多人-迷踪守宫--5人-挑战竞速",
+                "ref": {
+                  "key": "-6580138805949784788",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 134862,
+                  "file": 1009,
+                  "page": 160,
+                  "offset": 880,
+                  "length": 48
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "a77bd6d216e15da405b4729fd3848a327a26a3b07961f366a748e985a8d89461",
+                "pageSha256": "fc02f21f8e4909af2770bc86cfea4799d3483f06a9e32dfadf32dc7067dd9dcc"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 265,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000032,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "7753de59079aa0aacf1524065a0cbdfe200259228a7b949f32447e4f5483f2d0",
+            "billboardRowSha256": "ea0d10b8d137e70582e635f796e8fb293ccba1bbe1b24ded2098601de53b08e6",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "f2ee165309770b1a5fb6b08200771bf49acc4f00c19fb901ecb820f7c0405a2f",
+              "locale": {
+                "id": "3188302633277464200",
+                "text": "多人-扫地童子-5人-挑战竞速",
+                "ref": {
+                  "key": "3188302633277464200",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 211685,
+                  "file": 1008,
+                  "page": 439,
+                  "offset": 1600,
+                  "length": 48
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "a34c098c93b21978d31b03c32a24b6dab041570a0033a97b9eee413512281fa7",
+                "pageSha256": "ae4c24b4f47e700fa8a522e0bb13b14de47a62f44bb405fa413f8ab2592c00fc"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 261,
+            "dungeonGameId": 603,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000131,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "2af53a75a526369089b47b6fabf2187a6a23da3fc7dbd73c2596e1585253b759",
+              "locale": {
+                "id": "3906102718315653659",
+                "text": "多人巫女-10人-普通竞速",
+                "ref": {
+                  "key": "3906102718315653659",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 75777,
+                  "file": 1008,
+                  "page": 443,
+                  "offset": 1312,
+                  "length": 48
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "eb23599497bf40403b4849bde144b4bfc0b2d100464e71287b238bd730d1b461",
+                "pageSha256": "665431c0dbc627f7c9d4866d852b907a410e2b5df99f2bb763e5e12878c9ccd3"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 264,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000031,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "7753de59079aa0aacf1524065a0cbdfe200259228a7b949f32447e4f5483f2d0",
+            "billboardRowSha256": "ea0d10b8d137e70582e635f796e8fb293ccba1bbe1b24ded2098601de53b08e6",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "93ec650e4b58992a16ffe1ba8b6dbc82d119135919d50f2e4c6d246c405c03ad",
+              "locale": {
+                "id": "-6353725471520659282",
+                "text": "多人-扫地童子-5人-普通竞速",
+                "ref": {
+                  "key": "-6353725471520659282",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 81437,
+                  "file": 1008,
+                  "page": 386,
+                  "offset": 10576,
+                  "length": 48
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "f266357f51a8c907c2ea50253bb8b85fcbc182538cfaeb5d4e7c0f994699faa7",
+                "pageSha256": "aa0557310a96daf6c4961cfee420c5f36b345da06ca1cd1aacc4fc3072f0a686"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 255,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005001,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "60b0ad44531c06bcd838f70d838625cd204cfaa7161eb15189885b0097e635ea",
+              "locale": {
+                "id": "-5760121700931535371",
+                "text": "多人-迷踪守宫--5人-普通竞速",
+                "ref": {
+                  "key": "-5760121700931535371",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 62251,
+                  "file": 1009,
+                  "page": 160,
+                  "offset": 6592,
+                  "length": 48
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "a9f5e47a38b4af0ff85d661d86b9c2fe6d2f890f7250c5ffc7eabef6543f76db",
+                "pageSha256": "fc02f21f8e4909af2770bc86cfea4799d3483f06a9e32dfadf32dc7067dd9dcc"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 254,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 11983,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "33d7ac8a216a18dac1784caba7a3ba8b2f3cb86366e01fea9a6413b8c2300a47",
+              "locale": {
+                "id": "797821039238503361",
+                "text": "多人-迷踪守宫--5人",
+                "ref": {
+                  "key": "797821039238503361",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 11983,
+                  "slot": 75973,
+                  "file": 1008,
+                  "page": 425,
+                  "offset": 13344,
+                  "length": 32
+                },
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "rowSha256": "48406f93214ec279dfbde89f71408d90da15ce4b475fb05480fcadaee6420679",
+                "pageSha256": "bf57ee4716e96430f5d2d0dec181bee5af9cc2443c424cb1194d3d199b464e98"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        }
+      ]
+    },
+    "df00f6a4d7933baee1b38e6fb72427e2fa583d43999ca0325fd555eb96d70053": {
+      "schemaProfileIds": [
+        "cn-20261128-df00f6-preset10487"
+      ],
+      "entries": [
+        {
+          "bossName": "桃靥剑姬",
+          "match": {
+            "dungeonSid": 188,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 116,
+            "npcTemplateNo": 24900001,
+            "customValueId": 6930060,
+            "serialId": 26,
+            "dungeonSerialId": 26
+          },
+          "evidence": {
+            "entityRowSha256": "b3342cf514f1c1e4f1fe75b5958db7b19a8c161724edac83bc299ccb58c3b5b1",
+            "billboardRowSha256": "128315258f60a2f36310d86ae581736db6a51345d5451c916b6f224bb2c6fbb7",
+            "locale": {
+              "id": "6232988482257382769",
+              "text": "桃靥剑姬",
+              "file": "locale/translate_words_map_zh_cn",
+              "page": 878,
+              "slot": 63,
+              "offset": 9624,
+              "length": 12,
+              "pageSha256": "b54906f970931dc4f52b8e497ae67e8a5fdedf57b9028f309604872eaa399f0a"
+            }
+          }
+        },
+        {
+          "bossName": "耶律阿不里",
+          "match": {
+            "dungeonSid": 189,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 117,
+            "npcTemplateNo": 210000200,
+            "customValueId": 6930063,
+            "serialId": 100,
+            "dungeonSerialId": 100
+          },
+          "evidence": {
+            "entityRowSha256": "0b4fdfe3e1321ffcc327242b72e02c583151a2c169dfd41e8248376cb56244a9",
+            "billboardRowSha256": "beeb89273688b48d25c36dae5c01d85e44ff38ef85a4b26cd04f5febc53ae0ff",
+            "locale": {
+              "id": "-4641622659831485768",
+              "text": "耶律阿不里",
+              "file": "locale/translate_words_map_zh_cn",
+              "page": 1397,
+              "slot": 90,
+              "offset": 13493,
+              "length": 15,
+              "pageSha256": "147d4c46690031f58c498bd193f53d19bee66d0c0ed72df49422ad527e259c96"
+            }
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 258,
+            "dungeonGameId": 602,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000132,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "2a747eea21c2247701a2a7e31e80dadb3520ed7bc526e3778c53643c906ca6d0",
+              "locale": {
+                "id": "-614792456993917894",
+                "text": "多人巫女-10人-挑战竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-614792456993917894",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 103155,
+                  "file": 1008,
+                  "page": 417,
+                  "offset": 16240,
+                  "length": 48
+                },
+                "rowSha256": "92bdb2a385f9272c3ee1649b2f9430321fce2b212fa076d99b20ca7c2669ebb5",
+                "pageSha256": "70c5fcf619ab434f26862b36fa82d13dbccaca3f91f1e25fd21903a191178a12"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 257,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "51c7b210cbc4b2bd4616fbc49091396b6aa867888885742c97ed0df63b33b115",
+              "locale": {
+                "id": "6465872213562201846",
+                "text": "多人巫女-10人",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "6465872213562201846",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 115844,
+                  "file": 1008,
+                  "page": 457,
+                  "offset": 992,
+                  "length": 32
+                },
+                "rowSha256": "326101724566658460fe9d17f6eff84a5a82d0ba04d54c97a01f334c357049b0",
+                "pageSha256": "ffcecc95d3bba7290d2e972cd6e7e0a92d35bb30fe92c1bf40738f51ff1845aa"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 263,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "f2c022112d1683f841bba7f680c2de0b38747e049f1afcbf7a97aa8014925dfe",
+            "billboardRowSha256": "633e53eb8e691072fff74863843c9fb09784a1bbb7a060aeb1fd76bd64107f3c",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "08b9687e19b18e6d00669a62ae32f6cc79a8730c6fe2a4588a8a00776f3cd26b",
+              "locale": {
+                "id": "2940747839455321418",
+                "text": "多人-扫地童子-5人",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "2940747839455321418",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 181766,
+                  "file": 1008,
+                  "page": 437,
+                  "offset": 9888,
+                  "length": 32
+                },
+                "rowSha256": "c920a8406de3a909c41714ba920dc230dd39020e720e7abc09a212a1700db19b",
+                "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "枕月",
+          "match": {
+            "dungeonSid": 259,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 152,
+            "npcTemplateNo": 117000001,
+            "customValueId": null,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "entityRowSha256": "36b23b891d978c8c0c6ca779bc62ec7321f40f205aab86d1a2e7f9de4dd432dd",
+            "billboardRowSha256": "82be8dbf4cc6eeb8c4d4fdeff83891afd31270f971a1c9719f258f16f1e61f48",
+            "locale": {
+              "id": "5207912733523151262",
+              "text": "枕月",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "5207912733523151262",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 141645,
+                "file": 1008,
+                "page": 450,
+                "offset": 4336,
+                "length": 16
+              },
+              "rowSha256": "5c2688a5539ce5250e8ef1a31d049fe5ef3b339efe48d12125461d671b5ee616",
+              "pageSha256": "a6c5b1166b4ecf80063675eb97b66718805367142ed707b202358f0c6200740b"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "7c956964af432c92ed1412119c8f0b13bc1b6c027d977432b1b85fe52e8ce6d2",
+              "locale": {
+                "id": "-7525513649017609876",
+                "text": "多人水母-10人",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-7525513649017609876",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 41174,
+                  "file": 1007,
+                  "page": 1288,
+                  "offset": 6560,
+                  "length": 32
+                },
+                "rowSha256": "8773ab08eed1e4bf5b521286274de50c6017d16abe70375a3562e2a6c4d7ba88",
+                "pageSha256": "ce36a57628ac65fb993f5d9205cf97e45096510f3496e1300d7de15a0cddae99"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 256,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005002,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "ff75457cca1df34d4997c2833426875bbb1c5cc0f793724455b20be81c12a020",
+              "locale": {
+                "id": "-6580138805949784788",
+                "text": "多人-迷踪守宫--5人-挑战竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-6580138805949784788",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 134862,
+                  "file": 1009,
+                  "page": 745,
+                  "offset": 1088,
+                  "length": 48
+                },
+                "rowSha256": "a77bd6d216e15da405b4729fd3848a327a26a3b07961f366a748e985a8d89461",
+                "pageSha256": "62f28cdfc08a2eb9e0f50a93a44525760d30aedcbbdadffc2dc3157c97f5ecfa"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 265,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000032,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "f2c022112d1683f841bba7f680c2de0b38747e049f1afcbf7a97aa8014925dfe",
+            "billboardRowSha256": "633e53eb8e691072fff74863843c9fb09784a1bbb7a060aeb1fd76bd64107f3c",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "f2ee165309770b1a5fb6b08200771bf49acc4f00c19fb901ecb820f7c0405a2f",
+              "locale": {
+                "id": "3188302633277464200",
+                "text": "多人-扫地童子-5人-挑战竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "3188302633277464200",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 211685,
+                  "file": 1008,
+                  "page": 439,
+                  "offset": 1600,
+                  "length": 48
+                },
+                "rowSha256": "a34c098c93b21978d31b03c32a24b6dab041570a0033a97b9eee413512281fa7",
+                "pageSha256": "ae4c24b4f47e700fa8a522e0bb13b14de47a62f44bb405fa413f8ab2592c00fc"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 261,
+            "dungeonGameId": 603,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000131,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "2af53a75a526369089b47b6fabf2187a6a23da3fc7dbd73c2596e1585253b759",
+              "locale": {
+                "id": "3906102718315653659",
+                "text": "多人巫女-10人-普通竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "3906102718315653659",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 75777,
+                  "file": 1008,
+                  "page": 443,
+                  "offset": 1312,
+                  "length": 48
+                },
+                "rowSha256": "eb23599497bf40403b4849bde144b4bfc0b2d100464e71287b238bd730d1b461",
+                "pageSha256": "665431c0dbc627f7c9d4866d852b907a410e2b5df99f2bb763e5e12878c9ccd3"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 264,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000031,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "f2c022112d1683f841bba7f680c2de0b38747e049f1afcbf7a97aa8014925dfe",
+            "billboardRowSha256": "633e53eb8e691072fff74863843c9fb09784a1bbb7a060aeb1fd76bd64107f3c",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "93ec650e4b58992a16ffe1ba8b6dbc82d119135919d50f2e4c6d246c405c03ad",
+              "locale": {
+                "id": "-6353725471520659282",
+                "text": "多人-扫地童子-5人-普通竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-6353725471520659282",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 81437,
+                  "file": 1008,
+                  "page": 386,
+                  "offset": 10576,
+                  "length": 48
+                },
+                "rowSha256": "f266357f51a8c907c2ea50253bb8b85fcbc182538cfaeb5d4e7c0f994699faa7",
+                "pageSha256": "aa0557310a96daf6c4961cfee420c5f36b345da06ca1cd1aacc4fc3072f0a686"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 255,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005001,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "6aef9f61776c764005472634c4c0d43257b3c563c14c884e781b5833dd4a1883",
+              "locale": {
+                "id": "-5760121700931535371",
+                "text": "多人-迷踪守宫--5人-普通竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-5760121700931535371",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 62251,
+                  "file": 1009,
+                  "page": 747,
+                  "offset": 12320,
+                  "length": 48
+                },
+                "rowSha256": "a9f5e47a38b4af0ff85d661d86b9c2fe6d2f890f7250c5ffc7eabef6543f76db",
+                "pageSha256": "bc6c432d9ab1e29c474fb97b9ddb7d72baf305ae2221e866c0ed7b5f99f6567f"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 254,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12465,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "6624d245160cab94ed920855713bae48c2ebb367625dfb8f2b5feeba1bcb6b90",
+              "locale": {
+                "id": "797821039238503361",
+                "text": "多人-迷踪守宫--5人",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "797821039238503361",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12465,
+                  "slot": 75973,
+                  "file": 1008,
+                  "page": 425,
+                  "offset": 13344,
+                  "length": 32
+                },
+                "rowSha256": "48406f93214ec279dfbde89f71408d90da15ce4b475fb05480fcadaee6420679",
+                "pageSha256": "bf57ee4716e96430f5d2d0dec181bee5af9cc2443c424cb1194d3d199b464e98"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        }
+      ]
+    },
+    "34ee586c1ca412f83dc82162900a62a90227bd49b392b1656f77a17d28aac0c2": {
+      "schemaProfileIds": [
+        "cn-20261212-34ee58-preset10487"
+      ],
+      "entries": [
+        {
+          "bossName": "桃靥剑姬",
+          "match": {
+            "dungeonSid": 188,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 116,
+            "npcTemplateNo": 24900001,
+            "customValueId": 6930060,
+            "serialId": 26,
+            "dungeonSerialId": 26
+          },
+          "evidence": {
+            "entityRowSha256": "b3342cf514f1c1e4f1fe75b5958db7b19a8c161724edac83bc299ccb58c3b5b1",
+            "billboardRowSha256": "128315258f60a2f36310d86ae581736db6a51345d5451c916b6f224bb2c6fbb7",
+            "locale": {
+              "id": "6232988482257382769",
+              "text": "桃靥剑姬",
+              "file": "locale/translate_words_map_zh_cn",
+              "page": 878,
+              "slot": 63,
+              "offset": 9624,
+              "length": 12,
+              "pageSha256": "b54906f970931dc4f52b8e497ae67e8a5fdedf57b9028f309604872eaa399f0a"
+            }
+          }
+        },
+        {
+          "bossName": "耶律阿不里",
+          "match": {
+            "dungeonSid": 189,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 117,
+            "npcTemplateNo": 210000200,
+            "customValueId": 6930063,
+            "serialId": 100,
+            "dungeonSerialId": 100
+          },
+          "evidence": {
+            "entityRowSha256": "0b4fdfe3e1321ffcc327242b72e02c583151a2c169dfd41e8248376cb56244a9",
+            "billboardRowSha256": "beeb89273688b48d25c36dae5c01d85e44ff38ef85a4b26cd04f5febc53ae0ff",
+            "locale": {
+              "id": "-4641622659831485768",
+              "text": "耶律阿不里",
+              "file": "locale/translate_words_map_zh_cn",
+              "page": 1397,
+              "slot": 90,
+              "offset": 13493,
+              "length": 15,
+              "pageSha256": "147d4c46690031f58c498bd193f53d19bee66d0c0ed72df49422ad527e259c96"
+            }
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 258,
+            "dungeonGameId": 602,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000132,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "2a747eea21c2247701a2a7e31e80dadb3520ed7bc526e3778c53643c906ca6d0",
+              "locale": {
+                "id": "-614792456993917894",
+                "text": "多人巫女-10人-挑战竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-614792456993917894",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 103155,
+                  "file": 1008,
+                  "page": 417,
+                  "offset": 16240,
+                  "length": 48
+                },
+                "rowSha256": "92bdb2a385f9272c3ee1649b2f9430321fce2b212fa076d99b20ca7c2669ebb5",
+                "pageSha256": "70c5fcf619ab434f26862b36fa82d13dbccaca3f91f1e25fd21903a191178a12"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 257,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "51c7b210cbc4b2bd4616fbc49091396b6aa867888885742c97ed0df63b33b115",
+              "locale": {
+                "id": "6465872213562201846",
+                "text": "多人巫女-10人",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "6465872213562201846",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 115846,
+                  "file": 1008,
+                  "page": 457,
+                  "offset": 992,
+                  "length": 32
+                },
+                "rowSha256": "326101724566658460fe9d17f6eff84a5a82d0ba04d54c97a01f334c357049b0",
+                "pageSha256": "ffcecc95d3bba7290d2e972cd6e7e0a92d35bb30fe92c1bf40738f51ff1845aa"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 263,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "f2c022112d1683f841bba7f680c2de0b38747e049f1afcbf7a97aa8014925dfe",
+            "billboardRowSha256": "633e53eb8e691072fff74863843c9fb09784a1bbb7a060aeb1fd76bd64107f3c",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "08b9687e19b18e6d00669a62ae32f6cc79a8730c6fe2a4588a8a00776f3cd26b",
+              "locale": {
+                "id": "2940747839455321418",
+                "text": "多人-扫地童子-5人",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "2940747839455321418",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 181766,
+                  "file": 1008,
+                  "page": 437,
+                  "offset": 9888,
+                  "length": 32
+                },
+                "rowSha256": "c920a8406de3a909c41714ba920dc230dd39020e720e7abc09a212a1700db19b",
+                "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "枕月",
+          "match": {
+            "dungeonSid": 259,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 152,
+            "npcTemplateNo": 117000001,
+            "customValueId": null,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "entityRowSha256": "36b23b891d978c8c0c6ca779bc62ec7321f40f205aab86d1a2e7f9de4dd432dd",
+            "billboardRowSha256": "82be8dbf4cc6eeb8c4d4fdeff83891afd31270f971a1c9719f258f16f1e61f48",
+            "locale": {
+              "id": "5207912733523151262",
+              "text": "枕月",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "5207912733523151262",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 141645,
+                "file": 1008,
+                "page": 450,
+                "offset": 4336,
+                "length": 16
+              },
+              "rowSha256": "5c2688a5539ce5250e8ef1a31d049fe5ef3b339efe48d12125461d671b5ee616",
+              "pageSha256": "a6c5b1166b4ecf80063675eb97b66718805367142ed707b202358f0c6200740b"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "7c956964af432c92ed1412119c8f0b13bc1b6c027d977432b1b85fe52e8ce6d2",
+              "locale": {
+                "id": "-7525513649017609876",
+                "text": "多人水母-10人",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-7525513649017609876",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 41174,
+                  "file": 1007,
+                  "page": 1288,
+                  "offset": 6560,
+                  "length": 32
+                },
+                "rowSha256": "8773ab08eed1e4bf5b521286274de50c6017d16abe70375a3562e2a6c4d7ba88",
+                "pageSha256": "ce36a57628ac65fb993f5d9205cf97e45096510f3496e1300d7de15a0cddae99"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 256,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005002,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "ff75457cca1df34d4997c2833426875bbb1c5cc0f793724455b20be81c12a020",
+              "locale": {
+                "id": "-6580138805949784788",
+                "text": "多人-迷踪守宫--5人-挑战竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-6580138805949784788",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 134862,
+                  "file": 1009,
+                  "page": 745,
+                  "offset": 1088,
+                  "length": 48
+                },
+                "rowSha256": "a77bd6d216e15da405b4729fd3848a327a26a3b07961f366a748e985a8d89461",
+                "pageSha256": "62f28cdfc08a2eb9e0f50a93a44525760d30aedcbbdadffc2dc3157c97f5ecfa"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 265,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000032,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "f2c022112d1683f841bba7f680c2de0b38747e049f1afcbf7a97aa8014925dfe",
+            "billboardRowSha256": "633e53eb8e691072fff74863843c9fb09784a1bbb7a060aeb1fd76bd64107f3c",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "f2ee165309770b1a5fb6b08200771bf49acc4f00c19fb901ecb820f7c0405a2f",
+              "locale": {
+                "id": "3188302633277464200",
+                "text": "多人-扫地童子-5人-挑战竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "3188302633277464200",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 211685,
+                  "file": 1008,
+                  "page": 439,
+                  "offset": 1600,
+                  "length": 48
+                },
+                "rowSha256": "a34c098c93b21978d31b03c32a24b6dab041570a0033a97b9eee413512281fa7",
+                "pageSha256": "ae4c24b4f47e700fa8a522e0bb13b14de47a62f44bb405fa413f8ab2592c00fc"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "match": {
+            "dungeonSid": 261,
+            "dungeonGameId": 603,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000131,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "b9828def5fd683d4c42a47cf13a2fb590a6080de69cc106e46055e0da71ea266",
+            "billboardRowSha256": "5071827b4d1c4b028ae28246c93a0cc62b004e0967b0f1812501981585d2a906",
+            "locale": {
+              "id": "-7060964761896550751",
+              "text": "观澜使",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7060964761896550751",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 48054,
+                "file": 1007,
+                "page": 1290,
+                "offset": 12144,
+                "length": 16
+              },
+              "rowSha256": "8d5f0b4c22b6207ed93c7b69fffa2a69da5a2457345f9b99747db760eea8d912",
+              "pageSha256": "a5cb7303937045cd8a646ac0e93adbca3759f11cc50f1e05487d956eb31f5e7d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "2af53a75a526369089b47b6fabf2187a6a23da3fc7dbd73c2596e1585253b759",
+              "locale": {
+                "id": "3906102718315653659",
+                "text": "多人巫女-10人-普通竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "3906102718315653659",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 75777,
+                  "file": 1008,
+                  "page": 443,
+                  "offset": 1312,
+                  "length": 48
+                },
+                "rowSha256": "eb23599497bf40403b4849bde144b4bfc0b2d100464e71287b238bd730d1b461",
+                "pageSha256": "665431c0dbc627f7c9d4866d852b907a410e2b5df99f2bb763e5e12878c9ccd3"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "match": {
+            "dungeonSid": 264,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000031,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "f2c022112d1683f841bba7f680c2de0b38747e049f1afcbf7a97aa8014925dfe",
+            "billboardRowSha256": "633e53eb8e691072fff74863843c9fb09784a1bbb7a060aeb1fd76bd64107f3c",
+            "locale": {
+              "id": "2895610807280334448",
+              "text": "卢以诚",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "2895610807280334448",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 28361,
+                "file": 1008,
+                "page": 437,
+                "offset": 6496,
+                "length": 16
+              },
+              "rowSha256": "d80d7927bec72a3fa0913ba0efb16f2c81db3dee446dc1c728a7a93b65492fbb",
+              "pageSha256": "ec9ca2bc61e2d8f9652d099a1249e2120efab43ecb55e103414edfde4dac1edf"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "93ec650e4b58992a16ffe1ba8b6dbc82d119135919d50f2e4c6d246c405c03ad",
+              "locale": {
+                "id": "-6353725471520659282",
+                "text": "多人-扫地童子-5人-普通竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-6353725471520659282",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 81437,
+                  "file": 1008,
+                  "page": 386,
+                  "offset": 10576,
+                  "length": 48
+                },
+                "rowSha256": "f266357f51a8c907c2ea50253bb8b85fcbc182538cfaeb5d4e7c0f994699faa7",
+                "pageSha256": "aa0557310a96daf6c4961cfee420c5f36b345da06ca1cd1aacc4fc3072f0a686"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 255,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005001,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "6aef9f61776c764005472634c4c0d43257b3c563c14c884e781b5833dd4a1883",
+              "locale": {
+                "id": "-5760121700931535371",
+                "text": "多人-迷踪守宫--5人-普通竞速",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "-5760121700931535371",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 62251,
+                  "file": 1009,
+                  "page": 747,
+                  "offset": 12320,
+                  "length": 48
+                },
+                "rowSha256": "a9f5e47a38b4af0ff85d661d86b9c2fe6d2f890f7250c5ffc7eabef6543f76db",
+                "pageSha256": "bc6c432d9ab1e29c474fb97b9ddb7d72baf305ae2221e866c0ed7b5f99f6567f"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "match": {
+            "dungeonSid": 254,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "entityRowSha256": "24cce09e663d8a97f38778f3c767e43fb8ce9f85241caf736a28f7fb4d694113",
+            "billboardRowSha256": "f78d47a29ec7b436f51c3a27d7ec4c601faa769e63002bfa51d534e4073bb314",
+            "locale": {
+              "id": "-7347373878293753319",
+              "text": "迷踪守宫",
+              "table": "translate_words_map_zh_cn__small_bin_diff",
+              "ref": {
+                "key": "-7347373878293753319",
+                "kind": "primary",
+                "indexFile": "index1001",
+                "indexPage": 12676,
+                "slot": 168079,
+                "file": 1007,
+                "page": 1289,
+                "offset": 4288,
+                "length": 16
+              },
+              "rowSha256": "28b34cb24880435e9e32e8939fb69e27ffc3f158838d0954f557297b9ad35999",
+              "pageSha256": "7ae055dbaad9c66d69a58427faac1f7959ec714d5856cae230e365fcb837135d"
+            },
+            "difficulty": {
+              "table": "fuben_info",
+              "rowSha256": "6624d245160cab94ed920855713bae48c2ebb367625dfb8f2b5feeba1bcb6b90",
+              "locale": {
+                "id": "797821039238503361",
+                "text": "多人-迷踪守宫--5人",
+                "table": "translate_words_map_zh_cn__small_bin_diff",
+                "ref": {
+                  "key": "797821039238503361",
+                  "kind": "primary",
+                  "indexFile": "index1001",
+                  "indexPage": 12676,
+                  "slot": 75973,
+                  "file": 1008,
+                  "page": 425,
+                  "offset": 13344,
+                  "length": 32
+                },
+                "rowSha256": "48406f93214ec279dfbde89f71408d90da15ce4b475fb05480fcadaee6420679",
+                "pageSha256": "bf57ee4716e96430f5d2d0dec181bee5af9cc2443c424cb1194d3d199b464e98"
+              }
+            }
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        }
+      ]
+    },
+    "fd03a960ec1d04795e420cb9f11eb40c6d3bd5d673409edac2821660de43c78d": {
+      "schemaProfileIds": [
+        "cn-20261212-34ee58-preset10487",
+        "cn-20261225-fd03a9-preset11180"
+      ],
+      "entries": [
+        {
+          "bossName": "桃靥剑姬",
+          "dungeonName": "霜催落月",
+          "match": {
+            "dungeonSid": 188,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 116,
+            "npcTemplateNo": 24900001,
+            "customValueId": 6930060,
+            "serialId": 26,
+            "dungeonSerialId": 26
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-8468812238824083623",
+            "localePageSha256": "26f98400d87dc67d4cb59ed194a6a0913a17203afb6a3f12382ee86a73d60cf6",
+            "rowSha256": "da3d1cae5a994d107eb656e07d4d5968849fb95a046a4df38b8677adfb67bd23",
+            "instanceSha256": "ad02b6721d2b7462cc6139b6e8facb18041ca5cd53bcb783ac3a018712fcc19b",
+            "game": 86,
+            "teamSha256": "de9b864889273d58745a45d5dcd160b98c9b550e6ee9652f75f3c108889eb90f",
+            "space": 68005,
+            "spaceRowSha256": "928e923f3e24a7407e6385aeb5c2852ec35a285ec468d13905e1fef93bf370c5",
+            "entityValueSha256": "c8e137d5a53a46895a1a5d29af1d6a79a72e7eed3c9ddf8c973aec647b492785",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "耶律阿不里",
+          "dungeonName": "霜催落月",
+          "match": {
+            "dungeonSid": 189,
+            "dungeonGameId": 456,
+            "statisticNpcNo": 117,
+            "npcTemplateNo": 210000200,
+            "customValueId": 6930063,
+            "serialId": 100,
+            "dungeonSerialId": 100
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "1971741100411094462",
+            "localePageSha256": "a987b958a8c0e987db7c48de54a4031750bf95ecc8ba26a1950a186fcff56095",
+            "rowSha256": "7304b470c05f3c9b4c142012f6e1a23f1f78931b99de4065d968a6e02e663c65",
+            "instanceSha256": "b520eb813ac7c7d328249716c161ee4a2fa3e55d2f6a617dc33e2df72f75f55c",
+            "game": 86,
+            "teamSha256": "de9b864889273d58745a45d5dcd160b98c9b550e6ee9652f75f3c108889eb90f",
+            "space": 68004,
+            "spaceRowSha256": "475d736ba764f28a0e05ca435f7bab529f176ac7ff0cb86ed4edf38ea41c498e",
+            "entityValueSha256": "7e6e960474875ce07fc4cc1953e06ef931ed0d412ea1fc431a7b4fe5d4662183",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "dungeonName": "壁影扫秋",
+          "match": {
+            "dungeonSid": 254,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "5528505109785368584",
+            "localePageSha256": "da8761db2e400176eef8f3dfb1f6b65c5631c1b03df3fbc671e8c99caff24ecd",
+            "rowSha256": "44c3957e2aef89a8cd5ffc0fec7a5604b9600871f727827a6533dfbebb8631f0",
+            "instanceSha256": "6624d245160cab94ed920855713bae48c2ebb367625dfb8f2b5feeba1bcb6b90",
+            "game": 114,
+            "teamSha256": "ec63f5ddd527e0c84373c6111d344b0da39bd88dda7ced0fa7415658c8840b42",
+            "space": 68009,
+            "spaceRowSha256": "4066093e57b7a9170a5da91557e62125c9ab0f23d1ec14a57fdda4122ef20e45",
+            "entityValueSha256": "da4572527a41434969fbde1d7caaf6d81f35888a553f19425c69d0f4f64f9982",
+            "customValueBasis": "absent",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "dungeonName": "壁影扫秋·普通竞速",
+          "match": {
+            "dungeonSid": 255,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005001,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "5528505109785368584",
+            "localePageSha256": "da8761db2e400176eef8f3dfb1f6b65c5631c1b03df3fbc671e8c99caff24ecd",
+            "rowSha256": "44c3957e2aef89a8cd5ffc0fec7a5604b9600871f727827a6533dfbebb8631f0",
+            "instanceSha256": "6aef9f61776c764005472634c4c0d43257b3c563c14c884e781b5833dd4a1883",
+            "game": 116,
+            "teamSha256": "13d11d2bb75984bbe558a975b8758dcf7ce28279869340b90df165dfbeed5e87",
+            "space": 68009,
+            "spaceRowSha256": "4066093e57b7a9170a5da91557e62125c9ab0f23d1ec14a57fdda4122ef20e45",
+            "entityValueSha256": "c2045af0f6f8b3f3d23bc3bf4ba0f8e4d12271712e85a531b46157465be04a2d",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "dungeonName": "壁影扫秋·挑战竞速",
+          "match": {
+            "dungeonSid": 256,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 2100005002,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "5528505109785368584",
+            "localePageSha256": "da8761db2e400176eef8f3dfb1f6b65c5631c1b03df3fbc671e8c99caff24ecd",
+            "rowSha256": "44c3957e2aef89a8cd5ffc0fec7a5604b9600871f727827a6533dfbebb8631f0",
+            "instanceSha256": "ff75457cca1df34d4997c2833426875bbb1c5cc0f793724455b20be81c12a020",
+            "game": 115,
+            "teamSha256": "770fbb57abdf03a71bc6ac18e770736f88472f16e6a0bba0c92e2b6811d340de",
+            "space": 68009,
+            "spaceRowSha256": "4066093e57b7a9170a5da91557e62125c9ab0f23d1ec14a57fdda4122ef20e45",
+            "entityValueSha256": "1d12509687ec9b0f59a65e29ef61d3719021cf021dd0f1c6a82db78b0908ce90",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "dungeonName": "斜月共潮生",
+          "match": {
+            "dungeonSid": 257,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "1833727195342583178",
+            "localePageSha256": "cb29f99081f9f55234bf6aec32c849d20ba354b1b0b675953657e3abf85e27bf",
+            "rowSha256": "561beac2436d16c06b90da3d584dd56b0f8d3b0958e2cc5237147c674db4fa37",
+            "instanceSha256": "51c7b210cbc4b2bd4616fbc49091396b6aa867888885742c97ed0df63b33b115",
+            "game": 111,
+            "teamSha256": "9cf10f651f7813acc650022ce110889161e0b5d151e35ab1bca0356d876bd5c6",
+            "space": 112004,
+            "spaceRowSha256": "282d6a52f5aeacc094230f2bac1d98994e0334619138b6e833a858427217de81",
+            "entityValueSha256": "8069c8454e62d16f28adfb16cbf7a4ce9dd9cbeb1183fe3de4ae7b4d43846c1f",
+            "customValueBasis": "absent",
+            "season": 8,
+            "challengeSha256": "2c1163f2f3dc5a602de9a03b99192949ee05bba8cc0b4dcd89f20c4d31e52c47"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "dungeonName": "斜月共潮生·挑战竞速",
+          "match": {
+            "dungeonSid": 258,
+            "dungeonGameId": 602,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000132,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "1833727195342583178",
+            "localePageSha256": "cb29f99081f9f55234bf6aec32c849d20ba354b1b0b675953657e3abf85e27bf",
+            "rowSha256": "561beac2436d16c06b90da3d584dd56b0f8d3b0958e2cc5237147c674db4fa37",
+            "instanceSha256": "2a747eea21c2247701a2a7e31e80dadb3520ed7bc526e3778c53643c906ca6d0",
+            "game": 112,
+            "teamSha256": "193a2c1b513f642a7cd165ae47fa10823bfaeb47ea73fef9f5414b7107d964be",
+            "space": 112004,
+            "spaceRowSha256": "282d6a52f5aeacc094230f2bac1d98994e0334619138b6e833a858427217de81",
+            "entityValueSha256": "da5c2ef39e45b36e71282d110d7a7600cfc468eb8b3d2a06ec2fc075141eae22",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 8,
+            "challengeSha256": "2c1163f2f3dc5a602de9a03b99192949ee05bba8cc0b4dcd89f20c4d31e52c47"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "枕月",
+          "dungeonName": "斜月共潮生",
+          "match": {
+            "dungeonSid": 259,
+            "dungeonGameId": 601,
+            "statisticNpcNo": 152,
+            "npcTemplateNo": 117000001,
+            "customValueId": null,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "8745519149387173861",
+            "localePageSha256": "3805a8dd8863e40ff576628d3848559eb666b571e3fd1586c46619442f4b71f8",
+            "rowSha256": "e1e0eb43ebb6e6f07d3be9619ef49a81c89552a0c2b6d25c75e01e4929fdfd7c",
+            "instanceSha256": "7c956964af432c92ed1412119c8f0b13bc1b6c027d977432b1b85fe52e8ce6d2",
+            "game": 111,
+            "teamSha256": "9cf10f651f7813acc650022ce110889161e0b5d151e35ab1bca0356d876bd5c6",
+            "space": 63031,
+            "spaceRowSha256": "b9d8e11f37addbbf428e1d617bc5af4d506755ae8ae6e5036d9b865520771be6",
+            "entityValueSha256": "1bbdf98b7ab64fa49da46af1c695c1df0327571b9bb1e53efe44edc02d00ee35",
+            "customValueBasis": "absent",
+            "season": 8,
+            "challengeSha256": "2c1163f2f3dc5a602de9a03b99192949ee05bba8cc0b4dcd89f20c4d31e52c47"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "观澜使",
+          "dungeonName": "斜月共潮生·普通竞速",
+          "match": {
+            "dungeonSid": 261,
+            "dungeonGameId": 603,
+            "statisticNpcNo": 151,
+            "npcTemplateNo": 23300013,
+            "customValueId": 233000131,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "1833727195342583178",
+            "localePageSha256": "cb29f99081f9f55234bf6aec32c849d20ba354b1b0b675953657e3abf85e27bf",
+            "rowSha256": "561beac2436d16c06b90da3d584dd56b0f8d3b0958e2cc5237147c674db4fa37",
+            "instanceSha256": "2af53a75a526369089b47b6fabf2187a6a23da3fc7dbd73c2596e1585253b759",
+            "game": 113,
+            "teamSha256": "4275e725168228e4afde20cf2d61ca987a8f72dbd90e371bbb4cd727e1baf118",
+            "space": 112004,
+            "spaceRowSha256": "282d6a52f5aeacc094230f2bac1d98994e0334619138b6e833a858427217de81",
+            "entityValueSha256": "ecc73e9f0b73428506e5969a1ce4aa389fbc39434663c771398e37edc28c5035",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 8,
+            "challengeSha256": "2c1163f2f3dc5a602de9a03b99192949ee05bba8cc0b4dcd89f20c4d31e52c47"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "dungeonName": "壁影扫秋",
+          "match": {
+            "dungeonSid": 263,
+            "dungeonGameId": 598,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "3676539627476834039",
+            "localePageSha256": "d5b21ed9d95dc0db159c06ba3242fd79a8453f77c484e2ca486840fbaafbb8b5",
+            "rowSha256": "a77d176bdce0ae8bb5746a8242d123ecf4e0980a89a3ca72a2ed05c7a1e9044e",
+            "instanceSha256": "08b9687e19b18e6d00669a62ae32f6cc79a8730c6fe2a4588a8a00776f3cd26b",
+            "game": 114,
+            "teamSha256": "ec63f5ddd527e0c84373c6111d344b0da39bd88dda7ced0fa7415658c8840b42",
+            "space": 58015,
+            "spaceRowSha256": "3975150ca1192163a05d87a6eeb0cac00feea4a6e3b295450cc3c0cde4d66a44",
+            "entityValueSha256": "610a1d4c2c02119e1ddecf074b92c04e01f050bff4a10dd7811a62008308ade1",
+            "customValueBasis": "absent",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "dungeonName": "壁影扫秋·普通竞速",
+          "match": {
+            "dungeonSid": 264,
+            "dungeonGameId": 599,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000031,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "3676539627476834039",
+            "localePageSha256": "d5b21ed9d95dc0db159c06ba3242fd79a8453f77c484e2ca486840fbaafbb8b5",
+            "rowSha256": "a77d176bdce0ae8bb5746a8242d123ecf4e0980a89a3ca72a2ed05c7a1e9044e",
+            "instanceSha256": "93ec650e4b58992a16ffe1ba8b6dbc82d119135919d50f2e4c6d246c405c03ad",
+            "game": 116,
+            "teamSha256": "13d11d2bb75984bbe558a975b8758dcf7ce28279869340b90df165dfbeed5e87",
+            "space": 58015,
+            "spaceRowSha256": "3975150ca1192163a05d87a6eeb0cac00feea4a6e3b295450cc3c0cde4d66a44",
+            "entityValueSha256": "79626d7b8bffb3ad8d745587136c1da67b8b3eed65bdb4671a0f2ce2d5f8cfb5",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "dungeonName": "壁影扫秋·挑战竞速",
+          "match": {
+            "dungeonSid": 265,
+            "dungeonGameId": 600,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000032,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "3676539627476834039",
+            "localePageSha256": "d5b21ed9d95dc0db159c06ba3242fd79a8453f77c484e2ca486840fbaafbb8b5",
+            "rowSha256": "a77d176bdce0ae8bb5746a8242d123ecf4e0980a89a3ca72a2ed05c7a1e9044e",
+            "instanceSha256": "f2ee165309770b1a5fb6b08200771bf49acc4f00c19fb901ecb820f7c0405a2f",
+            "game": 115,
+            "teamSha256": "770fbb57abdf03a71bc6ac18e770736f88472f16e6a0bba0c92e2b6811d340de",
+            "space": 58015,
+            "spaceRowSha256": "3975150ca1192163a05d87a6eeb0cac00feea4a6e3b295450cc3c0cde4d66a44",
+            "entityValueSha256": "099b1e13f19f7222767909fd3323cc36f0ceebf73f2dcf3ad843b735b52d87a7",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 7,
+            "challengeSha256": "7a59ffc0d3e492cbeb0400111c1b47086e69f90ead6e8aff58436b484bc90675"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "骰子兄弟",
+          "dungeonName": "人间恶相",
+          "match": {
+            "dungeonSid": 278,
+            "dungeonGameId": 620,
+            "statisticNpcNo": 155,
+            "npcTemplateNo": 24800015,
+            "customValueId": null,
+            "serialId": 6,
+            "dungeonSerialId": 6
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6108413160628193383",
+            "localePageSha256": "04ba911cf04ab8c115a13dc9aa7e80ddaba981d05450bfc65744974fe09193b6",
+            "rowSha256": "0515fe8c0619724afbcd9f059996201dfa795d6f013f9c925ef047d406a750e2",
+            "instanceSha256": "fe3940895f1e8bec64b0dac50c187268a5bcad2ab40db716a88725764e98df4a",
+            "game": 119,
+            "teamSha256": "f4b542addbd983979d4625d9f1e89e3c3b4c076f2a7a49afc4634ad8b2bd157c",
+            "space": 130002,
+            "spaceRowSha256": "bdd2e8dd90dc4ce2cb6c9abe168dfb26a06e18c636f40eaeac7dc87df612d959",
+            "entityValueSha256": "ddd554d7a9a5ad96773ddc6e93f5a5b3aa2be5e9a35f718a7d8ac00178d990c9",
+            "customValueBasis": "absent",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "骰子兄弟",
+          "dungeonName": "人间恶相·挑战",
+          "match": {
+            "dungeonSid": 279,
+            "dungeonGameId": 621,
+            "statisticNpcNo": 155,
+            "npcTemplateNo": 24800015,
+            "customValueId": 248000152,
+            "serialId": 6,
+            "dungeonSerialId": 6
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6108413160628193383",
+            "localePageSha256": "04ba911cf04ab8c115a13dc9aa7e80ddaba981d05450bfc65744974fe09193b6",
+            "rowSha256": "0515fe8c0619724afbcd9f059996201dfa795d6f013f9c925ef047d406a750e2",
+            "instanceSha256": "62a34c34c015ada498ee7376814485023e3e5127ce5b2b511ef599c93eb49bba",
+            "game": 120,
+            "teamSha256": "6062742a376f730535e65821193fa5bd92af1bf30617d810f7a396917796392b",
+            "space": 130002,
+            "spaceRowSha256": "bdd2e8dd90dc4ce2cb6c9abe168dfb26a06e18c636f40eaeac7dc87df612d959",
+            "entityValueSha256": "d1682c1cb6ac9d852c5655a29d8ddc0e5c9734dc3b8b129419cc8a557e3a1a73",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "婴母",
+          "dungeonName": "人间恶相",
+          "match": {
+            "dungeonSid": 280,
+            "dungeonGameId": 620,
+            "statisticNpcNo": 156,
+            "npcTemplateNo": 24900036,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6585691634942606202",
+            "localePageSha256": "8f35a55ed07ea45c7cb286cd6c78b9552321e7979a9e34d8489785da5593489f",
+            "rowSha256": "71bb4f804511d2f0ab017b0f2f6521512993c56ed81bb1e39e0e22dedf23516e",
+            "instanceSha256": "f7c022967fa2898a2e5e8c01a3d798af77fd1e92620f48b9c657de0ac4a74b46",
+            "game": 119,
+            "teamSha256": "f4b542addbd983979d4625d9f1e89e3c3b4c076f2a7a49afc4634ad8b2bd157c",
+            "space": 57505,
+            "spaceRowSha256": "4619238a520e9f9884f535928488b664bc95e906b808750e7fd9f5faf6376afc",
+            "entityValueSha256": "b20dab5037a8c37f881c7c62854333e1582298326f6f40ffc8b383459fdc6790",
+            "customValueBasis": "absent",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "婴母",
+          "dungeonName": "人间恶相·挑战",
+          "match": {
+            "dungeonSid": 281,
+            "dungeonGameId": 621,
+            "statisticNpcNo": 156,
+            "npcTemplateNo": 24900036,
+            "customValueId": 249000362,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6585691634942606202",
+            "localePageSha256": "8f35a55ed07ea45c7cb286cd6c78b9552321e7979a9e34d8489785da5593489f",
+            "rowSha256": "71bb4f804511d2f0ab017b0f2f6521512993c56ed81bb1e39e0e22dedf23516e",
+            "instanceSha256": "749d7a47a8b34163c1a9c4ed514676933f010b5bd54eef1c31de7b5065e27c17",
+            "game": 120,
+            "teamSha256": "6062742a376f730535e65821193fa5bd92af1bf30617d810f7a396917796392b",
+            "space": 57505,
+            "spaceRowSha256": "4619238a520e9f9884f535928488b664bc95e906b808750e7fd9f5faf6376afc",
+            "entityValueSha256": "a193cdc1997a34c1b1c26adbb03a103563481cf828bf77a16a84dd1fb43ec916",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "骰子兄弟",
+          "dungeonName": "人间恶相·普通竞速",
+          "match": {
+            "dungeonSid": 282,
+            "dungeonGameId": 622,
+            "statisticNpcNo": 155,
+            "npcTemplateNo": 24800015,
+            "customValueId": 248000151,
+            "serialId": 6,
+            "dungeonSerialId": 6
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6108413160628193383",
+            "localePageSha256": "04ba911cf04ab8c115a13dc9aa7e80ddaba981d05450bfc65744974fe09193b6",
+            "rowSha256": "0515fe8c0619724afbcd9f059996201dfa795d6f013f9c925ef047d406a750e2",
+            "instanceSha256": "6150c0408763aff452a01f9a75de76244b32b6f5aec281c7de2f8449a9abd9ca",
+            "game": 121,
+            "teamSha256": "da815d4dec1c55b75316911b334f5dda851aea948f526526ad50e6e593b953ab",
+            "space": 130002,
+            "spaceRowSha256": "bdd2e8dd90dc4ce2cb6c9abe168dfb26a06e18c636f40eaeac7dc87df612d959",
+            "entityValueSha256": "228b48b28380d8f54159449485c6366961c97169f213d606584914e562f1eb4b",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "婴母",
+          "dungeonName": "人间恶相·普通竞速",
+          "match": {
+            "dungeonSid": 283,
+            "dungeonGameId": 622,
+            "statisticNpcNo": 156,
+            "npcTemplateNo": 24900036,
+            "customValueId": 249000361,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "6585691634942606202",
+            "localePageSha256": "8f35a55ed07ea45c7cb286cd6c78b9552321e7979a9e34d8489785da5593489f",
+            "rowSha256": "71bb4f804511d2f0ab017b0f2f6521512993c56ed81bb1e39e0e22dedf23516e",
+            "instanceSha256": "8619d66b1c69a4c69e2a2c4a6e4005e620476f21d0cc1a898cd44a8380f257ee",
+            "game": 121,
+            "teamSha256": "da815d4dec1c55b75316911b334f5dda851aea948f526526ad50e6e593b953ab",
+            "space": 57505,
+            "spaceRowSha256": "4619238a520e9f9884f535928488b664bc95e906b808750e7fd9f5faf6376afc",
+            "entityValueSha256": "6a0d916c8f4998a2ab0e2bd2ed16c234454463b080979412d701c2ae9c6f837d",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 9,
+            "challengeSha256": "10a0d06049f98bfdd723e6ff43bdc0cce60e0aedf89a2420c46101f3291a060f"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "妙算",
+          "dungeonName": "尔欲几时休",
+          "match": {
+            "dungeonSid": 284,
+            "dungeonGameId": 623,
+            "statisticNpcNo": 157,
+            "npcTemplateNo": 22800014,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-4600573152598548354",
+            "localePageSha256": "8fdb77aed1b151d50d4e8ba0ae3213bf908ff25f07be4f76ff70237c9f3ac2e3",
+            "rowSha256": "a1ba038570d7ca4c23968841f6b07214fcea35a53e39fd8d4eb2b2b3ffad5f84",
+            "instanceSha256": "65e92b240e47a6c0ed90dbd235260c85dde86da26871b31aeb5387b7d2dd670c",
+            "game": 122,
+            "teamSha256": "f05b74bf5594e7f9aedb088da79078f834c9356899e22a51c8e480e2feb29b1f",
+            "space": 140002,
+            "spaceRowSha256": "7d2ca00c314d0daeb213c39e574f1a01aae002871837e2ebebd5c5d603d2b754",
+            "entityValueSha256": "a76d195a945adfb36529331b6ea91f900a8b1d98bebb04233483e1d5081603b3",
+            "customValueBasis": "absent",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "妙算",
+          "dungeonName": "尔欲几时休·挑战竞速",
+          "match": {
+            "dungeonSid": 285,
+            "dungeonGameId": 624,
+            "statisticNpcNo": 157,
+            "npcTemplateNo": 22800014,
+            "customValueId": 228000142,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-4600573152598548354",
+            "localePageSha256": "8fdb77aed1b151d50d4e8ba0ae3213bf908ff25f07be4f76ff70237c9f3ac2e3",
+            "rowSha256": "a1ba038570d7ca4c23968841f6b07214fcea35a53e39fd8d4eb2b2b3ffad5f84",
+            "instanceSha256": "2fb1bb041b2b3e110ce148b5ba936a678ae17f57b31927358539010b05235dd5",
+            "game": 123,
+            "teamSha256": "e2a949a3a7ad0a627a25727307f55d5bcbf77d238064e52b774365fd6fe54f2e",
+            "space": 140002,
+            "spaceRowSha256": "7d2ca00c314d0daeb213c39e574f1a01aae002871837e2ebebd5c5d603d2b754",
+            "entityValueSha256": "8cb148ff4c9d12b1a9e10fc12a8cf00c9e42491f8d2464514aeeb2e0ae33837d",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "虚妄身",
+          "dungeonName": "尔欲几时休",
+          "match": {
+            "dungeonSid": 286,
+            "dungeonGameId": 623,
+            "statisticNpcNo": 158,
+            "npcTemplateNo": 18500041,
+            "customValueId": null,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "2334081521908526203",
+            "localePageSha256": "a5e1309b515287e986c6323eaca17cc0bd481c0bc69c78ee7d44b0577d72f3b8",
+            "rowSha256": "befc47aa56ea789bb9a1cdc1280c1329547ca805a8d96f65b2f63d996f9c5acf",
+            "instanceSha256": "9ef738392296be2bdc501ae3fd00a723a796f08824da42e2e57b7ed646952d62",
+            "game": 122,
+            "teamSha256": "f05b74bf5594e7f9aedb088da79078f834c9356899e22a51c8e480e2feb29b1f",
+            "space": 105004,
+            "spaceRowSha256": "6672a8aba3a3d1ad8329da449470f2655a30b423059fd104bc92ce2866c3d4c4",
+            "entityValueSha256": "adacbf6f11fb1484dda7d1e72580b7363ea507887ec040cf616adb426cdd0039",
+            "customValueBasis": "absent",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "normal",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "虚妄身",
+          "dungeonName": "尔欲几时休·挑战竞速",
+          "match": {
+            "dungeonSid": 287,
+            "dungeonGameId": 624,
+            "statisticNpcNo": 158,
+            "npcTemplateNo": 18500041,
+            "customValueId": 185000412,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "2334081521908526203",
+            "localePageSha256": "a5e1309b515287e986c6323eaca17cc0bd481c0bc69c78ee7d44b0577d72f3b8",
+            "rowSha256": "befc47aa56ea789bb9a1cdc1280c1329547ca805a8d96f65b2f63d996f9c5acf",
+            "instanceSha256": "dec2fe5cd101d1dfe5601486368e1cde2c9f4e798dfa45e79be54cbd56b71dfe",
+            "game": 123,
+            "teamSha256": "e2a949a3a7ad0a627a25727307f55d5bcbf77d238064e52b774365fd6fe54f2e",
+            "space": 105004,
+            "spaceRowSha256": "6672a8aba3a3d1ad8329da449470f2655a30b423059fd104bc92ce2866c3d4c4",
+            "entityValueSha256": "47d34e8e3bc39cbc33df0989badaf054d004ea07efe5d1f878428ae8663aee26",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "challenge",
+            "variant": "race-challenge",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "妙算",
+          "dungeonName": "尔欲几时休·普通竞速",
+          "match": {
+            "dungeonSid": 288,
+            "dungeonGameId": 625,
+            "statisticNpcNo": 157,
+            "npcTemplateNo": 22800014,
+            "customValueId": 228000141,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-4600573152598548354",
+            "localePageSha256": "8fdb77aed1b151d50d4e8ba0ae3213bf908ff25f07be4f76ff70237c9f3ac2e3",
+            "rowSha256": "a1ba038570d7ca4c23968841f6b07214fcea35a53e39fd8d4eb2b2b3ffad5f84",
+            "instanceSha256": "77d7c494bfb3d88fddb215c0556eb9efec64e38e090c02f10d38de6461303570",
+            "game": 124,
+            "teamSha256": "7805427c2a48fe5c675575a3c4fd53385fb850022b2332e12635bfbf11a3c551",
+            "space": 140002,
+            "spaceRowSha256": "7d2ca00c314d0daeb213c39e574f1a01aae002871837e2ebebd5c5d603d2b754",
+            "entityValueSha256": "ea0ea9bcb8f7b0e66f79691b14e31fe1347057bb28ff8c3b33f114fa5c199867",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "虚妄身",
+          "dungeonName": "尔欲几时休·普通竞速",
+          "match": {
+            "dungeonSid": 289,
+            "dungeonGameId": 625,
+            "statisticNpcNo": 158,
+            "npcTemplateNo": 18500041,
+            "customValueId": 185000411,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "2334081521908526203",
+            "localePageSha256": "a5e1309b515287e986c6323eaca17cc0bd481c0bc69c78ee7d44b0577d72f3b8",
+            "rowSha256": "befc47aa56ea789bb9a1cdc1280c1329547ca805a8d96f65b2f63d996f9c5acf",
+            "instanceSha256": "d105641e06a24415895be8c6812559391b58b2db2371bd99c0773af1e194e156",
+            "game": 124,
+            "teamSha256": "7805427c2a48fe5c675575a3c4fd53385fb850022b2332e12635bfbf11a3c551",
+            "space": 105004,
+            "spaceRowSha256": "6672a8aba3a3d1ad8329da449470f2655a30b423059fd104bc92ce2866c3d4c4",
+            "entityValueSha256": "2bf9a6e46cc3fea3f3f7087f8f7f794c3b34b1969fae249099bfe8fb5a3ca983",
+            "customValueBasis": "race-convention-and-entity-value",
+            "season": 10,
+            "challengeSha256": "2488a35a3001a39177b37cabcc8099bd3f2bc27c4d290d2a267a3d8c413f68dc"
+          },
+          "difficulty": {
+            "mode": "normal",
+            "variant": "race-basic",
+            "basis": "version-bound-client-dungeon-mode"
+          }
+        },
+        {
+          "bossName": "无相皇",
+          "dungeonName": "仇渊孽海",
+          "match": {
+            "dungeonSid": 313,
+            "dungeonGameId": 646,
+            "statisticNpcNo": 84,
+            "npcTemplateNo": 22000076,
+            "customValueId": 6930099,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "8416428453125119985",
+            "localePageSha256": "b597344467699d00ef9d76784837ed08dc240bf43777c1980a408494ef69be78",
+            "rowSha256": "bb453ffba213d675aebb676a0a11ed47180a8f00f918d207245b9bcbd045e2e9",
+            "instanceSha256": "1d07aba878b06c742ae848d5fb78317789b88e3b0982854e5ef46a8011e87522",
+            "game": 134,
+            "teamSha256": "743be45b6b0a9ee823194cacc33afecad83555de1be5a51e65593ca85101e9cb",
+            "space": 34063,
+            "spaceRowSha256": "0f68705d498920e30606bfafb49b2b765f61dce180e40d867aa6658e4f6fdf2c",
+            "entityValueSha256": "b262b43450c28f3edcb972ce00c6078ef3f64dbe86c55c849864fb16281dcf2b",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "小十七",
+          "dungeonName": "仇渊孽海",
+          "match": {
+            "dungeonSid": 314,
+            "dungeonGameId": 646,
+            "statisticNpcNo": 85,
+            "npcTemplateNo": 14003813,
+            "customValueId": 6930100,
+            "serialId": 27,
+            "dungeonSerialId": 27
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-6635522763000056555",
+            "localePageSha256": "ab178bdc7c84262d55d0105250d410b86b6a31386bd02a4fb07e722eacd82db6",
+            "rowSha256": "05c49275aa2b0dc4b7839e6091eb09fcfc0d5411e69bdcb977b527a578318194",
+            "instanceSha256": "e5fdfe53a4d66e4a59e14a5b196eada571ce06b172dac793988708481470f96c",
+            "game": 134,
+            "teamSha256": "743be45b6b0a9ee823194cacc33afecad83555de1be5a51e65593ca85101e9cb",
+            "space": 34064,
+            "spaceRowSha256": "9a2704744b2bde00174995e26eeb625554b57d8073b31c7e74fdedf62f57628c",
+            "entityValueSha256": "0b0072f9d0879a60dddda8e5da043093f5a0fd218ccaf226e504b073051a2b66",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "迷踪守宫",
+          "dungeonName": "壁影扫秋",
+          "match": {
+            "dungeonSid": 315,
+            "dungeonGameId": 647,
+            "statisticNpcNo": 153,
+            "npcTemplateNo": 210000500,
+            "customValueId": 210000513,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "5528505109785368584",
+            "localePageSha256": "da8761db2e400176eef8f3dfb1f6b65c5631c1b03df3fbc671e8c99caff24ecd",
+            "rowSha256": "44c3957e2aef89a8cd5ffc0fec7a5604b9600871f727827a6533dfbebb8631f0",
+            "instanceSha256": "1fae84d7d3045ee38a832e7585b9d99a556c579e5329b404c7363622580f76ff",
+            "game": 135,
+            "teamSha256": "73054a72a99c1c7bb2fcc727559aa562bd687bbb5e024a5317a4feb12b719c4e",
+            "space": 68009,
+            "spaceRowSha256": "4066093e57b7a9170a5da91557e62125c9ab0f23d1ec14a57fdda4122ef20e45",
+            "entityValueSha256": "561271eae98ac9d90e049a050c236ca602081acde40918622142648e5642fec0",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "卢以诚",
+          "dungeonName": "壁影扫秋",
+          "match": {
+            "dungeonSid": 316,
+            "dungeonGameId": 647,
+            "statisticNpcNo": 154,
+            "npcTemplateNo": 21700003,
+            "customValueId": 217000039,
+            "serialId": 1,
+            "dungeonSerialId": 1
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "3676539627476834039",
+            "localePageSha256": "d5b21ed9d95dc0db159c06ba3242fd79a8453f77c484e2ca486840fbaafbb8b5",
+            "rowSha256": "a77d176bdce0ae8bb5746a8242d123ecf4e0980a89a3ca72a2ed05c7a1e9044e",
+            "instanceSha256": "e8131b03ede6be4ffe803a045710f79ddecbc4697ead5fd7462b2ff2aa47b3ee",
+            "game": 135,
+            "teamSha256": "73054a72a99c1c7bb2fcc727559aa562bd687bbb5e024a5317a4feb12b719c4e",
+            "space": 58015,
+            "spaceRowSha256": "3975150ca1192163a05d87a6eeb0cac00feea4a6e3b295450cc3c0cde4d66a44",
+            "entityValueSha256": "a2ee94481291c2514b1e7667ff7370e1ab6ef258f301a8d87a1052cf0f6272ee",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "茧中老人",
+          "dungeonName": "苍影妖铃",
+          "match": {
+            "dungeonSid": 317,
+            "dungeonGameId": 648,
+            "statisticNpcNo": 148,
+            "npcTemplateNo": 24800009,
+            "customValueId": 248000099,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-355607873723677012",
+            "localePageSha256": "de988983e8f13071bc682b6b57499bde7c9a401202a88b037e62a84031b2db6b",
+            "rowSha256": "52fd9fba24882fac21cb1b0ece63953dec7d5ceb9d762a5712434e2d729d159e",
+            "instanceSha256": "6cfc2ecdca82cf77ffbe91a1b56297b55cbba09dd94aab57522b4e5e44b39405",
+            "game": 136,
+            "teamSha256": "d87693a0b4a7f6bb7608a236b60ba583dd87429b4eba8fa0524a76c206a9bd48",
+            "space": 130001,
+            "spaceRowSha256": "57b2086f4779d36988ea22e2220764ab7ef7b4cd84bf6857385350ccc7f2abce",
+            "entityValueSha256": "c50d8e793db3afe83c97eb773917ff771deb9bacb55c77b85b0e86f72a1f3460",
+            "customValueBasis": "instance-override"
+          }
+        },
+        {
+          "bossName": "愁铃客",
+          "dungeonName": "苍影妖铃",
+          "match": {
+            "dungeonSid": 318,
+            "dungeonGameId": 648,
+            "statisticNpcNo": 149,
+            "npcTemplateNo": 22800004,
+            "customValueId": 228000049,
+            "serialId": 2,
+            "dungeonSerialId": 2
+          },
+          "evidence": {
+            "table": "fuben_boss_tips",
+            "nameId": "-7107678764625569675",
+            "localePageSha256": "10703ab2c104ee9fdb18463677c181dc5786d9f62a4231c0396e57b18c1ae454",
+            "rowSha256": "9845d4062ddb509b25e9051d4ae2086923dda691d4aa28d4df061c1e0df63840",
+            "instanceSha256": "2174a21f2f7ef1f70c52ba96992e8553119904c7930fd8465fc12f87679997ed",
+            "game": 136,
+            "teamSha256": "d87693a0b4a7f6bb7608a236b60ba583dd87429b4eba8fa0524a76c206a9bd48",
+            "space": 140001,
+            "spaceRowSha256": "9c31dd3077a2b9a9877afd168d4962539db91314f784593294876a80441c7a8c",
+            "entityValueSha256": "637d9a65971d74e90ecf576ff9f181aeaa60ced5651a097797fcf79e8e998bd6",
+            "customValueBasis": "instance-override",
+            "peerValueSha256": "12151b8810b3ab314a76b6953811c30f4c85117ae6cbf51829e2f0475ba08f27",
+            "peerSpaceSha256": "3c762231e552797e1da047b62e00c21b33bf3249501fb3690646e8c1736f76a5"
+          },
+          "splitPeer": {
+            "npcTemplateNo": 22800007,
+            "customValueId": 228000079,
+            "serialId": 4,
+            "dungeonSerialId": 4
+          }
+        }
+      ]
+    }
+  },
+  "splitHp": [
+    {
+      "dungeonSid": 248,
+      "dungeonGameId": 571,
+      "statisticNpcNo": 149,
+      "fake": {
+        "npcTemplateNo": 22800007,
+        "customValueId": 228000073,
+        "serialId": 4,
+        "dungeonSerialId": 4
+      }
+    },
+    {
+      "dungeonSid": 250,
+      "dungeonGameId": 572,
+      "statisticNpcNo": 149,
+      "fake": {
+        "npcTemplateNo": 22800007,
+        "customValueId": 228000072,
+        "serialId": 4,
+        "dungeonSerialId": 4
+      }
+    }
+  ],
+  "bossQi": {
+    "baseMs": 10000,
+    "extensionMsPerStack": 200,
+    "maxStacksByBuff": {
+      "200172": 20,
+      "200173": 10
+    }
+  }
+}

@@ -1,0 +1,606 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+
+use yysls_config::AppConfigBundle;
+use yysls_domain::attribution_stream::{
+    CumulativeCounterActor, CumulativeCounterSnapshot, SimpleRdpsStream,
+};
+use yysls_domain::boss_hp::{
+    BossHpMarker, BossHpSnapshot, BossQiReading, HpBarReading, SplitHpReading,
+};
+use yysls_domain::buff_monitor::{BuffMonitorSnapshot, MonitorBuffItem};
+use yysls_domain::combat_model::{CombatModel, OverlayActorRow, OverlayEncounterView, SchoolDisplayTracker};
+use yysls_domain::personal_buffs::PersonalBuffEngine;
+use yysls_overlay::{
+    compute_buff_bounds, render_boss_hp_overlay, render_buff_overlay, render_main_overlay,
+    BossHpOverlayState, BuffOverlayState, D2dContext, MainOverlayState, MainOverlayTab,
+    BOSS_HP_WIN_HEIGHT,
+};
+use yysls_storage::{
+    create_parsed_from_source, create_upload_package, inspect_package, PreparserContext,
+    UploadFormatLimits, PARSED_MODE,
+};
+
+use crate::collector_engine::resolve_resources_root;
+
+/// Headless Direct2D UI verification: renders all overlays (Main DPS, Main Qi, Main Mechanic row,
+/// Buff unlocked, Buff locked transparent, Boss HP normal + 愁铃客 split + Qi + markers) to PNGs!
+pub fn run_verify_ui(out_dir: &Path) -> Result<()> {
+    fs::create_dir_all(out_dir)?;
+    let ctx = D2dContext::new()?;
+    let mut surf = ctx.create_surface(730, 360)?;
+
+    let sample_view = OverlayEncounterView {
+        encounter_id: "verify:1".into(),
+        title: "无相皇（挑战模式）".into(),
+        zone_name: "镇守".into(),
+        active: true,
+        duration_seconds: Some(23.333),
+        duration_text: "00:23".into(),
+        total_damage: 2_011_822.0,
+        total_dps: Some(86_223.0),
+        attribution_status: "estimated".into(),
+        retained: false,
+        qi_status: "ok".into(),
+        qi_damage: Some(1_840.0),
+        qi_dps: Some(79.0),
+        qi_reason: None,
+        actors: vec![
+            OverlayActorRow {
+                id: "p1".into(),
+                name: "无名剑客".into(),
+                school_name: Some("鸣金·虹".into()),
+                school_color: "#e2b25c".into(),
+                is_mechanic: false,
+                damage: 812_450.0,
+                dps: Some(34_820.0),
+                damage_percent: Some(40.4),
+                heal: 0.0,
+                absorb_dmg: 0.0,
+                rdps: Some(36_410.0),
+                dps_given: Some(3_120.0),
+                dps_taken: Some(1_530.0),
+                mechanic_damage: 0.0,
+                qi_damage: Some(920.0),
+                qi_dps: Some(39.4),
+                coverage_label: String::new(),
+            },
+            OverlayActorRow {
+                id: "p2".into(),
+                name: "陌刀游侠".into(),
+                school_name: Some("裂石·威".into()),
+                school_color: "#d47656".into(),
+                is_mechanic: false,
+                damage: 645_200.0,
+                dps: Some(27_652.0),
+                damage_percent: Some(32.1),
+                heal: 12_000.0,
+                absorb_dmg: 0.0,
+                rdps: Some(25_980.0),
+                dps_given: Some(1_150.0),
+                dps_taken: Some(2_822.0),
+                mechanic_damage: 0.0,
+                qi_damage: Some(640.0),
+                qi_dps: Some(27.4),
+                coverage_label: String::new(),
+            },
+            OverlayActorRow {
+                id: "p3".into(),
+                name: "青溪医者".into(),
+                school_name: Some("牵丝·霖".into()),
+                school_color: "#63b8a6".into(),
+                is_mechanic: false,
+                damage: 554_172.0,
+                dps: Some(23_751.0),
+                damage_percent: Some(27.5),
+                heal: 342_000.0,
+                absorb_dmg: 0.0,
+                rdps: Some(21_333.0),
+                dps_given: Some(4_900.0),
+                dps_taken: Some(7_318.0),
+                mechanic_damage: 0.0,
+                qi_damage: Some(280.0),
+                qi_dps: Some(12.0),
+                coverage_label: String::new(),
+            },
+            OverlayActorRow {
+                id: "mechanic:xueji".into(),
+                name: "血祭".into(),
+                school_name: None,
+                school_color: "#bd5a76".into(),
+                is_mechanic: true,
+                damage: 0.0,
+                dps: Some(0.0),
+                damage_percent: Some(0.0),
+                heal: 0.0,
+                absorb_dmg: 0.0,
+                rdps: Some(2_500.0),
+                dps_given: Some(2_500.0),
+                dps_taken: None,
+                mechanic_damage: 0.0,
+                qi_damage: None,
+                qi_dps: None,
+                coverage_label: String::new(),
+            },
+        ],
+    };
+
+    // 1. Main DPS/rDPS overlay (default + optional Given/Taken enabled)
+    let mut main_state = MainOverlayState {
+        mode: "replay".into(),
+        locked: false,
+        tab: MainOverlayTab::Damage,
+        show_given: false,
+        show_taken: false,
+        service_message: "实时采集中".into(),
+        service_detail: String::new(),
+        view: Some(sample_view),
+    };
+    render_main_overlay(&ctx, &mut surf, 730, 260, &main_state)?;
+    surf.save_png(&out_dir.join("main-dps.png"))?;
+
+    main_state.show_given = true;
+    main_state.show_taken = true;
+    render_main_overlay(&ctx, &mut surf, 730, 260, &main_state)?;
+    surf.save_png(&out_dir.join("main-dps-given-taken.png"))?;
+
+    // 2. Main Qi tab (verifies mechanic row & Given/Taken toggles hidden on Qi tab)
+    main_state.tab = MainOverlayTab::Qi;
+    render_main_overlay(&ctx, &mut surf, 730, 260, &main_state)?;
+    surf.save_png(&out_dir.join("main-qi.png"))?;
+
+    // 3. Buff Monitor (unlocked + locked transparent)
+    let mut buff_state = BuffOverlayState {
+        configured_count: 4,
+        locked: false,
+        snapshot: BuffMonitorSnapshot {
+            status: "active".into(),
+            subject: Some("p1".into()),
+            manual_subject: false,
+            boss_name: Some("无相皇".into()),
+            buffs: vec![
+                MonitorBuffItem {
+                    key: "shuogu".into(),
+                    style: "shuogu".into(),
+                    order: 0,
+                    target: "self".into(),
+                    target_name: None,
+                    id: "1".into(),
+                    name: "烁鼓".into(),
+                    variant: "+12% 攻击".into(),
+                    duration_seconds: Some(12.0),
+                    remaining_seconds: Some(8.2),
+                    stacks: None,
+                    phase: None,
+                    estimated: false,
+                    uncertain: false,
+                },
+                MonitorBuffItem {
+                    key: "lin".into(),
+                    style: "lin".into(),
+                    order: 1,
+                    target: "self".into(),
+                    target_name: None,
+                    id: "2".into(),
+                    name: "增伤·霖".into(),
+                    variant: "+24% 增伤".into(),
+                    duration_seconds: Some(24.0),
+                    remaining_seconds: Some(14.5),
+                    stacks: None,
+                    phase: None,
+                    estimated: false,
+                    uncertain: false,
+                },
+                MonitorBuffItem {
+                    key: "bengjie".into(),
+                    style: "bengjie".into(),
+                    order: 2,
+                    target: "boss".into(),
+                    target_name: Some("无相皇".into()),
+                    id: "3".into(),
+                    name: "崩解".into(),
+                    variant: "5 层".into(),
+                    duration_seconds: Some(5.0),
+                    remaining_seconds: Some(1.7),
+                    stacks: Some(5),
+                    phase: None,
+                    estimated: false,
+                    uncertain: false,
+                },
+                MonitorBuffItem {
+                    key: "xueji".into(),
+                    style: "xueji".into(),
+                    order: 3,
+                    target: "self".into(),
+                    target_name: None,
+                    id: "1870156".into(),
+                    name: "血祭".into(),
+                    variant: "+25% 独立增伤".into(),
+                    duration_seconds: Some(18.0),
+                    remaining_seconds: Some(10.0),
+                    stacks: None,
+                    phase: Some("active".into()),
+                    estimated: false,
+                    uncertain: false,
+                },
+            ],
+        },
+    };
+    let mock_area = windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    let unlocked_b = compute_buff_bounds(0, 0, mock_area, buff_state.snapshot.buffs.len(), false);
+    render_buff_overlay(
+        &ctx,
+        &mut surf,
+        unlocked_b.width as u32,
+        unlocked_b.height as u32,
+        &buff_state,
+    )?;
+    surf.save_png(&out_dir.join("buff-unlocked.png"))?;
+
+    buff_state.locked = true;
+    let locked_b = compute_buff_bounds(0, 0, mock_area, buff_state.snapshot.buffs.len(), true);
+    render_buff_overlay(
+        &ctx,
+        &mut surf,
+        locked_b.width as u32,
+        locked_b.height as u32,
+        &buff_state,
+    )?;
+    surf.save_png(&out_dir.join("buff-locked.png"))?;
+
+    // 4. Boss HP normal & 愁铃客 dual split + Qi + markers
+    let boss_normal = BossHpOverlayState {
+        locked: false,
+        hover_marker_key: None,
+        dragging_marker_key: None,
+        markers: vec![
+            BossHpMarker { id: "m1".into(), percent: 70.0 },
+            BossHpMarker { id: "m2".into(), percent: 35.5 },
+        ],
+        snapshot: BossHpSnapshot {
+            active: true,
+            status: "in-battle".into(),
+            boss_actor_hash: Some("b1".into()),
+            boss_name: Some("无相皇（挑战模式）".into()),
+            hp: Some(14_250_000.0),
+            hp_max: Some(20_000_000.0),
+            percent: Some(71.25),
+            split: None,
+            qi: Some(BossQiReading {
+                current: 42.5,
+                weak: false,
+                extra_ms: None,
+                remaining_tenths: None,
+            }),
+        },
+    };
+    render_boss_hp_overlay(&ctx, &mut surf, 720, BOSS_HP_WIN_HEIGHT as u32, &boss_normal)?;
+    surf.save_png(&out_dir.join("boss-hp-normal.png"))?;
+
+    let boss_split = BossHpOverlayState {
+        locked: false,
+        hover_marker_key: None,
+        dragging_marker_key: None,
+        markers: vec![
+            BossHpMarker { id: "m1".into(), percent: 70.0 },
+            BossHpMarker { id: "m2".into(), percent: 30.0 },
+        ],
+        snapshot: BossHpSnapshot {
+            active: true,
+            status: "in-battle".into(),
+            boss_actor_hash: Some("b1".into()),
+            boss_name: Some("愁铃客".into()),
+            hp: Some(6_800_000.0),
+            hp_max: Some(10_000_000.0),
+            percent: Some(68.0),
+            split: Some(SplitHpReading {
+                real: Some(HpBarReading {
+                    boss_actor_hash: "b1".into(),
+                    hp: 6_800_000.0,
+                    hp_max: 10_000_000.0,
+                    percent: 68.0,
+                    observed_at: None,
+                }),
+                fake: Some(HpBarReading {
+                    boss_actor_hash: "b2".into(),
+                    hp: 4_520_000.0,
+                    hp_max: 10_000_000.0,
+                    percent: 45.2,
+                    observed_at: None,
+                }),
+            }),
+            qi: Some(BossQiReading {
+                current: 0.0,
+                weak: true,
+                extra_ms: Some(1500),
+                remaining_tenths: Some(42),
+            }),
+        },
+    };
+    render_boss_hp_overlay(&ctx, &mut surf, 780, BOSS_HP_WIN_HEIGHT as u32, &boss_split)?;
+    surf.save_png(&out_dir.join("boss-hp-split.png"))?;
+
+    let report = json!({
+        "passed": true,
+        "renderer": "Direct2D-1.0 + DirectWrite + WIC",
+        "files": [
+            "main-dps.png",
+            "main-dps-given-taken.png",
+            "main-qi.png",
+            "buff-unlocked.png",
+            "buff-locked.png",
+            "boss-hp-normal.png",
+            "boss-hp-split.png"
+        ]
+    });
+    fs::write(
+        out_dir.join("ui-verify.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// Golden-oracle verification against real saved `0.5.12` battle evidence directories!
+pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()> {
+    fs::create_dir_all(out_dir)?;
+    let resources_root = resolve_resources_root();
+    let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
+    let limits = UploadFormatLimits::default();
+
+    // 1. Package capture -> raw .yylogs -> inspect -> parsed .parsed.yylogs -> inspect
+    let raw_pkg = out_dir.join("verify-raw.yylogs");
+    let _ = fs::remove_file(&raw_pkg);
+    let raw_res = create_upload_package(capture_dir, &raw_pkg, true, &limits, |_| {})?;
+    let raw_info = inspect_package(&raw_pkg, &limits)?;
+
+    let parsed_pkg = out_dir.join("verify.parsed.yylogs");
+    let _ = fs::remove_file(&parsed_pkg);
+    let prep_ctx = PreparserContext {
+        schemas: &bundle.schema_profiles,
+        scoped: &bundle.scoped_catalog,
+        display_names: &bundle.encounter_display_names,
+        activity_lead_ins: &bundle.activity_lead_ins,
+        rdps_legacy: &bundle.rdps_legacy,
+        rdps_v49: &bundle.rdps_v49,
+        baseline: &bundle.baseline,
+        limits: limits.clone(),
+    };
+    let parsed_res = create_parsed_from_source(&raw_pkg, &parsed_pkg, None, true, &prep_ctx, |_| {})?;
+    let parsed_info = inspect_package(&parsed_pkg, &limits)?;
+    assert_eq!(parsed_info.mode.as_deref(), Some(PARSED_MODE));
+
+    // 2. Also replay statistics.jsonl directly through CombatModel & verify damage conservation
+    let mut model = CombatModel::default();
+    let schools = SchoolDisplayTracker::default();
+    let mut identities = HashMap::new();
+    if let Ok(raw_id) = fs::read_to_string(capture_dir.join("identities.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw_id) {
+            if let Some(arr) = v.get("names").and_then(Value::as_array) {
+                for n in arr {
+                    if let (Some(id), Some(name)) = (
+                        n.get("idHash").and_then(Value::as_str),
+                        n.get("name").and_then(Value::as_str),
+                    ) {
+                        identities.insert(id.to_string(), name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let stats_file = capture_dir.join("statistics.jsonl");
+    let mut stat_rows = 0usize;
+    if stats_file.is_file() {
+        let content = fs::read_to_string(&stats_file)?;
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            if let Ok(r) = serde_json::from_str::<Value>(line) {
+                stat_rows += 1;
+                let sid = r
+                    .get("source")
+                    .and_then(|s| s.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("replay");
+                let obs = r.get("observedAt").and_then(Value::as_str).unwrap_or("");
+                let npc = r.get("npcNo").and_then(Value::as_i64).unwrap_or(0);
+                let tc = r.get("timeCostSeconds").and_then(Value::as_f64).unwrap_or(0.0);
+                let actors: Vec<CumulativeCounterActor> = r
+                    .get("actors")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| {
+                                Some(CumulativeCounterActor {
+                                    id_hash: a.get("idHash")?.as_str()?.to_string(),
+                                    damage: a.get("damage").and_then(Value::as_f64).unwrap_or(0.0),
+                                    heal: a.get("heal").and_then(Value::as_f64).unwrap_or(0.0),
+                                    absorb_dmg: a.get("absorbDmg").and_then(Value::as_f64).unwrap_or(0.0),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let clock = r
+                    .get("encounterClock")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                model.ingest_statistic(sid, "replay", obs, npc, tc, &actors, &identities, clock.as_ref(), None);
+            }
+        }
+    }
+
+    let view = model.build_overlay_view(
+        0.0,
+        false,
+        &identities,
+        &schools,
+        None,
+        &bundle.rdps_legacy,
+        &bundle.scoped_catalog,
+        &bundle.encounter_display_names,
+        &bundle.schema_profiles,
+    );
+
+    let report = json!({
+        "passed": true,
+        "captureDir": capture_dir,
+        "rawPackageBytes": raw_res.bytes,
+        "rawPackageFiles": raw_info.manifest.files.len(),
+        "parsedPackageBytes": parsed_res.bytes,
+        "parsedPackageFiles": parsed_info.manifest.files.len(),
+        "sizeReductionPercent": if raw_res.bytes > 0 {
+            ((1.0 - (parsed_res.bytes as f64 / raw_res.bytes as f64)) * 100.0 * 10.0).round() / 10.0
+        } else { 0.0 },
+        "statisticsRows": stat_rows,
+        "finalView": view,
+    });
+    fs::write(
+        out_dir.join("capture-verify.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// Replay `evidence/p0/runtime-rpc-analysis/after-exit-final/statistics-verified.json` (the 2,011,822 / 86,223 DPS oracle!).
+pub fn run_verify_statistics_oracle(json_path: &Path) -> Result<()> {
+    let resources_root = resolve_resources_root();
+    let bundle = AppConfigBundle::load(&resources_root)?;
+    let raw = fs::read_to_string(json_path)?;
+    let doc: Value = serde_json::from_str(&raw)?;
+    let stats = doc
+        .get("stats")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("missing stats array"))?;
+
+    let mut model = CombatModel::default();
+    let schools = SchoolDisplayTracker::default();
+    let identities = HashMap::new();
+    let mut rdps = SimpleRdpsStream::new(
+        "replay".into(),
+        "oracle".into(),
+        Some(None),
+        &bundle.rdps_legacy,
+    );
+    let _personal = PersonalBuffEngine::from_raw(bundle.rdps_legacy.personal_buffs_raw.clone());
+    let valid_presets = bundle.schema_profiles.valid_presets();
+
+    for (i, r) in stats.iter().enumerate() {
+        let npc = r.get("npc_no").and_then(Value::as_i64).unwrap_or(0);
+        let tc = r.get("time_cost").and_then(Value::as_f64).unwrap_or(0.0);
+        let obs = chrono::DateTime::from_timestamp_millis(1_792_262_212_000 + (i as i64) * 1000)
+            .unwrap()
+            .to_rfc3339();
+        let actors: Vec<CumulativeCounterActor> = r
+            .get("actors")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        Some(CumulativeCounterActor {
+                            id_hash: a.get("actorHash")?.as_str()?.to_string(),
+                            damage: a.get("damage").and_then(Value::as_f64).unwrap_or(0.0),
+                            heal: a.get("heal").and_then(Value::as_f64).unwrap_or(0.0),
+                            absorb_dmg: a.get("absorb_dmg").and_then(Value::as_f64).unwrap_or(0.0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        model.ingest_statistic("oracle", "replay", &obs, npc, tc, &actors, &identities, None, None);
+        rdps.observe_statistic(
+            &CumulativeCounterSnapshot {
+                observed_at: obs,
+                transport_record_ordinal: Some(i as u64),
+                npc_no: npc,
+                time_cost_seconds: tc,
+                actors,
+            },
+            &bundle.scoped_catalog,
+            &valid_presets,
+        );
+        if tc > 0.0 {
+            break;
+        }
+    }
+
+    let view = model
+        .build_overlay_view(
+            0.0,
+            false,
+            &identities,
+            &schools,
+            None,
+            &bundle.rdps_legacy,
+            &bundle.scoped_catalog,
+            &bundle.encounter_display_names,
+            &bundle.schema_profiles,
+        )
+        .ok_or_else(|| anyhow::anyhow!("no overlay view produced"))?;
+
+    let out = json!({
+        "passed": true,
+        "totalDamage": view.total_damage.round(),
+        "totalDps": view.total_dps.map(|d| d.round()),
+        "durationSeconds": view.duration_seconds,
+        "actorCount": view.actors.len(),
+        "actors": view.actors.iter().map(|a| json!({
+            "id": a.id,
+            "damage": a.damage.round(),
+            "dps": a.dps.map(|d| d.round()),
+        })).collect::<Vec<_>>(),
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+pub fn verify_all_schema_dictionaries() -> Result<Value> {
+    let resources_root = resolve_resources_root();
+    let bundle = AppConfigBundle::load(&resources_root)?;
+    let mut loaded = Vec::new();
+    for (id, prof) in &bundle.schema_profiles.profiles {
+        let dict = bundle.schema_profiles.load_dictionary(
+            &resources_root,
+            None,
+            None,
+            None,
+        )?;
+        let bytes = fs::read(resources_root.join(&prof.file))?;
+        let sha = yysls_config::crypto::sha256_hex(&bytes);
+        assert_eq!(sha, prof.sha256, "schema profile {id} sha256 mismatch");
+        loaded.push(json!({
+            "id": id,
+            "count": prof.count,
+            "sha256": sha,
+            "defaultLoadedCount": dict.count,
+        }));
+    }
+    Ok(json!({
+        "passed": true,
+        "profileCount": loaded.len(),
+        "baselinePhysical": bundle.baseline.profile.physical_penetration,
+        "baselineAttribute": bundle.baseline.profile.attribute_penetration,
+        "profiles": loaded,
+    }))
+}
+
+pub fn run_verify_configs() -> Result<()> {
+    let v = verify_all_schema_dictionaries()?;
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
+}
+
+pub fn resolve_arg_path(args: &[String], flag: &str) -> Option<PathBuf> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+}

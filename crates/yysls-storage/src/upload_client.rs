@@ -1,0 +1,870 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::http_win::WinHttpClient;
+use crate::ledger::{atomic_write_json, read_json_value};
+use crate::yylogs_pkg::{inspect_package, UploadFormatLimits};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadClientConfig {
+    #[serde(default = "default_schema")]
+    pub schema_version: u32,
+    pub origin: String,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: usize,
+    #[serde(default = "default_attempts")]
+    pub attempts: usize,
+    #[serde(default = "default_timeout_ms")]
+    pub request_timeout_ms: i32,
+    #[serde(default = "default_poll_ms")]
+    pub poll_ms: u64,
+}
+
+fn default_schema() -> u32 {
+    1
+}
+fn default_concurrency() -> usize {
+    3
+}
+fn default_attempts() -> usize {
+    4
+}
+fn default_timeout_ms() -> i32 {
+    120_000
+}
+fn default_poll_ms() -> u64 {
+    3_000
+}
+
+impl Default for UploadClientConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            origin: "https://yylogs.dreemurr.net".to_string(),
+            concurrency: 3,
+            attempts: 4,
+            request_timeout_ms: 120_000,
+            poll_ms: 3_000,
+        }
+    }
+}
+
+impl UploadClientConfig {
+    pub fn load_or_default(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadUser {
+    pub id: Value,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+impl UploadUser {
+    pub fn id_key(&self) -> String {
+        match &self.id {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerImportTask {
+    pub id: String,
+    pub status: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub chunks: Vec<usize>,
+    #[serde(default)]
+    pub chunk_bytes: Option<u64>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadProgress {
+    pub stage: String,
+    pub done: u64,
+    pub total: u64,
+    pub speed_bps: f64,
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadComplete {
+    pub id: String,
+    pub url: String,
+    pub mode: Option<String>,
+}
+
+/// Exact port of `package-generator/upload-client.cjs` using WinHTTP.
+pub struct UploadClient {
+    config: UploadClientConfig,
+    limits: UploadFormatLimits,
+    state_file: PathBuf,
+    http: Arc<WinHttpClient>,
+    csrf: Mutex<String>,
+    user: Mutex<Option<UploadUser>>,
+    active: AtomicBool,
+    committing: AtomicBool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl UploadClient {
+    pub fn new(
+        config: UploadClientConfig,
+        limits: UploadFormatLimits,
+        state_file: PathBuf,
+    ) -> Self {
+        let http = Arc::new(WinHttpClient::new(
+            "YyslsLogs-Rust/0.6.0",
+            config.request_timeout_ms,
+        ));
+        Self {
+            config,
+            limits,
+            state_file,
+            http,
+            csrf: Mutex::new(String::new()),
+            user: Mutex::new(None),
+            active: AtomicBool::new(false),
+            committing: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn current_user(&self) -> Option<UploadUser> {
+        self.user.lock().unwrap().clone()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        if self.committing.load(Ordering::Relaxed) {
+            return;
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn api_json(
+        &self,
+        route: &str,
+        method: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value)> {
+        let url = format!("{}{}", self.config.origin, route);
+        let payload = body.map(serde_json::to_vec).transpose()?;
+        let csrf = self.csrf.lock().unwrap().clone();
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("Origin", self.config.origin.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        if !csrf.is_empty() {
+            headers.push(("x-csrf-token", csrf.as_str()));
+        }
+        let resp = self.http.request(
+            method,
+            &url,
+            &headers,
+            payload.as_deref(),
+            2 * 1024 * 1024,
+            Some(&self.cancel),
+        )?;
+        let val: Value = serde_json::from_slice(&resp.body)
+            .unwrap_or_else(|_| json!({ "error": format!("HTTP {}", resp.status) }));
+        if resp.status < 200 || resp.status >= 300 {
+            let msg = val
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {}", resp.status));
+            return Err(anyhow!("HTTP {}: {}", resp.status, msg));
+        }
+        Ok((resp.status, val))
+    }
+
+    fn api_put_chunk(&self, route: &str, bytes: &[u8]) -> Result<u16> {
+        let url = format!("{}{}", self.config.origin, route);
+        let csrf = self.csrf.lock().unwrap().clone();
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("Origin", self.config.origin.as_str()),
+            ("Content-Type", "application/octet-stream"),
+        ];
+        if !csrf.is_empty() {
+            headers.push(("x-csrf-token", csrf.as_str()));
+        }
+        let resp = self.http.request(
+            "PUT",
+            &url,
+            &headers,
+            Some(bytes),
+            2 * 1024 * 1024,
+            Some(&self.cancel),
+        )?;
+        if resp.status < 200 || resp.status >= 300 {
+            let val: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+            let msg = val
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {}", resp.status));
+            return Err(anyhow!("HTTP {}: {}", resp.status, msg));
+        }
+        Ok(resp.status)
+    }
+
+    pub fn login(&self, username: &str, password: &str) -> Result<UploadUser> {
+        if self.active.load(Ordering::Relaxed) {
+            bail!("请先停止上传");
+        }
+        if self.user.lock().unwrap().is_some() {
+            let _ = self.logout();
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        let (_, val) = self.api_json(
+            "/api/auth/login",
+            "POST",
+            Some(&json!({ "username": username, "password": password })),
+        )?;
+        let csrf = val
+            .get("csrf")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let user: UploadUser = serde_json::from_value(
+            val.get("user")
+                .cloned()
+                .ok_or_else(|| anyhow!("登录响应缺少用户信息"))?,
+        )?;
+        *self.csrf.lock().unwrap() = csrf;
+        *self.user.lock().unwrap() = Some(user.clone());
+        Ok(user)
+    }
+
+    pub fn logout(&self) -> Result<()> {
+        if self.active.load(Ordering::Relaxed) {
+            bail!("请先停止上传");
+        }
+        let was_logged_in = self.user.lock().unwrap().is_some();
+        if was_logged_in {
+            let _ = self.api_json("/api/auth/logout", "POST", Some(&json!({})));
+        }
+        self.http.clear_cookies();
+        self.csrf.lock().unwrap().clear();
+        *self.user.lock().unwrap() = None;
+        Ok(())
+    }
+
+    pub fn tasks(&self) -> Result<Vec<ServerImportTask>> {
+        if self.user.lock().unwrap().is_none() {
+            bail!("请先登录");
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        let (_, val) = self.api_json("/api/imports", "GET", None)?;
+        let uploads: Vec<ServerImportTask> = val
+            .get("uploads")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(uploads
+            .into_iter()
+            .filter(|t| matches!(t.status.as_str(), "uploading" | "committing"))
+            .collect())
+    }
+
+    pub fn cancel_task(&self, id: &str) -> Result<()> {
+        if self.active.load(Ordering::Relaxed) {
+            bail!("请先停止当前上传");
+        }
+        let user = self
+            .user
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("请先登录"))?;
+        let tasks = self.tasks()?;
+        let task = tasks
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| anyhow!("任务已结束，请刷新"))?;
+        if task.status == "committing" {
+            bail!("服务器正在分析，请等待完成");
+        }
+        self.api_json(&format!("/api/imports/{id}"), "DELETE", None)?;
+        let mut state = self.load_state();
+        let prefix = format!("{}:", user.id_key());
+        state.retain(|k, v| !(k.starts_with(&prefix) && v == id));
+        let _ = self.save_state(&state);
+        Ok(())
+    }
+
+    fn load_state(&self) -> HashMap<String, String> {
+        read_json_value(&self.state_file)
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_state(&self, state: &HashMap<String, String>) -> Result<()> {
+        atomic_write_json(&self.state_file, state, false)
+    }
+
+    pub fn upload_file<F>(&self, file: &Path, progress: F) -> Result<UploadComplete>
+    where
+        F: Fn(UploadProgress) + Send + Sync,
+    {
+        let user = self
+            .user
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("请先登录"))?;
+        if self.active.swap(true, Ordering::SeqCst) {
+            bail!("已有上传任务");
+        }
+        self.committing.store(false, Ordering::SeqCst);
+        self.cancel.store(false, Ordering::SeqCst);
+
+        let result = (|| -> Result<UploadComplete> {
+            let pack = inspect_package(file, &self.limits)?;
+            let meta = fs::metadata(file)?;
+            if meta.len() != pack.file_size || meta.modified().ok() != pack.modified {
+                bail!("压缩包发生变化，请重新选择");
+            }
+
+            let mut state = self.load_state();
+            let key = format!("{}:{}", user.id_key(), pack.fingerprint);
+            let mut job: Option<ServerImportTask> = None;
+
+            if let Some(existing_id) = state.get(&key).cloned() {
+                if let Ok((_, val)) = self.api_json(&format!("/api/imports/{existing_id}"), "GET", None) {
+                    if let Ok(t) = serde_json::from_value::<ServerImportTask>(val) {
+                        job = Some(t);
+                    }
+                }
+            }
+
+            if job.as_ref().is_none_or(|j| {
+                !matches!(j.status.as_str(), "uploading" | "committing" | "complete")
+            }) {
+                let mut body = json!({
+                    "transport": "chunks-v1",
+                    "files": pack.manifest.files,
+                });
+                if let Some(ref mode) = pack.mode {
+                    body.as_object_mut()
+                        .unwrap()
+                        .insert("mode".into(), json!(mode));
+                }
+                let (_, val) = self
+                    .api_json("/api/imports", "POST", Some(&body))
+                    .map_err(|e| {
+                        let s = e.to_string();
+                        if s.contains("409") && s.contains("现有上传") {
+                            anyhow!("账号有未完成的上传任务。请在下方“账号上传任务”中查看，取消不再需要的任务后重试。")
+                        } else {
+                            e
+                        }
+                    })?;
+                let mut created: ServerImportTask = serde_json::from_value(val)?;
+                if created.status.is_empty() {
+                    created.status = "uploading".to_string();
+                }
+                state.insert(key.clone(), created.id.clone());
+                let _ = self.save_state(&state);
+                job = Some(created);
+            }
+
+            let mut job = job.unwrap();
+            let start = Instant::now();
+            let received = Arc::new(Mutex::new(HashSet::<usize>::from_iter(
+                job.chunks.iter().copied(),
+            )));
+            let chunk_size = job.chunk_bytes.unwrap_or(1024 * 1024);
+            let initial_done: u64 = received
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&i| chunk_size.min(pack.payload_bytes.saturating_sub(i as u64 * chunk_size)))
+                .sum();
+
+            let emit = |stage: &str, id: Option<String>| {
+                let done: u64 = received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|&i| {
+                        chunk_size.min(pack.payload_bytes.saturating_sub(i as u64 * chunk_size))
+                    })
+                    .sum();
+                let secs = start.elapsed().as_secs_f64().max(1.0);
+                let speed = done.saturating_sub(initial_done) as f64 / secs;
+                progress(UploadProgress {
+                    stage: stage.to_string(),
+                    done,
+                    total: pack.payload_bytes,
+                    speed_bps: speed,
+                    id,
+                });
+            };
+
+            if job.status == "uploading" {
+                if chunk_size == 0 || chunk_size > 8 * 1024 * 1024 {
+                    bail!("服务器分块设置无效");
+                }
+                let count = ((pack.payload_bytes + chunk_size - 1) / chunk_size) as usize;
+                let cursor = Arc::new(AtomicUsize::new(0));
+                let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                let workers = self.config.concurrency.clamp(1, 6);
+                let job_id = job.id.clone();
+
+                emit("uploading", None);
+
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let cursor = Arc::clone(&cursor);
+                        let received = Arc::clone(&received);
+                        let failure = Arc::clone(&failure);
+                        let job_id = job_id.clone();
+                        let emit = &emit;
+                        let pack = &pack;
+                        scope.spawn(move || {
+                            let Ok(mut f) = File::open(file) else {
+                                *failure.lock().unwrap() = Some("无法打开压缩包文件".to_string());
+                                return;
+                            };
+                            loop {
+                                if failure.lock().unwrap().is_some()
+                                    || self.cancel.load(Ordering::Relaxed)
+                                {
+                                    return;
+                                }
+                                let i = cursor.fetch_add(1, Ordering::SeqCst);
+                                if i >= count {
+                                    return;
+                                }
+                                if received.lock().unwrap().contains(&i) {
+                                    continue;
+                                }
+                                let byte_len = chunk_size
+                                    .min(pack.payload_bytes.saturating_sub(i as u64 * chunk_size))
+                                    as usize;
+                                let mut buf = vec![0u8; byte_len];
+                                if f.seek(SeekFrom::Start(
+                                    pack.payload_offset + i as u64 * chunk_size,
+                                ))
+                                .is_err()
+                                    || f.read_exact(&mut buf).is_err()
+                                {
+                                    *failure.lock().unwrap() = Some("压缩包读取不完整".to_string());
+                                    return;
+                                }
+                                let route = format!("/api/imports/{job_id}/chunks/{i}");
+                                let mut ok = false;
+                                let mut last_err = String::new();
+                                for attempt in 0..self.config.attempts.max(1) {
+                                    if self.cancel.load(Ordering::Relaxed) {
+                                        *failure.lock().unwrap() = Some("已停止上传".to_string());
+                                        return;
+                                    }
+                                    match self.api_put_chunk(&route, &buf) {
+                                        Ok(_) => {
+                                            received.lock().unwrap().insert(i);
+                                            emit("uploading", None);
+                                            ok = true;
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            last_err = e.to_string();
+                                            let fatal = ["HTTP 400", "HTTP 401", "HTTP 403", "HTTP 413"]
+                                                .iter()
+                                                .any(|code| last_err.contains(code));
+                                            if fatal || attempt + 1 >= self.config.attempts.max(1) {
+                                                break;
+                                            }
+                                            // Check if server actually received chunk
+                                            if let Ok((_, val)) = self.api_json(
+                                                &format!("/api/imports/{job_id}"),
+                                                "GET",
+                                                None,
+                                            ) {
+                                                if let Ok(t) =
+                                                    serde_json::from_value::<ServerImportTask>(val)
+                                                {
+                                                    if t.chunks.contains(&i) {
+                                                        received.lock().unwrap().insert(i);
+                                                        emit("uploading", None);
+                                                        ok = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !ok {
+                                    *failure.lock().unwrap() = Some(last_err);
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                if let Some(err) = failure.lock().unwrap().take() {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        let _ = self.api_json(&format!("/api/imports/{}", job.id), "DELETE", None);
+                        state.remove(&key);
+                        let _ = self.save_state(&state);
+                    }
+                    bail!("{err}");
+                }
+                if self.cancel.load(Ordering::Relaxed) {
+                    let _ = self.api_json(&format!("/api/imports/{}", job.id), "DELETE", None);
+                    state.remove(&key);
+                    let _ = self.save_state(&state);
+                    bail!("已停止上传");
+                }
+                let after = fs::metadata(file)?;
+                if after.len() != pack.file_size || after.modified().ok() != pack.modified {
+                    bail!("压缩包发生变化");
+                }
+                self.committing.store(true, Ordering::SeqCst);
+                self.api_json(
+                    &format!("/api/imports/{}/commit", job.id),
+                    "POST",
+                    Some(&json!({})),
+                )?;
+                job.status = "committing".to_string();
+            }
+
+            self.committing
+                .store(job.status == "committing", Ordering::SeqCst);
+            emit("committing", None);
+
+            while job.status == "committing" {
+                if self.cancel.load(Ordering::Relaxed) {
+                    bail!("已停止上传");
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                let (_, val) = self.api_json(&format!("/api/imports/{}", job.id), "GET", None)?;
+                job = serde_json::from_value(val)?;
+            }
+
+            if job.status != "complete" {
+                bail!(
+                    "{}",
+                    job.error.unwrap_or_else(|| "服务器解析失败".to_string())
+                );
+            }
+            state.remove(&key);
+            let _ = self.save_state(&state);
+            emit("complete", Some(job.id.clone()));
+            let code_or_id = job.code.clone().unwrap_or_else(|| job.id.clone());
+            Ok(UploadComplete {
+                id: code_or_id,
+                url: format!("{}/?report={}", self.config.origin, job.id),
+                mode: pack.mode,
+            })
+        })();
+
+        self.active.store(false, Ordering::SeqCst);
+        self.committing.store(false, Ordering::SeqCst);
+        result
+    }
+}
+
+/// Exact port of `package-generator/cache-cleanup.cjs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploaderSettings {
+    #[serde(default = "default_schema")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub local_preparse: bool,
+    #[serde(default)]
+    pub upload_preparse: bool,
+    #[serde(default)]
+    pub auto_clean_packages: bool,
+    #[serde(default)]
+    pub auto_clean_sessions: bool,
+}
+
+impl Default for UploaderSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            local_preparse: false,
+            upload_preparse: false,
+            auto_clean_packages: false,
+            auto_clean_sessions: false,
+        }
+    }
+}
+
+impl UploaderSettings {
+    pub fn load(user_data_dir: &Path) -> Self {
+        read_json_value(&user_data_dir.join("uploader-settings.json"))
+            .ok()
+            .and_then(|v| serde_json::from_value::<Self>(v).ok())
+            .filter(|s| s.schema_version == 1)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&mut self, user_data_dir: &Path) -> Result<()> {
+        if !self.auto_clean_packages {
+            self.auto_clean_sessions = false;
+        }
+        atomic_write_json(&user_data_dir.join("uploader-settings.json"), self, true)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageLineageEntry {
+    pub session_id: String,
+    pub session_dir: String,
+    pub original_capture: String,
+    pub full_session: bool,
+    pub size: u64,
+    pub mtime_ms: f64,
+    pub recorded_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LineageStore {
+    #[serde(default = "default_schema")]
+    schema_version: u32,
+    #[serde(default)]
+    entries: HashMap<String, PackageLineageEntry>,
+}
+
+fn norm_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+fn system_time_ms(t: SystemTime) -> f64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+pub fn record_package_lineage(
+    user_data_dir: &Path,
+    pkg_file: &Path,
+    session_id: &str,
+    session_dir: &Path,
+    original_capture: &Path,
+    full_session: bool,
+) {
+    let Ok(meta) = fs::metadata(pkg_file) else {
+        return;
+    };
+    let path = user_data_dir.join("package-lineage.json");
+    let mut store: LineageStore = read_json_value(&path)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if store.entries.len() > 500 {
+        let mut keys: Vec<(u64, String)> = store
+            .entries
+            .iter()
+            .map(|(k, v)| (v.recorded_at, k.clone()))
+            .collect();
+        keys.sort_by_key(|(ts, _)| *ts);
+        let drop_n = keys.len().saturating_sub(400);
+        for (_, k) in keys.into_iter().take(drop_n) {
+            store.entries.remove(&k);
+        }
+    }
+    let mtime_ms = meta.modified().map(system_time_ms).unwrap_or(0.0);
+    let now_ms = system_time_ms(SystemTime::now()) as u64;
+    store.entries.insert(
+        norm_key(pkg_file),
+        PackageLineageEntry {
+            session_id: session_id.to_string(),
+            session_dir: session_dir.to_string_lossy().into_owned(),
+            original_capture: original_capture.to_string_lossy().into_owned(),
+            full_session,
+            size: meta.len(),
+            mtime_ms,
+            recorded_at: now_ms,
+        },
+    );
+    let _ = atomic_write_json(&path, &store, true);
+}
+
+pub fn lookup_package_lineage(
+    user_data_dir: &Path,
+    pkg_file: &Path,
+) -> Option<PackageLineageEntry> {
+    let meta = fs::symlink_metadata(pkg_file).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let store: LineageStore = read_json_value(&user_data_dir.join("package-lineage.json"))
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())?;
+    let entry = store.entries.get(&norm_key(pkg_file))?;
+    let mtime_ms = meta.modified().map(system_time_ms).unwrap_or(0.0);
+    if entry.size != meta.len() || (entry.mtime_ms - mtime_ms).abs() > 2.0 {
+        return None;
+    }
+    Some(entry.clone())
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(h);
+        alive
+    }
+}
+
+pub fn is_session_active_in_collector(
+    data_home: &Path,
+    session_dir: &Path,
+    original_capture: &Path,
+) -> bool {
+    if !original_capture.join("completion.json").is_file() {
+        return true;
+    }
+    let svc_path = data_home.join("service.json");
+    if let Ok(svc) = read_json_value(&svc_path) {
+        if let Some(pid) = svc.get("pid").and_then(Value::as_u64) {
+            if is_pid_alive(pid as u32) {
+                if let Some(latest) = svc.get("latestPath").and_then(Value::as_str) {
+                    let s_norm = norm_key(session_dir);
+                    let l_norm = norm_key(Path::new(latest));
+                    if l_norm == s_norm || l_norm.starts_with(&format!("{s_norm}\\")) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CleanupOutcome {
+    pub package_deleted: bool,
+    pub session_deleted: bool,
+    pub note: Option<String>,
+}
+
+fn has_symlink_inside(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return true;
+    };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else {
+            return true;
+        };
+        if ft.is_symlink() {
+            return true;
+        }
+        if ft.is_dir() && has_symlink_inside(&e.path()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn cleanup_after_completed_upload(
+    file: &Path,
+    partial_package_override: bool,
+    user_data_dir: &Path,
+    data_home: &Path,
+    valid_roots: &[PathBuf],
+    settings: &UploaderSettings,
+) -> CleanupOutcome {
+    let mut out = CleanupOutcome::default();
+    if !settings.auto_clean_packages {
+        return out;
+    }
+    if partial_package_override {
+        out.note = Some("仅上传部分场次，已保留原完整包与本地记录".to_string());
+        return out;
+    }
+    let lineage = lookup_package_lineage(user_data_dir, file);
+    if file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("yylogs"))
+    {
+        if let Ok(meta) = fs::symlink_metadata(file) {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                if fs::remove_file(file).is_ok() {
+                    out.package_deleted = true;
+                }
+            }
+        }
+    }
+
+    if settings.auto_clean_sessions {
+        if let Some(lin) = lineage {
+            if lin.full_session {
+                let sdir = PathBuf::from(&lin.session_dir);
+                let ocap = PathBuf::from(&lin.original_capture);
+                if is_session_active_in_collector(data_home, &sdir, &ocap) {
+                    out.note = Some("采集器正在写入该会话，已保留原始记录".to_string());
+                    return out;
+                }
+                let parent_ok = sdir.parent().is_some_and(|p| {
+                    let pn = norm_key(p);
+                    valid_roots.iter().any(|r| norm_key(r) == pn)
+                });
+                if parent_ok && sdir.join("capture").is_dir() && !has_symlink_inside(&sdir) {
+                    if fs::remove_dir_all(&sdir).is_ok() {
+                        out.session_deleted = true;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
