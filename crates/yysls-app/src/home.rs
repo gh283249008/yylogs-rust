@@ -39,6 +39,7 @@ const CLASS: PCWSTR = w!("YyslsLogsNativeHome");
 const COMMAND_BASE: usize = 4100;
 const INPUT_ID: usize = 4140;
 const WM_REBUILD: u32 = WM_APP + 103;
+const WM_WORKBENCH: u32 = WM_APP + 105;
 const WM_REVEAL: u32 = WM_APP + 104;
 
 #[derive(Clone, Debug, PartialEq, Eq, Copy, Default)]
@@ -168,6 +169,13 @@ fn target() -> HWND {
     WINDOW.with(Cell::get)
 }
 
+pub fn shows_history() -> bool {
+    let hwnd = target();
+    hwnd != HWND::default()
+        && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+        && with_home(|ui| !ui.preview && matches!(ui.panel, Panel::Overview | Panel::History))
+}
+
 pub fn changed() {
     let hwnd = target();
     if hwnd == HWND::default() {
@@ -188,6 +196,15 @@ pub fn show_existing() {
     }
 }
 
+/// The existing uploader executable can activate the collector's workbench.
+/// No command-line values, files or credentials are forwarded to the window.
+pub fn request_workbench() -> bool {
+    unsafe {
+        FindWindowW(CLASS, PCWSTR::null())
+            .is_ok_and(|window| PostMessageW(window, WM_WORKBENCH, WPARAM(0), LPARAM(0)).is_ok())
+    }
+}
+
 pub fn reveal() {
     let hwnd = target();
     if hwnd == HWND::default() {
@@ -204,6 +221,7 @@ pub fn reveal() {
         );
         let _ = SetForegroundWindow(hwnd);
     }
+    collector_ui::ensure_recent_history();
     changed();
 }
 
@@ -420,12 +438,17 @@ fn perform(action: Action) {
         return;
     }
     match action {
-        Action::Panel(next) => with_home(|ui| {
-            if next != Panel::Reports {
-                ui.reports.cancel();
+        Action::Panel(next) => {
+            with_home(|ui| {
+                if next != Panel::Reports {
+                    ui.reports.cancel();
+                }
+                ui.panel = next;
+            });
+            if !preview {
+                collector_ui::ensure_recent_history();
             }
-            ui.panel = next;
-        }),
+        }
         Action::Prev | Action::Next => with_home(|ui| {
             let page = ui.page_index();
             let last = ui.item_count().saturating_sub(1) / PAGE;
@@ -557,11 +580,18 @@ unsafe extern "system" fn home_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             rebuild();
             return LRESULT(0);
         }
+        WM_WORKBENCH => {
+            perform(Action::Upload);
+            return LRESULT(0);
+        }
         WM_REVEAL => {
             reveal();
             return LRESULT(0);
         }
-        WM_ACTIVATE if w.0 & 0xffff != 0 => changed(),
+        WM_ACTIVATE if w.0 & 0xffff != 0 => {
+            collector_ui::ensure_recent_history();
+            changed();
+        }
         WM_CLOSE => {
             with_home(|ui| {
                 ui.reports.cancel();

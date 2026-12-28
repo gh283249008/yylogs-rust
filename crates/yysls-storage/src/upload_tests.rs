@@ -219,7 +219,9 @@ fn report_read_handles_empty_old_pending_offline_and_denied_without_retrying() {
     assert!(c.report_library(&cancel).unwrap().is_empty());
     assert!(c.report_library(&cancel).unwrap_err().to_string().contains("格式"));
     assert_eq!(status_code(&c.report_library(&cancel).unwrap_err()), Some(404));
-    assert_eq!(status_code(&c.report_library(&cancel).unwrap_err()), Some(401));
+    let expired = c.report_library(&cancel).unwrap_err();
+    assert_eq!(status_code(&expired), Some(401));
+    assert!(expired.to_string().contains("退出账号后重新登录"));
     assert!(c.report_library(&cancel).unwrap_err().to_string().contains("网络"));
     for expected in [403, 202, 503] {
         let err = c.report_detail_from_link("x", &cancel).unwrap_err();

@@ -17,10 +17,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    FindWindowW, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW,
+    FindWindowW, GetDlgItem, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, KillTimer, LoadCursorW,
     PeekMessageW, PostMessageW, PostQuitMessage, SetForegroundWindow,
     RegisterClassW, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, BS_OWNERDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
@@ -28,9 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LBS_EXTENDEDSEL, LBS_HASSTRINGS, LBS_MULTIPLESEL, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
     LB_ADDSTRING,
     LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETITEMHEIGHT, LB_SETSEL, MSG, PM_REMOVE,
-    SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SIZE_RESTORED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
     WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_NCDESTROY,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_SETTINGCHANGE, WM_SIZE,
     WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
     WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -38,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use yysls_config::{AppConfigBundle, APP_VERSION};
 use yysls_overlay::dark_theme::{
     apply_dark_control_theme, apply_dark_window_chrome, capture_hwnd_to_png,
-    center_window_on_owner, draw_dark_button, draw_dark_checkbox, draw_dark_list_row_bg,
+    draw_dark_button, draw_dark_checkbox, draw_dark_list_row_bg,
     draw_hline, draw_list_row_right_tag, draw_pill, draw_round_box, draw_text_line,
     set_edit_placeholder, ButtonVariant, DarkGdiResources, COL_BG_CARD, COL_BG_HEADER,
     COL_BG_INPUT, COL_BG_INSET, COL_BORDER_CARD, COL_BORDER_DIVIDER,
@@ -49,7 +51,7 @@ use yysls_overlay::dark_theme::{
 };
 use yysls_overlay::{
     msg_error, msg_info, msg_warn, pick_folder, pick_yylogs_files, scale_px,
-    shell_open_path_or_url, to_wide, window_dpi_scale,
+    shell_open_path_or_url, to_wide, window_dpi_scale, work_area_near,
 };
 use yysls_storage::updater::{register_process_pid, unregister_process_pid};
 use yysls_storage::{
@@ -130,7 +132,7 @@ enum WorkerMsg {
     LogoutDone,
     TasksLoaded(Result<Vec<ServerImportTask>, String>),
     UploadProgress(String),
-    UploadDone { summary: String, url: Option<String>, completed: Vec<PathBuf> },
+    UploadDone { summary: String, url: Option<String>, completed: Vec<(PathBuf, bool)> },
     UpdateCheck(Result<UpdateState, String>),
 }
 
@@ -229,6 +231,8 @@ struct UploaderState {
     busy_generate: bool,
     busy_upload: bool,
     dpi_scale: f32,
+    controls: Vec<ChildLayout>,
+    refit_on_restore: bool,
     gdi: DarkGdiResources,
     account_text: String,
     update_btn_text: String,
@@ -334,6 +338,24 @@ impl UploaderState {
         let parent = session.session_dir.parent()?;
         self.source_roots.iter().enumerate().find(|(_, root)| root.as_path() == parent)
             .map(|(index, root)| (index + 1, root.as_path()))
+    }
+
+    fn finish_packages(&mut self, completed: Vec<(PathBuf, bool)>) -> bool {
+        let mut clear_focus = false;
+        for (path, retained) in completed {
+            if retained {
+                self.unchecked_packages.insert(path);
+            } else {
+                clear_focus |= self.focused_package.as_ref() == Some(&path);
+                self.packages.retain(|f| f != &path);
+                self.unchecked_packages.remove(&path);
+                let key = package_key(&path);
+                self.selected_fight_paths.remove(&key);
+                self.fingerprints.remove(&key);
+                self.session_battles.remove(&key);
+            }
+        }
+        clear_focus
     }
 
     fn focused(&self) -> Option<Input> {
@@ -935,7 +957,9 @@ fn ui_start_upload() {
                         line.push_str(&format!(" ({note})"));
                     }
                     results.push(line);
-                    completed.push(pkg);
+                    // Resolve package state on the worker, never on the home/UI thread.
+                    let retained = !clean.package_deleted && pkg.exists();
+                    completed.push((pkg, retained));
                 }
                 Err(e) => {
                     results.push(format!("上传中断 {}：{e}",pkg.display()));
@@ -1786,6 +1810,136 @@ fn draw_uploader_item(dis: &DRAWITEMSTRUCT, app: &UploaderState) -> bool {
     }
 }
 
+// Logical client canvas. The OS draws the caption and frame at the monitor's
+// actual DPI, even when the content has to shrink to fit a short work area.
+const CLIENT_W: i32 = 964;
+const CLIENT_H: i32 = 700;
+
+fn workbench_style() -> WINDOW_STYLE {
+    WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
+}
+
+fn fit_workbench(
+    area: RECT,
+    desired: f32,
+    (dx, dy): (i32, i32),
+    anchor: Option<(i32, i32)>,
+) -> (RECT, f32) {
+    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+    let scale = desired
+        .min((aw - dx - 12).max(1) as f32 / CLIENT_W as f32)
+        .min((ah - dy - 12).max(1) as f32 / CLIENT_H as f32);
+    let (w, h) = (scale_px(CLIENT_W, scale) + dx, scale_px(CLIENT_H, scale) + dy);
+    let (x, y) = anchor.unwrap_or((area.left + (aw - w) / 2, area.top + (ah - h) / 2));
+    let left = x.clamp(area.left, (area.right - w).max(area.left));
+    let top = y.clamp(area.top, (area.bottom - h).max(area.top));
+    (RECT { left, top, right: left + w, bottom: top + h }, scale)
+}
+
+fn position_workbench(hwnd: HWND, suggested: Option<(RECT, u32)>, center: bool) -> Result<f32> {
+    unsafe {
+        let mut current = RECT::default();
+        GetWindowRect(hwnd, &mut current)?;
+        let (rc, dpi) = suggested.unwrap_or_else(|| (current, GetDpiForWindow(hwnd).max(96)));
+        let area = work_area_near((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
+        let mut frame = RECT::default();
+        AdjustWindowRectExForDpi(&mut frame, workbench_style(), false, Default::default(), dpi)?;
+        let (bounds, scale) = fit_workbench(
+            area,
+            dpi as f32 / 96.,
+            (frame.right - frame.left, frame.bottom - frame.top),
+            (!center).then_some((rc.left, rc.top)),
+        );
+        if bounds != current {
+            SetWindowPos(
+                hwnd, HWND::default(), bounds.left, bounds.top,
+                bounds.right - bounds.left, bounds.bottom - bounds.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+        }
+        Ok(scale)
+    }
+}
+
+fn row_height(id: i32, scale: f32) -> Option<i32> {
+    let height = match id {
+        ID_SESSIONS_LIST | ID_FIGHTS_LIST => 30,
+        ID_PACKAGES_LIST | ID_TASKS_LIST => 26,
+        _ => return None,
+    };
+    Some(scale_px(height, scale).max(1))
+}
+
+#[derive(Clone, Copy)]
+struct ChildLayout {
+    hwnd: HWND,
+    id: i32,
+    logical: RECT,
+    small: bool,
+}
+
+fn scaled_bounds(rect: RECT, scale: f32) -> RECT {
+    RECT {
+        left: scale_px(rect.left, scale),
+        top: scale_px(rect.top, scale),
+        right: scale_px(rect.right, scale),
+        bottom: scale_px(rect.bottom, scale),
+    }
+}
+
+impl ChildLayout {
+    fn apply_font(self, body: usize, small: usize, scale: f32) {
+        unsafe {
+            SendMessageW(self.hwnd, WM_SETFONT, WPARAM(if self.small { small } else { body }), LPARAM(0));
+            if let Some(h) = row_height(self.id, scale) {
+                SendMessageW(self.hwnd, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(h as isize));
+            }
+        }
+    }
+}
+
+fn refit_workbench(hwnd: HWND, suggested: Option<(RECT, u32)>) {
+    let iconic = unsafe { IsIconic(hwnd).as_bool() };
+    let old_scale = UP_APP.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let app = guard.as_mut().filter(|a| a.hwnd_main == hwnd)?;
+        app.refit_on_restore = iconic;
+        (!iconic).then_some(app.dpi_scale)
+    });
+    let Some(old_scale) = old_scale else { return };
+    let Ok(scale) = position_workbench(hwnd, suggested, false) else { return };
+    if scale != old_scale || suggested.is_some() {
+        rescale_controls(hwnd, scale);
+    }
+}
+
+fn rescale_controls(hwnd: HWND, scale: f32) {
+    let gdi = DarkGdiResources::new(scale);
+    let body = gdi.font_body.0 as usize;
+    let small = gdi.font_small.0 as usize;
+    let Some((controls, old_gdi)) = UP_APP.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let app = guard.as_mut().filter(|a| a.hwnd_main == hwnd)?;
+        app.dpi_scale = scale;
+        Some((app.controls.clone(), std::mem::replace(&mut app.gdi, gdi)))
+    }) else { return };
+    // Keep the native controls, focus and selections. No RefCell borrow may
+    // span a synchronous Win32 callback, and all old fonts must remain live.
+    for c in controls {
+        let r = scaled_bounds(c.logical, scale);
+        unsafe {
+            let _ = SetWindowPos(
+                c.hwnd, HWND::default(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            c.apply_font(body, small, scale);
+            let _ = InvalidateRect(c.hwnd, None, true);
+        }
+    }
+    drop(old_gdi);
+    ui_repaint();
+}
+
 unsafe extern "system" fn uploader_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -1793,6 +1947,17 @@ unsafe extern "system" fn uploader_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_DPICHANGED if lparam.0 != 0 => {
+            refit_workbench(hwnd, Some((*(lparam.0 as *const RECT), (wparam.0 & 0xffff) as u32)));
+            return LRESULT(0);
+        }
+        WM_EXITSIZEMOVE | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => refit_workbench(hwnd, None),
+        WM_SIZE if wparam.0 == SIZE_RESTORED as usize => {
+            let pending = UP_APP.with(|cell| cell.try_borrow().ok().is_some_and(|g| {
+                g.as_ref().is_some_and(|a| a.hwnd_main == hwnd && a.refit_on_restore)
+            }));
+            if pending { refit_workbench(hwnd, None); }
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1825,12 +1990,11 @@ unsafe extern "system" fn uploader_wndproc(
                 return LRESULT(0);
             }
             let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
-            let scale = window_dpi_scale(hwnd);
-            let h = match mis.CtlID as i32 {
-                ID_SESSIONS_LIST | ID_FIGHTS_LIST => 30,
-                _ => 26,
-            };
-            mis.itemHeight = scale_px(h, scale) as u32;
+            let scale = UP_APP.with(|cell| cell.try_borrow().ok()
+                .and_then(|g| g.as_ref().map(|a| a.dpi_scale)))
+                .unwrap_or_else(|| window_dpi_scale(hwnd));
+            let Some(h) = row_height(mis.CtlID as i32, scale) else { return LRESULT(0) };
+            mis.itemHeight = h as u32;
             return LRESULT(1);
         }
         WM_DRAWITEM => {
@@ -2087,24 +2251,14 @@ unsafe extern "system" fn uploader_wndproc(
                     }
                     WorkerMsg::UploadDone { summary, url, completed } => {
                         let succeeded = !completed.is_empty();
-                        UP_APP.with(|cell| {
-                            if let Some(a) = cell.borrow_mut().as_mut() {
-                                a.busy_upload = false;
-                                if succeeded { a.last_report_url = url; }
-                                for p in completed {
-                                    if p.exists() {
-                                        a.unchecked_packages.insert(p);
-                                    } else {
-                                        a.packages.retain(|f| f != &p);
-                                        a.unchecked_packages.remove(&p);
-                                        let key = package_key(&p);
-                                        a.selected_fight_paths.remove(&key);
-                                        a.fingerprints.remove(&key);
-                                        a.session_battles.remove(&key);
-                                    }
-                                }
-                            }
+                        let clear_focus = UP_APP.with(|cell| {
+                            let mut state = cell.borrow_mut();
+                            let Some(a) = state.as_mut() else { return false };
+                            a.busy_upload = false;
+                            if succeeded { a.last_report_url = url; }
+                            a.finish_packages(completed)
                         });
+                        if clear_focus { ui_clear_focus(); }
                         set_text(h_up_status, &summary);
                         ui_refresh_packages_list();
                         if succeeded && !closing { ui_refresh_sessions(); }
@@ -2527,11 +2681,11 @@ fn create_uploader_hwnd(
             Default::default(),
             PCWSTR(cls.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            workbench_style(),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            980,
-            738,
+            CLIENT_W,
+            CLIENT_H,
             HWND::default(),
             None,
             hinst,
@@ -2540,49 +2694,42 @@ fn create_uploader_hwnd(
         .map_err(|e| anyhow!("CreateWindowExW uploader failed: {e}"))?;
 
         apply_dark_window_chrome(hwnd, COL_BG_HEADER);
-        let dpi_scale = window_dpi_scale(hwnd);
-        let sx = |v: i32| scale_px(v, dpi_scale);
-        if (dpi_scale - 1.0).abs() > 0.02 {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                0,
-                0,
-                sx(980),
-                sx(738),
-                SWP_NOMOVE | SWP_NOZORDER,
-            );
-        }
-        center_window_on_owner(hwnd, HWND::default());
+        let dpi_scale = match position_workbench(hwnd, None, true) {
+            Ok(scale) => scale,
+            Err(error) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(error);
+            }
+        };
 
         let gdi = DarkGdiResources::new(dpi_scale);
         let font_body_ptr = gdi.font_body.0 as usize;
         let font_small_ptr = gdi.font_small.0 as usize;
 
-        let ctrl = |cls_s: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32, small: bool| -> HWND {
+        let mut controls = Vec::new();
+        let mut ctrl = |cls_s: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32, small: bool| -> HWND {
             let cw = to_wide(cls_s);
             let tw = to_wide(text);
+            let logical = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let r = scaled_bounds(logical, dpi_scale);
             let c = CreateWindowExW(
                 Default::default(),
                 PCWSTR(cw.as_ptr()),
                 PCWSTR(tw.as_ptr()),
                 WINDOW_STYLE(style),
-                sx(x),
-                sx(y),
-                sx(w),
-                sx(h),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
                 hwnd,
                 HMENU(id as _),
                 hinst,
                 None,
             )
             .unwrap_or_default();
-            SendMessageW(
-                c,
-                WM_SETFONT,
-                WPARAM(if small { font_small_ptr } else { font_body_ptr }),
-                LPARAM(1),
-            );
+            if c != HWND::default() {
+                controls.push(ChildLayout { hwnd: c, id, logical, small });
+            }
             c
         };
 
@@ -2616,7 +2763,6 @@ fn create_uploader_hwnd(
             false,
         );
         apply_dark_control_theme(hwnd_sessions, "DarkMode_Explorer");
-        SendMessageW(hwnd_sessions, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(30) as isize));
 
         ctrl("BUTTON", "仅击杀", btn, 310, 275, 65, 24, ID_SELECT_KILLS, true);
         ctrl("BUTTON", "全选场次", btn, 382, 275, 74, 24, ID_SELECT_ALL_FIGHTS, true);
@@ -2639,7 +2785,6 @@ fn create_uploader_hwnd(
             false,
         );
         apply_dark_control_theme(hwnd_fights, "DarkMode_Explorer");
-        SendMessageW(hwnd_fights, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(30) as isize));
 
         // Card 02: Generate
         ctrl("BUTTON", "更换目录", btn, 360, 456, 80, 26, ID_CHANGE_DEST, true);
@@ -2713,7 +2858,6 @@ fn create_uploader_hwnd(
             false,
         );
         apply_dark_control_theme(hwnd_packages, "DarkMode_Explorer");
-        SendMessageW(hwnd_packages, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(26) as isize));
 
         let hwnd_chk_up_pre = ctrl("BUTTON", "", btn, rx + 22, 360, 334, 22, ID_CHK_UPLOAD_PREPARSE, true);
         let hwnd_chk_clean_pkg = ctrl("BUTTON", "", btn, rx + 22, 384, 334, 22, ID_CHK_CLEAN_PKG, true);
@@ -2755,7 +2899,9 @@ fn create_uploader_hwnd(
             true,
         );
         apply_dark_control_theme(hwnd_tasks, "DarkMode_Explorer");
-        SendMessageW(hwnd_tasks, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(26) as isize));
+        for child in &controls {
+            child.apply_font(font_body_ptr, font_small_ptr, dpi_scale);
+        }
 
         let account_text = client.current_user().as_ref().map(account_label)
             .unwrap_or_else(|| "燕云 LOGS 账号 · 未登录".into());
@@ -2794,6 +2940,8 @@ fn create_uploader_hwnd(
             busy_generate: false,
             busy_upload: false,
             dpi_scale,
+            controls,
+            refit_on_restore: false,
             gdi,
             account_text,
             update_btn_text: "检查更新".into(),
@@ -2882,6 +3030,29 @@ fn open_workbench(
     Ok(())
 }
 
+pub fn pretranslate(msg: &MSG) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_RETURN, VK_TAB};
+    use windows::Win32::UI::WindowsAndMessaging::{IsChild, IsDialogMessageW, WM_KEYDOWN};
+    if msg.message != WM_KEYDOWN { return false; }
+    let tab = msg.wParam.0 == VK_TAB.0 as usize;
+    if !tab && msg.wParam.0 != VK_RETURN.0 as usize { return false; }
+    let snap = UP_APP.with(|store| {
+        let g = store.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        Some((a.hwnd_main, a.hwnd_password, a.hwnd_login_btn, a.close_pending))
+    });
+    let Some((hwnd, password, login, false)) = snap else { return false };
+    unsafe {
+        if !IsChild(hwnd, msg.hwnd).as_bool() && msg.hwnd != hwnd { return false; }
+        if tab { return IsDialogMessageW(hwnd, msg).as_bool(); }
+        if msg.hwnd == password && IsWindowEnabled(login).as_bool() {
+            SendMessageW(hwnd, WM_COMMAND, WPARAM(ID_LOGIN as usize), LPARAM(login.0 as isize));
+            return true;
+        }
+    }
+    false
+}
+
 pub fn integrated_open() -> bool {
     UP_APP.with(|cell| cell.try_borrow().map(|g| {
         g.as_ref().is_some_and(|a| a.host == Host::Integrated)
@@ -2936,7 +3107,9 @@ pub fn show_integrated(
         activate_workbench(hwnd);
         return Ok(());
     }
-    let Some(instance) = UploaderMutex::acquire()? else { return Ok(()) };
+    let Some(instance) = UploaderMutex::acquire()? else {
+        return Err(anyhow!("独立上传器已打开。要在首页读取报告，请先关闭独立上传器，再从首页打开工作台并登录。"));
+    };
     open_workbench(bundle, resources_root, data_root, client, Host::Integrated, instance)
 }
 
@@ -2951,6 +3124,7 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            if pretranslate(&msg) { continue; }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -2974,11 +3148,12 @@ fn dispatch_preview_worker(hwnd: HWND) -> Result<()> {
 // Exercise the real Win32 lists after rendering the synthetic CI preview.
 // No global input, file pickers, account requests, generation or uploads.
 fn verify_preview_selection(hwnd: HWND) -> Result<()> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE};
-    let (sessions, fights, packages, original, tx) = UP_APP.with(|cell| {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, LB_GETITEMHEIGHT};
+    let (sessions, fights, packages, original, tx, scale, controls) = UP_APP.with(|cell| {
         let g = cell.borrow();
         let app = g.as_ref().unwrap();
-        (app.hwnd_sessions, app.hwnd_fights, app.hwnd_packages, app.packages[0].clone(), app.tx.clone())
+        (app.hwnd_sessions, app.hwnd_fights, app.hwnd_packages, app.packages[0].clone(),
+         app.tx.clone(), app.dpi_scale, app.controls.clone())
     });
     let plan = || UP_APP.with(|cell| generation_inputs(cell.borrow().as_ref().unwrap()));
     let command = |id: i32| unsafe {
@@ -2989,6 +3164,26 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
             anyhow::ensure!(GetWindowLongW(list, GWL_STYLE) & LBS_NOTIFY != 0, "missing list notifications");
         }
         SendMessageW(sessions, LB_SETSEL, WPARAM(1), LPARAM(1));
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client)?;
+        for s in [scale * 0.8, scale] {
+            rescale_controls(hwnd, s);
+            for c in &controls {
+                let r = scaled_bounds(c.logical, s);
+                let mut actual = RECT::default();
+                GetWindowRect(c.hwnd, &mut actual)?;
+                anyhow::ensure!(actual.right - actual.left == r.right - r.left
+                    && actual.bottom - actual.top == r.bottom - r.top,
+                    "control {} did not resize", c.id);
+                anyhow::ensure!(r.right <= client.right && r.bottom <= client.bottom,
+                    "control {} exceeds the client area", c.id);
+                if let Some(h) = row_height(c.id, s) {
+                    let actual = SendMessageW(c.hwnd, LB_GETITEMHEIGHT, WPARAM(0), LPARAM(0));
+                    anyhow::ensure!(actual.0 == h as isize, "bad row height for {}", c.id);
+                }
+            }
+        }
     }
     // A stale directory scan cannot erase a newer selection.
     UP_APP.with(|cell| {
@@ -3201,6 +3396,43 @@ mod scan_tests {
     use super::*;
 
     #[test]
+    fn workbench_keeps_the_full_canvas_when_space_permits() {
+        let area = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        for (desired, frame) in [(1.0, (16, 38)), (1.25, (20, 48))] {
+            let (r, scale) = fit_workbench(area, desired, frame, None);
+            assert_eq!(scale, desired);
+            assert_eq!(r.right - r.left, scale_px(964, desired) + frame.0);
+            assert_eq!(r.bottom - r.top, scale_px(700, desired) + frame.1);
+            assert!((r.left + r.right - area.right).abs() <= 1);
+            assert!((r.top + r.bottom - area.bottom).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn workbench_fits_short_and_offset_work_areas_at_high_dpi() {
+        for (w, h, desired, frame) in [
+            (1366, 728, 1.25, (20, 48)), (1024, 728, 1.5, (24, 57)),
+            (1280, 672, 1.0, (16, 38)), (1920, 1032, 1.5, (24, 57)),
+            (800, 560, 1.5, (24, 57)), (900, 1200, 2.0, (32, 76)),
+        ] {
+            let area = RECT { left: -w, top: 36, right: 0, bottom: h + 36 };
+            for anchor in [None, Some((-2400, -80)), Some((120, 980))] {
+                let (r, s) = fit_workbench(area, desired, frame, anchor);
+                assert!(s > 0. && s < desired);
+                assert!(r.left >= area.left && r.top >= area.top);
+                assert!(r.right <= area.right && r.bottom <= area.bottom);
+                let client = (r.right - r.left - frame.0, r.bottom - r.top - frame.1);
+                assert!(scale_px(948, s) <= client.0 && scale_px(684, s) <= client.1);
+                let tasks = scaled_bounds(RECT { left: 586, top: 600, right: 932, bottom: 669 }, s);
+                assert!(tasks.top > scale_px(593, s) && tasks.bottom <= client.1);
+                assert!(tasks.bottom - tasks.top >= row_height(ID_TASKS_LIST, s).unwrap() * 2);
+                assert_eq!(row_height(ID_SESSIONS_LIST, s), Some(scale_px(30, s)));
+                assert_eq!(row_height(ID_PACKAGES_LIST, s), Some(scale_px(26, s)));
+            }
+        }
+    }
+
+    #[test]
     fn progress_bursts_keep_only_the_latest_text_between_results() {
         let mut batch = Vec::new();
         for i in 0..5000 {
@@ -3249,6 +3481,12 @@ mod scan_tests {
             assert_eq!(number, 100);
             assert_eq!(latest.key(), package_key(&dir.join("100.yylogs")));
             assert!(a.finish_inspection(number, &latest.key()) && !a.busy());
+            let removed = a.focused_package.clone().unwrap();
+            a.packages.push(removed.clone());
+            assert!(!a.finish_packages(vec![(removed.clone(),true)]));
+            assert!(a.unchecked_packages.contains(&removed));
+            assert!(a.finish_packages(vec![(removed.clone(),false)]));
+            assert!(a.packages.is_empty() && !a.unchecked_packages.contains(&removed));
             a.focused_package = None;
             a.packages.push(selected.clone());
             a.busy_upload = true;

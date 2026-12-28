@@ -198,6 +198,7 @@ fn dispatch() -> Result<()> {
         || exe_name.contains("uploader");
 
     if is_uploader {
+        if home::request_workbench() { return Ok(()); }
         uploader_ui::run_uploader_app(resources_root, data_root)
     } else {
         collector_ui::run_collector_app(resources_root, data_root)

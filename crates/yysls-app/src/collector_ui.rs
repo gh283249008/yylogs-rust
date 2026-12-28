@@ -89,6 +89,11 @@ impl HistoryMenuCache {
         self.pending.is_none() && self.last_scan.is_none_or(|t| t.elapsed().as_secs() >= 30)
     }
 
+    fn invalidate(&mut self) {
+        self.last_scan = None;
+        self.queued |= self.pending.is_some();
+    }
+
     // At most one worker and one coalesced refresh. Never display a result
     // from an older folder selection after a newer request has been queued.
     fn poll(&mut self) -> bool {
@@ -210,7 +215,11 @@ impl CollectorAppState {
     fn note_settlement(&mut self, id: String) {
         if self.history_menu.last_settled.as_ref() != Some(&id) {
             self.history_menu.last_settled = Some(id);
-            self.request_history_menu();
+            if crate::home::shows_history() {
+                self.request_history_menu();
+            } else {
+                self.history_menu.invalidate();
+            }
         }
     }
 
@@ -409,7 +418,7 @@ impl CollectorAppState {
 
     fn request_history_menu(&mut self) {
         if self.history_menu.pending.is_some() {
-            self.history_menu.queued = true;
+            self.history_menu.invalidate();
             return;
         }
         let (send, receive) = crossbeam_channel::bounded(1);
@@ -475,7 +484,7 @@ impl CollectorAppState {
     }
 
     fn poll_history(&mut self) -> Option<Result<()>> {
-        if self.history_menu.poll() { self.request_history_menu(); }
+        if self.history_menu.poll() && crate::home::shows_history() { self.request_history_menu(); }
         let result = self.history_job.as_ref()?.poll()?;
         self.history_job = None;
         Some(result.and_then(|view| {
@@ -568,6 +577,14 @@ impl CollectorAppState {
 }
 
 
+pub(crate) fn ensure_recent_history() {
+    if crate::home::shows_history() {
+        with_app(|app| {
+            if app.history_menu.needs_refresh() { app.request_history_menu(); }
+        });
+    }
+}
+
 pub(crate) fn home_info() -> Option<crate::home::Info> {
     with_app(|app| Some(crate::home::Info {
         message: app.main_state.service_message.clone(),
@@ -601,7 +618,8 @@ fn save_folder(app: &mut CollectorAppState, dir: &std::path::Path) -> Option<Str
         return Some(format!("无法保存记录目录：{e}"));
     }
     app.history_menu.entries.clear();
-    app.request_history_menu();
+    app.history_menu.invalidate();
+    if crate::home::shows_history() { app.request_history_menu(); }
     crate::home::changed();
     None
 }
@@ -1666,7 +1684,6 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         capture_active: false,
     };
 
-    state.request_history_menu();
     state.check_update(false);
 
     APP.with(|cell| {
@@ -1689,7 +1706,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
-            if crate::home::pretranslate(&msg) { continue; }
+            if crate::home::pretranslate(&msg) || crate::uploader_ui::pretranslate(&msg) { continue; }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -1750,6 +1767,17 @@ mod tests {
     }
 
     #[test]
+    fn hidden_history_defers_a_settlement_scan_until_the_next_open() {
+        let mut menu = HistoryMenuCache {
+            last_scan: Some(std::time::Instant::now()),
+            ..HistoryMenuCache::default()
+        };
+        assert!(!menu.needs_refresh());
+        menu.invalidate();
+        assert!(menu.needs_refresh() && menu.pending.is_none() && !menu.queued);
+    }
+
+    #[test]
     fn tray_scan_never_blocks_or_publishes_a_superseded_directory() {
         let mut menu = HistoryMenuCache::default();
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -1758,8 +1786,8 @@ mod tests {
         assert!(!menu.poll());
         let rows = vec![HistoryMenuItem { label:"saved".into(), file:PathBuf::from("saved") }];
         tx.send(rows.clone()).unwrap();
-        menu.queued = true;
-        assert!(menu.poll());
+        menu.invalidate();
+        assert!(menu.poll() && menu.needs_refresh());
         assert!(menu.entries.is_empty());
         assert!(menu.pending.is_none() && !menu.queued);
         let (tx, rx) = crossbeam_channel::bounded(1);
