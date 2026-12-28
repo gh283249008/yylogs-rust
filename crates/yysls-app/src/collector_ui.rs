@@ -386,8 +386,8 @@ impl CollectorAppState {
                                 })
                                 .map(|d| d.boss_name)
                                 .unwrap_or_else(|| format!("Boss {npc}"));
-                            let short_time = start.replace('T', " ");
-                            let short_time = short_time.get(..19).unwrap_or(&short_time);
+                            let Some(short_time) = yysls_storage::session_scan::local_fight_time(&start)
+                                else { continue };
                             entries.push((start, format!("{short_time} · {boss}"), latest));
                         }
                     }

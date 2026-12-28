@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -687,8 +687,7 @@ pub fn scan_sessions(root: &Path, schemas: &SchemaProfilesCatalog) -> Vec<Scanne
                 .map(DateTime::<Utc>::from)
                 .unwrap_or_else(|_| DateTime::<Utc>::from(std::time::SystemTime::now()))
         });
-        let tz = local_tz_offset();
-        let local_dt = dt_utc.with_timezone(&tz);
+        let local_dt = local_wall_time(dt_utc);
         let date = local_dt.format("%Y-%m-%d").to_string();
         let time = local_dt.format("%H:%M:%S").to_string();
         let raw_bytes = estimate_capture_bytes(&original);
@@ -734,14 +733,43 @@ pub fn parse_ms(iso: &str) -> Option<f64> {
         .map(|d| d.timestamp_millis() as f64)
 }
 
-fn local_tz_offset() -> FixedOffset {
-    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-    let mut tzi = TIME_ZONE_INFORMATION::default();
-    let mode = unsafe { GetTimeZoneInformation(&mut tzi) };
-    let bias_min = match mode {
-        2 => tzi.Bias + tzi.DaylightBias,
-        1 => tzi.Bias + tzi.StandardBias,
-        _ => tzi.Bias,
+// The tray and uploader must use the same local date, including the time
+// zone rules that applied on the day of a saved fight.
+fn local_wall_time(utc: DateTime<Utc>) -> NaiveDateTime {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
+    let source = SYSTEMTIME {
+        wYear: utc.year() as u16, wMonth: utc.month() as u16, wDay: utc.day() as u16,
+        wHour: utc.hour() as u16, wMinute: utc.minute() as u16, wSecond: utc.second() as u16,
+        wMilliseconds: utc.timestamp_subsec_millis() as u16, ..Default::default()
     };
-    FixedOffset::east_opt(-bias_min * 60).unwrap_or_else(|| FixedOffset::east_opt(8 * 3600).unwrap())
+    let mut dest = SYSTEMTIME::default();
+    if unsafe { SystemTimeToTzSpecificLocalTimeEx(None, &source, &mut dest) }.is_ok() {
+        if let Some(dt) = NaiveDate::from_ymd_opt(dest.wYear.into(), dest.wMonth.into(), dest.wDay.into())
+            .and_then(|date| date.and_hms_milli_opt(dest.wHour.into(), dest.wMinute.into(),
+                dest.wSecond.into(), dest.wMilliseconds.into()))
+        {
+            return dt;
+        }
+    }
+    utc.naive_utc()
+}
+
+pub fn local_fight_time(iso: &str) -> Option<String> {
+    let utc = DateTime::parse_from_rfc3339(iso).ok()?.with_timezone(&Utc);
+    Some(local_wall_time(utc).format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+
+    #[test]
+    fn tray_and_session_list_show_the_same_local_instant_across_midnight() {
+        let ts = parse_session_dir_timestamp("2026-12-28T19-10-32-120Z-test").unwrap();
+        let label = local_wall_time(ts).format("%Y-%m-%d %H:%M:%S").to_string();
+        assert_eq!(local_fight_time("2026-12-28T19:10:32.120Z"), Some(label.clone()));
+        assert_eq!(local_fight_time("2026-12-29T03:10:32.120+08:00"), Some(label));
+        assert!(local_fight_time("invalid").is_none());
+    }
 }

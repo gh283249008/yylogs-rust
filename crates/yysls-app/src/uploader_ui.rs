@@ -91,6 +91,7 @@ const ID_OPEN_REPORT: i32 = 227;
 
 #[derive(Debug, Clone)]
 enum WorkerMsg {
+    SessionsLoaded { request: u64, sessions: Vec<ScannedSession> },
     FightsLoaded { request: u64, key: String, result: Result<(Vec<BattleSummary>, Option<String>), String> },
     StatusLog(String),
     PackageGenerated { path: PathBuf, source: Option<PathBuf> },
@@ -115,6 +116,8 @@ struct UploaderState {
     focused_package: Option<PathBuf>,
     fingerprints: HashMap<String, String>,
     unchecked_packages: HashSet<PathBuf>,
+    scan_request: u64,
+    scanning: bool,
     load_request: u64,
     loading_fights: bool,
     close_pending: bool,
@@ -261,7 +264,7 @@ fn ui_sync_button_states() {
             a.last_report_url.is_some(),
             a.hwnd_main,
             !a.busy_upload && !a.busy_generate,
-            update_allowed(a),
+            update_allowed(a), !a.scanning,
             [a.hwnd_sessions, a.hwnd_fights, a.hwnd_packages],
             [
                 a.hwnd_chk_local_pre,
@@ -273,7 +276,7 @@ fn ui_sync_button_states() {
     });
     if let Some((
         h_gen, en_gen, h_login, en_login, h_logout, en_logout, h_up, en_up, h_stop, en_stop,
-        h_cs, en_cs, h_rep, en_rep, main, ready, can_update, lists, extra,
+        h_cs, en_cs, h_rep, en_rep, main, ready, can_update, can_refresh, lists, extra,
     )) = snap
     {
         unsafe {
@@ -291,10 +294,13 @@ fn ui_sync_button_states() {
                 let _ = EnableWindow(h, ready && can_update);
             }
             for id in [ID_SELECT_PACKAGES, ID_REMOVE_PACKAGE, ID_PACKAGE_FIGHTS,
-                ID_REFRESH_SESSIONS, ID_CHANGE_SOURCE, ID_CHANGE_DEST,
+                ID_CHANGE_DEST,
                 ID_SELECT_ALL_FIGHTS, ID_CLEAR_FIGHTS, ID_SELECT_KILLS]
             {
                 if let Ok(h) = GetDlgItem(main, id) { let _ = EnableWindow(h, ready); }
+            }
+            for id in [ID_REFRESH_SESSIONS, ID_CHANGE_SOURCE] {
+                if let Ok(h) = GetDlgItem(main, id) { let _ = EnableWindow(h, ready && can_refresh); }
             }
             for id in [ID_REFRESH_TASKS, ID_CANCEL_TASK] {
                 if let Ok(h) = GetDlgItem(main, id) { let _ = EnableWindow(h, en_logout); }
@@ -314,12 +320,14 @@ fn ui_sync_sessions_listbox() {
         let g = cell.try_borrow().ok()?;
         let a = g.as_ref()?;
         let ids: Vec<String> = a.sessions.iter().map(|s| s.id.clone()).collect();
-        Some((a.hwnd_sessions, a.hwnd_fights, ids))
+        Some((a.hwnd_sessions, a.focused_package.is_none().then_some(a.hwnd_fights), ids))
     });
     if let Some((hs, hf, ids)) = snap {
         unsafe {
             SendMessageW(hs, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            SendMessageW(hf, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            if let Some(hf) = hf {
+                SendMessageW(hf, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            }
             for id in ids {
                 let w = to_wide(&id);
                 SendMessageW(hs, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
@@ -330,27 +338,34 @@ fn ui_sync_sessions_listbox() {
 }
 
 fn ui_refresh_sessions() {
-    let scan_args = UP_APP.with(|cell| {
-        let g = cell.try_borrow().ok()?;
-        let a = g.as_ref()?;
-        Some((a.source_root.clone(), Arc::clone(&a.bundle)))
+    // Large histories can involve thousands of small files. Never scan them on
+    // the Win32 thread, or let a delayed response overwrite a newer folder.
+    let job = UP_APP.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let a = guard.as_mut()?;
+        a.sessions.clear();
+        a.current_session_idx = None;
+        if a.focused_package.is_none() {
+            a.load_request += 1;
+            a.loading_fights = false;
+        }
+        a.session_battles.retain(|key, _| key.starts_with("package:"));
+        a.selected_fight_paths.retain(|key, _| key.starts_with("package:"));
+        a.scan_request += 1;
+        a.scanning = true;
+        Some((a.scan_request, a.source_root.clone(), Arc::clone(&a.bundle), a.tx.clone(), a.hwnd_status_log))
     });
-    if let Some((root, bundle)) = scan_args {
-        let sessions = scan_sessions(&root, &bundle.schema_profiles);
+    let Some((request, root, cfg, tx, log)) = job else { return };
+    ui_sync_sessions_listbox();
+    ui_sync_button_states();
+    if let Err(e) = std::thread::Builder::new().name("session-list".into()).spawn(move || {
+        let sessions = scan_sessions(&root, &cfg.schema_profiles);
+        let _ = tx.send(WorkerMsg::SessionsLoaded { request, sessions });
+    }) {
         UP_APP.with(|cell| {
-            if let Ok(mut g) = cell.try_borrow_mut() {
-                if let Some(a) = g.as_mut() {
-                    a.sessions = sessions;
-                    a.focused_package = None;
-                    a.current_session_idx = None;
-                    a.load_request += 1;
-                    a.loading_fights = false;
-                    a.session_battles.retain(|k, _| k.starts_with("package:"));
-                    a.selected_fight_paths.retain(|k, _| k.starts_with("package:"));
-                }
-            }
+            if let Some(a) = cell.borrow_mut().as_mut() { a.scanning = false; }
         });
-        ui_sync_sessions_listbox();
+        set_text(log, &format!("未能读取记录目录：{e}"));
         ui_sync_button_states();
     }
 }
@@ -910,11 +925,11 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_BG_INSET,
         COL_BORDER_DIVIDER,
     );
-    let src_text = format!(
-        "记录来源：{}（共 {} 个会话）",
-        app.source_root.display(),
-        app.sessions.len()
-    );
+    let src_text = if app.scanning {
+        format!("正在读取记录目录：{}", app.source_root.display())
+    } else {
+        format!("记录来源：{}（共 {} 个会话）", app.source_root.display(), app.sessions.len())
+    };
     draw_text_line(
         hdc,
         app.gdi.font_small,
@@ -1745,6 +1760,20 @@ unsafe extern "system" fn uploader_wndproc(
             };
             for m in msgs {
                 match m {
+                    WorkerMsg::SessionsLoaded {request, sessions} => {
+                        let current = UP_APP.with(|cell| {
+                            let mut guard = cell.try_borrow_mut().ok()?;
+                            let app = guard.as_mut()?;
+                            if !app.scanning || request != app.scan_request { return None; }
+                            app.sessions = sessions;
+                            app.scanning = false;
+                            Some(())
+                        });
+                        if current.is_some() {
+                            ui_sync_sessions_listbox();
+                            ui_sync_button_states();
+                        }
+                    }
                     WorkerMsg::FightsLoaded {request, key, result} => {
                         let failed = result.is_err();
                         let message = UP_APP.with(|cell| {
@@ -2536,6 +2565,8 @@ fn create_uploader_hwnd(
             focused_package: None,
             fingerprints: HashMap::new(),
             unchecked_packages: HashSet::new(),
+            scan_request: 0,
+            scanning: false,
             load_request: 0,
             loading_fights: false,
             close_pending: false,
@@ -2674,6 +2705,15 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
         }
         SendMessageW(sessions, LB_SETSEL, WPARAM(1), LPARAM(1));
     }
+    // A stale directory scan cannot erase a newer selection.
+    UP_APP.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let app = guard.as_mut().unwrap();
+        app.scanning = true;
+        app.scan_request = 2;
+    });
+    tx.send(WorkerMsg::SessionsLoaded {request: 1, sessions: Vec::new()})
+        .map_err(|_| anyhow!("preview worker channel closed"))?;
     // Delayed update responses must not interrupt or discard a running job.
     UP_APP.with(|cell| {
         let mut g = cell.borrow_mut();
@@ -2716,6 +2756,11 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
     unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_UPLOADER_POLL), LPARAM(0)); }
     anyhow::ensure!(ui_current_packages() == [derived], "only the derived package should be selected");
     command(ID_REMOVE_PACKAGE);
+    tx.send(WorkerMsg::SessionsLoaded {request: 2, sessions: Vec::new()})
+        .map_err(|_| anyhow!("preview worker channel closed"))?;
+    unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_UPLOADER_POLL), LPARAM(0)); }
+    anyhow::ensure!(UP_APP.with(|cell| cell.borrow().as_ref()
+        .is_some_and(|a| !a.scanning && a.sessions.is_empty())), "missing latest directory response");
     anyhow::ensure!(ui_current_packages().is_empty(), "removal expanded the upload queue");
     Ok(())
 }
