@@ -69,6 +69,7 @@ struct HistoryReader {
     schools: SchoolDisplayTracker,
     names: HashMap<String, String>,
     identity_file: Option<Value>,
+    interrupted_clock: bool,
 }
 
 impl HistoryReader {
@@ -136,9 +137,14 @@ impl HistoryReader {
                 absorb_dmg: a.get("absorbDmg").and_then(Value::as_f64).unwrap_or(0.0),
             });
         }
-        self.model.ingest_statistic(
+        if self.model.ingest_statistic(
             sid, "replay", obs, npc, tc, &actors, &self.names, clock.as_ref(), gd,
-        );
+        ) {
+            self.interrupted_clock = tc == 0.0
+                && clock.as_ref().is_some_and(|c| c.end_observed_at.is_none())
+                && row.pointer("/encounterClock/transportGaps").and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0);
+        }
         Ok(())
     }
 
@@ -206,10 +212,16 @@ impl HistoryReader {
     fn view(&mut self, bundle: &AppConfigBundle, credit: Option<OverlayEstimate<'_>>) -> Option<OverlayEncounterView> {
         let last = self.model.current.as_ref().or_else(|| self.model.history.last())?;
         let policy = bundle.bundle_for_game_data(last.display_game_data_sha.as_deref());
-        self.model.build_overlay_view(
+        let mut view = self.model.build_overlay_view(
             0.0, false, &self.names, &self.schools, credit, policy,
             &bundle.scoped_catalog, &bundle.encounter_display_names, &bundle.schema_profiles,
-        )
+        )?;
+        // Keep the recorded reception interval for 0.5.x compatibility. A
+        // missing end after a gap is not a confirmed server duration.
+        if self.interrupted_clock && view.duration_seconds.is_some() {
+            view.duration_text.insert(0, '约');
+        }
+        Some(view)
     }
 }
 
@@ -363,19 +375,121 @@ pub fn replay_statistics(bundle: &AppConfigBundle, dir: &Path) -> Result<(usize,
     Ok((count, reader.view(bundle, None)))
 }
 
-pub fn saved_fights(bundle: &AppConfigBundle, dir: &Path) -> Result<Vec<OverlayEncounterView>> {
-    let battles = dir.join("battles");
-    if !battles.is_dir() { return Ok(Vec::new()); }
+/// Metadata for the tray and offline verification. Keep the actual snapshot on
+/// disk and load the larger attribution/skill sidecars only on selection.
+pub struct SavedEntry {
+    pub file: PathBuf,
+    pub info: Option<HistoryInfo>,
+}
+
+pub struct HistoryInfo {
+    pub clock: EncounterClock,
+    pub npc: i64,
+    game_data: Option<Value>,
+    observed_ms: f64,
+    time_cost: Option<f64>,
+    sequence: Option<u64>,
+    counters: HashMap<String, (f64, f64, f64)>,
+    zero_hits: bool,
+}
+
+impl HistoryInfo {
+    pub fn manifest(&self) -> Option<&str> {
+        self.game_data.as_ref()?.get("manifestSha256")?.as_str()
+    }
+
+    fn from_row(row: &Value, attr: &Value) -> Option<Self> {
+        let sid = row.pointer("/source/sessionId")?.as_str()?;
+        let clock = EncounterClock::from_record(&row["encounterClock"], sid)?;
+        let npc = row["npcNo"].as_i64()?;
+        let observed_ms = parse_rfc3339_ms(row["observedAt"].as_str()?)?;
+        if npc <= 0 || clock.npc_no != Some(npc)
+            || observed_ms < parse_rfc3339_ms(&clock.start_observed_at)?
+        {
+            return None;
+        }
+        let mut counters = HashMap::new();
+        for actor in row["actors"].as_array()? {
+            let id = actor["idHash"].as_str().filter(|v| !v.is_empty())?;
+            let amounts = (actor["damage"].as_f64()?, actor["heal"].as_f64().unwrap_or_default(),
+                actor["absorbDmg"].as_f64().unwrap_or_default());
+            if amounts.0 < 0.0 || counters.insert(id.to_string(), amounts).is_some() {
+                return None;
+            }
+        }
+        if !counters.values().any(|v| v.0 > 0.0) { return None; }
+        let zero_hits = attr["coverage"]["hits"].as_u64() == Some(0)
+            && attr["coverage"]["deferredHits"].as_u64() == Some(0)
+            && attr["coverage"]["transportGaps"].as_u64() == Some(0)
+            && attr["source"]["sessionId"].as_str() == Some(sid)
+            && attr["source"].get("gameData") == row["source"].get("gameData")
+            && attr["throughObservedAt"] == row["observedAt"]
+            && attr["npcNo"] == npc
+            && attr["spaceHash"].as_str() == Some(clock.space_hash.as_str())
+            && attr["encounterAnchor"].as_str() == Some(clock.start_observed_at.as_str());
+        Some(Self {
+            clock, npc, game_data: row["source"].get("gameData").cloned(), observed_ms,
+            time_cost: row["timeCostSeconds"].as_f64(), sequence: row["sequence"].as_u64(),
+            counters, zero_hits,
+        })
+    }
+
+    fn read(file: &Path) -> Option<Self> {
+        let doc = read_optional(file)?;
+        if file.file_name()? == "battle.json" {
+            Self::from_row(&battle_snapshot(&doc).ok()?, &doc["attribution"])
+        } else {
+            Self::from_row(&doc, &doc["attributionEstimate"])
+        }
+    }
+
+    // An old recorder could persist the previous settlement once more under
+    // the next clock. Require positive evidence of a zero-hit copy. A missing
+    // estimate, any new hit or a nonadjacent sequence is not proof.
+    fn carried_from(&self, prev: &Self) -> bool {
+        let Some(end) = prev.clock.end_observed_at.as_deref().and_then(parse_rfc3339_ms)
+            else { return false };
+        self.zero_hits && self.clock.end_observed_at.is_none()
+            && self.time_cost == Some(0.0) && prev.time_cost.is_some_and(|t| t > 0.0)
+            && self.npc == prev.npc && self.game_data == prev.game_data
+            && self.clock.session_id == prev.clock.session_id
+            && self.clock.space_hash == prev.clock.space_hash
+            && self.sequence.zip(prev.sequence).is_some_and(|(new, old)| old.checked_add(1) == Some(new))
+            && parse_rfc3339_ms(&self.clock.start_observed_at).is_some_and(|start| start >= end)
+            && self.observed_ms >= prev.observed_ms && self.observed_ms <= end + 2500.0
+            && self.counters == prev.counters
+    }
+}
+
+pub fn saved_entries(battles: &Path) -> std::io::Result<Vec<SavedEntry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(battles)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() { continue; }
-        if let Some(snapshot) = saved_file(&entry.path()) { entries.push(snapshot); }
+        if let Some(file) = saved_file(&entry.path()) {
+            entries.push(SavedEntry { info: HistoryInfo::read(&file), file });
+        }
     }
-    entries.sort();
+    let key = |e: &SavedEntry| e.info.as_ref().map(|v| v.observed_ms as i64);
+    entries.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.file.cmp(&b.file)));
+    let mut visible: Vec<SavedEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.info.as_ref().zip(visible.last().and_then(|prev| prev.info.as_ref()))
+            .is_some_and(|(next, prev)| next.carried_from(prev))
+        {
+            continue;
+        }
+        visible.push(entry);
+    }
+    Ok(visible)
+}
+
+pub fn saved_fights(bundle: &AppConfigBundle, dir: &Path) -> Result<Vec<OverlayEncounterView>> {
+    let battles = dir.join("battles");
+    if !battles.is_dir() { return Ok(Vec::new()); }
     let mut views = Vec::new();
-    for file in entries {
-        if let Some(v) = load_saved_view(bundle, &file)? {
+    for entry in saved_entries(&battles)? {
+        if let Some(v) = load_saved_view(bundle, &entry.file)? {
             let sum = v.actors.iter().filter(|a| !a.is_mechanic).map(|a| a.damage).sum::<f64>();
             ensure!(v.total_damage.is_finite() && (sum - v.total_damage).abs() < 1e-6, "damage mismatch");
             views.push(v);
@@ -388,6 +502,46 @@ pub fn saved_fights(bundle: &AppConfigBundle, dir: &Path) -> Result<Vec<OverlayE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_confirmed_copy_after_an_ended_battle_is_hidden() {
+        let row = json!({"source":{"sessionId":"s"}, "npcNo":1, "sequence":12,
+            "observedAt":"2026-01-01T00:00:11.100Z", "timeCostSeconds":0.0,
+            "encounterClock":{"spaceHash":"space","npcNo":1,"startObservedAt":"2026-01-01T00:00:11Z"},
+            "actors":[{"idHash":"actor","damage":100,"absorbDmg":10}]});
+        let attr = json!({"source":{"sessionId":"s"},"npcNo":1,"throughObservedAt":row["observedAt"],
+            "encounterAnchor":row["encounterClock"]["startObservedAt"],"spaceHash":"space",
+            "coverage":{"hits":0,"deferredHits":0,"transportGaps":0}});
+        let mut prev = row.clone();
+        prev["observedAt"] = json!("2026-01-01T00:00:10.100Z");
+        prev["sequence"] = json!(11);
+        prev["timeCostSeconds"] = json!(10);
+        prev["encounterClock"]["startObservedAt"] = json!("2026-01-01T00:00:00Z");
+        prev["encounterClock"]["endObservedAt"] = json!("2026-01-01T00:00:10Z");
+        let previous = HistoryInfo::from_row(&prev, &Value::Null).unwrap();
+        let copied = |r: &Value, a: &Value|
+            HistoryInfo::from_row(r, a).unwrap().carried_from(&previous);
+        assert!(copied(&row, &attr));
+        assert!(!copied(&row, &Value::Null));
+        for (key, value) in [
+            ("/timeCostSeconds", json!(1)), ("/sequence", json!(13)),
+            ("/actors/0/idHash", json!("other")), ("/actors/0/damage", json!(101)),
+            ("/actors/0/absorbDmg", json!(11)), ("/source/sessionId", json!("other")),
+            ("/encounterClock/spaceHash", json!("other")),
+        ] {
+            let mut changed = row.clone();
+            *changed.pointer_mut(key).unwrap() = value;
+            assert!(!copied(&changed, &attr));
+        }
+        for key in ["hits", "deferredHits", "transportGaps"] {
+            let mut changed = attr.clone();
+            changed["coverage"][key] = json!(1);
+            assert!(!copied(&row, &changed));
+        }
+        let mut ended = row.clone();
+        ended["encounterClock"]["endObservedAt"] = row["observedAt"].clone();
+        assert!(!copied(&ended, &attr));
+    }
 
     #[test]
     fn old_school_display_obeys_clock_session_ordinal_and_placeholder() {

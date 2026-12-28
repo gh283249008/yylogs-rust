@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use serde_json::Value;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -341,56 +340,20 @@ impl CollectorAppState {
             let Ok(rd) = fs::read_dir(&root) else { continue };
             for sess in rd.flatten() {
                 let bdir = sess.path().join("capture").join("battles");
-                let Ok(brd) = fs::read_dir(&bdir) else {
-                    continue;
-                };
-                for b in brd.flatten() {
-                    let bjson = b.path().join("battle.json");
-                    if !b.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) { continue; }
-                    let Some(latest) = crate::replay::saved_file(&b.path()) else { continue };
-                    if let Ok(raw) = fs::read_to_string(&bjson) {
-                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                            let start = val
-                                .get("clock")
-                                .and_then(|c| c.get("startObservedAt"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let npc = val
-                                .get("statistics")
-                                .and_then(|s| s.get("npcNo"))
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            if npc <= 0 || !val.pointer("/statistics/actors")
-                                .and_then(Value::as_array).is_some_and(|actors| actors.iter()
-                                    .any(|a| a.get("damage").and_then(Value::as_f64).is_some_and(|v| v > 0.0)))
-                            {
-                                continue;
-                            }
-                            let ctx = val.get("clock").and_then(|c| c.get("identityContext"));
-                            let gd = val
-                                .get("source")
-                                .and_then(|s| s.get("gameData"))
-                                .and_then(|g| g.get("manifestSha256"))
-                                .and_then(Value::as_str);
-                            let boss = ctx
-                                .and_then(|c| {
-                                    resolve_encounter_display_identity(
-                                        &self.bundle.scoped_catalog,
-                                        &self.bundle.encounter_display_names,
-                                        &self.bundle.schema_profiles,
-                                        c,
-                                        npc,
-                                        gd,
-                                    )
-                                })
-                                .map(|d| d.boss_name)
-                                .unwrap_or_else(|| format!("Boss {npc}"));
-                            let Some(short_time) = yysls_storage::session_scan::local_fight_time(&start)
-                                else { continue };
-                            entries.push((start, format!("{short_time} · {boss}"), latest));
-                        }
-                    }
+                let Ok(battles) = crate::replay::saved_entries(&bdir) else { continue };
+                for entry in battles {
+                    let Some(info) = entry.info else { continue };
+                    let npc = info.npc;
+                    let boss = info.clock.identity_context.as_ref().and_then(|ctx| {
+                        resolve_encounter_display_identity(
+                            &self.bundle.scoped_catalog, &self.bundle.encounter_display_names,
+                            &self.bundle.schema_profiles, ctx, npc, info.manifest(),
+                        )
+                    }).map(|d| d.boss_name).unwrap_or_else(|| format!("Boss {npc}"));
+                    let start = info.clock.start_observed_at;
+                    let Some(time) = yysls_storage::session_scan::local_fight_time(&start)
+                        else { continue };
+                    entries.push((start, format!("{time} · {boss}"), entry.file));
                 }
             }
         }

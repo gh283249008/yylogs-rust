@@ -604,25 +604,36 @@ fn select_settled_statistics(
     }
 }
 
-fn attribution_compatible(bundle: &RdpsRuleBundle, attr: Option<&Value>) -> bool {
-    let Some(a) = attr else {
-        return false;
-    };
-    if a.is_null() {
+// 0.5.x already persisted estimates under several policy IDs. A replay may
+// upgrade them, but a known transport gap must keep the recorded legacy
+// estimate under its original model. Never relabel it or let HD cross over.
+fn attribution_compatible(
+    bundle: &RdpsRuleBundle,
+    hd: &RdpsRuleBundle,
+    attr: Option<&Value>,
+) -> bool {
+    let Some(a) = attr else { return false };
+    let Some(manifest) = hd.policy.manifest_sha256.as_deref() else { return false };
+    snapshot_policy_matches(
+        bundle.is_current_v49, a, &hd.policy.id, &hd.policy.policy_sha256, manifest,
+    )
+}
+
+fn snapshot_policy_matches(current: bool, a: &Value, id: &str, sha: &str, manifest: &str) -> bool {
+    let Some(model) = a.get("model").and_then(Value::as_str).filter(|v| !v.is_empty())
+        else { return false };
+    let policy = a.get("policySha256").and_then(Value::as_str);
+    let nested = manifest_marker(a.pointer("/source/gameData"));
+    let native = a.get("gameDataManifestSha").map(Value::as_str);
+    if nested.zip(native).is_some_and(|(x, y)| x != y) {
         return false;
     }
-    let Some(model) = a.get("model").and_then(Value::as_str) else {
-        return false;
-    };
-    if bundle.is_current_v49 {
-        let marker = manifest_marker(a.pointer("/source/gameData"))
-            .unwrap_or_else(|| a.get("gameDataManifestSha").and_then(Value::as_str));
-        model == bundle.policy.id
-            && a.get("policySha256").and_then(Value::as_str) == Some(&bundle.policy.policy_sha256)
-            && marker.is_some()
-            && marker == bundle.policy.manifest_sha256.as_deref()
+    let marker = nested.or(native).flatten();
+    if current {
+        model == id && policy == Some(sha) && marker == Some(manifest)
     } else {
-        model == bundle.policy.id || model.starts_with("rdps-simple")
+        model != id && policy != Some(sha) && marker != Some(manifest)
+            && (model.starts_with("yysls-cn-simple-rdps-") || model.starts_with("rdps-simple"))
     }
 }
 
@@ -735,6 +746,7 @@ fn validate_revision(
     saved_digest: Option<&str>,
     final_stats: &Value,
     bundle: &RdpsRuleBundle,
+    hd: &RdpsRuleBundle,
 ) -> Option<Value> {
     let doc = revisions_doc?;
     if doc.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
@@ -751,7 +763,7 @@ fn validate_revision(
         return None;
     }
     let a = rev.get("result")?;
-    if !attribution_compatible(bundle, Some(a)) {
+    if !attribution_compatible(bundle, hd, Some(a)) {
         return None;
     }
     let session_id = a.pointer("/source/sessionId").or_else(|| a.get("sessionId"))?.as_str()?;
@@ -946,7 +958,7 @@ fn compute_historical_attribution(
     let mut candidates: Vec<(usize, f64, f64)> = Vec::new();
     for (idx, lb) in chosen.iter().enumerate() {
         let attr = lb.battle.get("attribution");
-        let compat = attribution_compatible(bundle, attr);
+        let compat = attribution_compatible(bundle, ctx.rdps_v49, attr);
         let same_policy = attr
             .and_then(|a| a.get("policySha256"))
             .and_then(Value::as_str)
@@ -1360,7 +1372,7 @@ fn compute_historical_attribution(
                     .get(&bid)
                     .map(|(s, _)| s)
                     .unwrap_or(&Value::Null);
-                if validate_revision(b, Some(&candidate_doc), None, fin_st, bundle).is_some() {
+                if validate_revision(b, Some(&candidate_doc), None, fin_st, bundle, ctx.rdps_v49).is_some() {
                     let val = candidate_doc["revisions"][&bid].clone();
                     rev_map.insert(bid, val);
                 } else {
@@ -1818,7 +1830,7 @@ where
             } else {
                 None
             };
-            let rev = validate_revision(b, Some(&revisions_doc), saved_digest.as_deref(), &final_stats, bundle);
+            let rev = validate_revision(b, Some(&revisions_doc), saved_digest.as_deref(), &final_stats, bundle, ctx.rdps_v49);
             if let Some(ref rdoc) = rev {
                 if let Some(arr) = rdoc.get("series").and_then(Value::as_array) {
                     for row in arr {
@@ -1835,7 +1847,7 @@ where
                 if reader.has(&snap_rel) {
                     reader.each_jsonl(&snap_rel, None, |r| {
                         let a = r.get("attribution");
-                        if attribution_compatible(bundle, a) {
+                        if attribution_compatible(bundle, ctx.rdps_v49, a) {
                             let a = a.unwrap();
                             let t = rel_t(
                                 r.get("statistics")
@@ -1918,7 +1930,7 @@ where
                 .cloned()
                 .or_else(|| {
                     let a = b.get("attribution");
-                    if attribution_compatible(bundle, a) {
+                    if attribution_compatible(bundle, ctx.rdps_v49, a) {
                         a.cloned()
                     } else {
                         None
@@ -2559,6 +2571,33 @@ mod replay_contract_tests {
         assert!(source.check(&json!({"source":{"sessionId":"s","gameData":null}})).is_err());
         assert!(ProjectionSource::new("s", None)
             .check(&json!({"source":{"sessionId":"s","gameData":game}})).is_err());
+    }
+
+    #[test]
+    fn a_gap_keeps_legacy_estimates_without_crossing_the_hd_boundary() {
+        let manifest = "b".repeat(64);
+        let matches = |current, a: &Value| snapshot_policy_matches(
+            current, a, "yysls-cn-simple-rdps-hd", "hd-hash", &manifest,
+        );
+        let old = json!({"model":"yysls-cn-simple-rdps-20261103-v38","policySha256":"old",
+            "coverage":{"transportGaps":1}});
+        assert!(matches(false, &old));
+        assert!(!matches(true, &old));
+        let hd = json!({"model":"yysls-cn-simple-rdps-hd","policySha256":"hd-hash",
+            "source":{"gameData":{"manifestSha256":manifest}}});
+        assert!(matches(true, &hd));
+        assert!(!matches(false, &hd));
+        for key in ["model", "policySha256", "source"] {
+            let mut mixed = old.clone();
+            mixed[key] = hd[key].clone();
+            assert!(!matches(false, &mixed));
+            assert!(!matches(true, &mixed));
+        }
+        let mut conflict = hd.clone();
+        conflict["gameDataManifestSha"] = json!("d".repeat(64));
+        assert!(!matches(true, &conflict));
+        assert!(!matches(false, &conflict));
+        assert!(!matches(false, &json!({"model":"other"})));
     }
 
     #[test]
