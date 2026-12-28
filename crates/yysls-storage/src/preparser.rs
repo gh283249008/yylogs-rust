@@ -45,7 +45,8 @@ const SPILL_FIELDS: [&str; 8] = [
 ];
 const SECTION_CHUNK_SIZE: usize = 256;
 const MAX_SECTION_LINE_BYTES: usize = 256 * 1024;
-const SPILL_FLUSH_THRESHOLD: usize = 4096;
+const SPILL_FIELD_BYTES: usize = 128 * 1024;
+const SPILL_PENDING_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct PreparserContext<'a> {
     /// One real preparation timestamp per package. A pending upload reuses it
@@ -428,6 +429,9 @@ fn observed_settlement_candidate(
     schemas: &SchemaProfilesCatalog,
 ) -> Option<Value> {
     let original = battle.get("statistics")?;
+    if original.get("timeCostSeconds").and_then(Value::as_f64) != Some(0.0) {
+        return None;
+    }
     let clock = row.get("encounterClock")?;
     let at = row.get("observedAt").and_then(Value::as_str).and_then(parse_ms)?;
     let last = original
@@ -478,8 +482,7 @@ fn observed_settlement_candidate(
     {
         return None;
     }
-    if original.get("timeCostSeconds").and_then(Value::as_f64) != Some(0.0)
-        || !(row.get("timeCostSeconds").and_then(Value::as_f64).unwrap_or(0.0) > 0.0)
+    if !(row.get("timeCostSeconds").and_then(Value::as_f64).unwrap_or(0.0) > 0.0)
         || row.get("npcNo") != battle.get("clock").and_then(|c| c.get("npcNo"))
         || clock.get("startObservedAt") != battle.get("clock").and_then(|c| c.get("startObservedAt"))
         || clock.get("source").and_then(|s| s.get("sessionId"))
@@ -747,14 +750,14 @@ fn saved_object_digest(bytes: &[u8], battle: &Value) -> Option<String> {
     Some(hex::encode(hash.finalize()))
 }
 
-fn validate_revision(
+fn validate_revision<'a>(
     battle: &Value,
-    revisions_doc: Option<&Value>,
+    revisions_doc: Option<&'a Value>,
     saved_digest: Option<&str>,
     final_stats: &Value,
     bundle: &RdpsRuleBundle,
     hd: &RdpsRuleBundle,
-) -> Option<Value> {
+) -> Option<&'a Value> {
     let doc = revisions_doc?;
     if doc.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
         return None;
@@ -815,7 +818,7 @@ fn validate_revision(
     if series.last().and_then(|x| x.get("observedAt")) != a.get("throughObservedAt") {
         return None;
     }
-    Some(rev.clone())
+    Some(rev)
 }
 
 struct HistoricalAttributionOutput {
@@ -889,6 +892,7 @@ struct SidecarCursor {
     prev_ord: Option<u64>,
     projection: ProjectionSource,
     next_item: Option<(u64, Value)>,
+    line: String,
 }
 
 impl SidecarCursor {
@@ -914,16 +918,17 @@ impl SidecarCursor {
             prev_ord: None,
             projection: projection.clone(),
             next_item: None,
+            line: String::new(),
         };
         cursor.advance()?;
         Ok(Some(cursor))
     }
 
     fn advance(&mut self) -> Result<()> {
-        let mut buf = String::new();
+        let buf = &mut self.line;
         loop {
             buf.clear();
-            let n = (&mut self.reader).take(self.max_line + 3).read_line(&mut buf)?;
+            let n = (&mut self.reader).take(self.max_line + 3).read_line(buf)?;
             if buf.trim_end_matches(['\r', '\n']).len() as u64 > self.max_line {
                 bail!("记录单行过大");
             }
@@ -965,6 +970,61 @@ impl SidecarCursor {
             self.next_item = Some((ord, row));
             return Ok(());
         }
+    }
+}
+
+// Read selected top-level members only. The values we keep are complete
+// serde_json values, including old and current clock/actor representations.
+struct Projected<const BUFF_SCAN: bool>(Value);
+
+impl<'de, const BUFF_SCAN: bool> serde::Deserialize<'de> for Projected<BUFF_SCAN> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Fields<const BUFF: bool>;
+        impl<'de, const BUFF: bool> serde::de::Visitor<'de> for Fields<BUFF> {
+            type Value = Projected<BUFF>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a saved record object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+                let mut out = Map::new();
+                while let Some(key) = fields.next_key::<String>()? {
+                    let keep = if BUFF {
+                        matches!(key.as_str(), "buffNo" | "resourceChangeSuccess" | "kind" | "observedAt" | "durationSeconds")
+                    } else {
+                        key != "attributionEstimate"
+                    };
+                    if keep {
+                        out.insert(key, fields.next_value()?);
+                    } else {
+                        fields.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(Projected(Value::Object(out)))
+            }
+        }
+        de.deserialize_map(Fields::<BUFF_SCAN>)
+    }
+}
+
+// Keep only the typed counters between the package pass and the event merge.
+// Identity evidence and previous estimates can be much larger than the roster.
+fn replay_counter(row: &Value, ord: u64) -> CumulativeCounterSnapshot {
+    let actors = row["actors"].as_array().into_iter().flatten().filter_map(|actor| {
+        Some(CumulativeCounterActor {
+            id_hash: actor["idHash"].as_str()?.to_owned(),
+            damage: actor["damage"].as_f64().unwrap_or(0.0),
+            heal: actor["heal"].as_f64().unwrap_or(0.0),
+            absorb_dmg: actor["absorbDmg"].as_f64().unwrap_or(0.0),
+        })
+    }).collect();
+    CumulativeCounterSnapshot {
+        observed_at: row["observedAt"].as_str().unwrap_or_default().to_owned(),
+        transport_record_ordinal: Some(ord),
+        npc_no: row["npcNo"].as_i64().unwrap_or(0),
+        time_cost_seconds: row["timeCostSeconds"].as_f64().unwrap_or(0.0),
+        actors,
     }
 }
 
@@ -1022,13 +1082,11 @@ fn compute_historical_attribution(
     let mut any_observed = false;
     let mut mechanic_observed = false;
     let mut legacy_blood = false;
-    let mut observed_rules: HashSet<String> = HashSet::new();
 
     if reader.has("buff-events.jsonl") {
-        let _ = reader.each_jsonl("buff-events.jsonl", None, |r| {
+        let scan = reader.each_jsonl_as("buff-events.jsonl", None, |Projected(r): Projected<true>| {
             if let Some(bno) = r.get("buffNo").and_then(Value::as_i64) {
                 let bno_str = bno.to_string();
-                observed_rules.insert(bno_str.clone());
                 if bundle
                     .policy
                     .rules
@@ -1068,8 +1126,16 @@ fn compute_historical_attribution(
                     }
                 }
             }
-            Ok(true)
+            Ok(!unmatched.is_empty())
         });
+        if scan.is_err() {
+            return HistoricalAttributionOutput {
+                status: "unavailable".to_owned(),
+                message: Some("历史效果记录不完整，保留原伤害。".to_owned()),
+                recovered: 0,
+                revisions: json!({ "schemaVersion": 1, "revisions": {} }),
+            };
+        }
     }
 
     if !any_observed {
@@ -1127,52 +1193,21 @@ fn compute_historical_attribution(
         }
 
         let projection = ProjectionSource::new(&session_id, first_gd);
-        // Gather settled final statistics per battle
-        let mut final_stats: HashMap<String, (Value, Option<Value>)> = HashMap::new();
-        for lb in chosen {
-            let bid = lb
-                .battle
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or(&lb.path_key)
-                .to_string();
-            let mut cand = None;
-            let rel = format!("battles/{}/statistics.jsonl", lb.path_key);
-            reader.each_jsonl(&rel, None, |row| {
-                if let Some(next) = settled_candidate(&lb.battle, &row) {
-                    cand = Some(next);
-                }
-                Ok(true)
-            })?;
-            final_stats.insert(bid, select_settled_statistics(&lb.battle, cand, None));
-        }
-
-        // Load battle statistics in chronological order
-        let mut sorted_chosen: Vec<&LoadedBattle> = chosen.iter().collect();
-        sorted_chosen.sort_by(|a, b| {
-            let sa = a
-                .battle
-                .get("clock")
-                .and_then(|c| c.get("startObservedAt"))
-                .and_then(Value::as_str)
-                .and_then(parse_ms)
-                .unwrap_or(0.0);
-            let sb = b
-                .battle
-                .get("clock")
-                .and_then(|c| c.get("startObservedAt"))
-                .and_then(Value::as_str)
-                .and_then(parse_ms)
-                .unwrap_or(0.0);
-            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+        // Read each battle's statistics once for both settlement and replay.
+        let mut final_stats = HashMap::new();
+        let mut sorted_chosen: Vec<_> = chosen.iter().collect();
+        sorted_chosen.sort_by_cached_key(|b| {
+            b.battle["clock"]["startObservedAt"].as_str().and_then(parse_ms).unwrap_or(0.0) as i64
         });
         let mut stats_queue = Vec::new();
         let mut prev_stat_ord = 0u64;
-        for lb in &sorted_chosen {
+        for lb in sorted_chosen {
             let id = lb.battle["id"].as_str().unwrap_or(&lb.path_key);
-            let selected = &final_stats[id].0;
+            let original = &lb.battle["statistics"];
             let rel = format!("battles/{}/statistics.jsonl", lb.path_key);
-            reader.each_jsonl(&rel, None, |row| {
+            let mut cand = None;
+            let from = stats_queue.len();
+            reader.each_jsonl_as(&rel, None, |Projected(row): Projected<false>| {
                 projection.check(&row)?;
                 let ord = ordinal_of(&row).ok_or_else(|| anyhow!("missing_stat_ordinal"))?;
                 if ord < prev_stat_ord {
@@ -1182,20 +1217,28 @@ fn compute_historical_attribution(
                 if known_gap(&row) {
                     bail!("incomplete-projection");
                 }
-                let bound = selected_counter_clock(&row, &lb.battle, selected).is_some();
-                // Superseded attribution and identity subtrees can be large.
-                // Only counter fields and a verified clock are needed below.
-                let mut row = row;
-                if let Some(fields) = row.as_object_mut() {
-                    fields.retain(|key, _| matches!(key.as_str(),
-                        "actors" | "observedAt" | "npcNo" | "timeCostSeconds"
-                    ) || (bound && key == "encounterClock"));
+                if let Some(next) = settled_candidate(&lb.battle, &row) {
+                    cand = Some(next);
                 }
-                stats_queue.push((ord, row, id));
+                // The selected clock fields have already been checked against
+                // the saved battle. Keep a reference, not a copy per second.
+                let clock = selected_counter_clock(&row, &lb.battle, original)
+                    .map(|_| &lb.battle["clock"]);
+                stats_queue.push((ord, replay_counter(&row, ord), id, clock));
                 Ok(true)
             })?;
+            let selected = select_settled_statistics(&lb.battle, cand, None);
+            if selected.1.is_some() {
+                let cutoff = selected.0["observedAt"].as_str().and_then(parse_ms);
+                for (_, snap, _, clock) in &mut stats_queue[from..] {
+                    if parse_ms(&snap.observed_at).zip(cutoff).is_none_or(|(t, end)| t > end) {
+                        *clock = None;
+                    }
+                }
+            }
+            final_stats.insert(id.to_owned(), selected);
         }
-        let mut stats_pos = 0usize;
+        let mut stats_queue = stats_queue.into_iter().peekable();
 
         let mut cursors: Vec<SidecarCursor> = Vec::new();
         for (rel, rank, dedup) in [
@@ -1249,58 +1292,17 @@ fn compute_historical_attribution(
                     }
                 }
             }
-            let use_stat = if stats_pos < stats_queue.len() {
-                let s_key = (stats_queue[stats_pos].0, 5u8);
-                best_key.is_none_or(|bk| s_key < bk)
-            } else {
-                false
-            };
+            let use_stat = stats_queue.peek().is_some_and(|s| {
+                best_key.is_none_or(|other| (s.0, 5u8) < other)
+            });
 
             if !use_stat && best_cursor.is_none() {
                 break;
             }
 
             if use_stat {
-                let (ord, ref row, origin) = stats_queue[stats_pos];
-                stats_pos += 1;
-                let snap = CumulativeCounterSnapshot {
-                    observed_at: row
-                        .get("observedAt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    transport_record_ordinal: Some(ord),
-                    npc_no: row.get("npcNo").and_then(Value::as_i64).unwrap_or(0),
-                    time_cost_seconds: row
-                        .get("timeCostSeconds")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0),
-                    actors: row
-                        .get("actors")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|a| {
-                                    Some(CumulativeCounterActor {
-                                        id_hash: a.get("idHash")?.as_str()?.to_string(),
-                                        damage: a
-                                            .get("damage")
-                                            .and_then(Value::as_f64)
-                                            .unwrap_or(0.0),
-                                        heal: a.get("heal").and_then(Value::as_f64).unwrap_or(0.0),
-                                        absorb_dmg: a
-                                            .get("absorbDmg")
-                                            .and_then(Value::as_f64)
-                                            .unwrap_or(0.0),
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                };
-                if !stream.observe_archived_statistic(
-                    &snap, ctx.scoped, &valid_presets, row.get("encounterClock"),
-                ) {
+                let (_, snap, origin, clock) = stats_queue.next().unwrap();
+                if !stream.observe_archived_statistic(&snap, ctx.scoped, &valid_presets, clock) {
                     continue;
                 }
 
@@ -1416,26 +1418,29 @@ fn compute_historical_attribution(
             let b = &chosen[idx].battle;
             let bid = b.get("id").and_then(Value::as_str).unwrap_or("").to_string();
             let b_sha = hex::encode(Sha256::digest(serde_json::to_vec(b)?));
-            if let Some(res) = results.get(&bid) {
-                let s_vec = series_map.get(&bid).cloned().unwrap_or_default();
+            if let Some(res) = results.remove(&bid) {
+                let series = series_map.remove(&bid).unwrap_or_default();
                 let rec_meta = final_stats
                     .get(&bid)
                     .and_then(|(_, r)| r.clone())
                     .unwrap_or(Value::Null);
-                let rev_val = json!({
+                let mut rev_val = json!({
                     "kind": "saved-decoded-record-replay",
                     "battleObjectSha256": b_sha,
-                    "result": res,
-                    "series": s_vec,
+                    "result": null,
+                    "series": [],
                     "statisticsRecovery": rec_meta,
                 });
-                let candidate_doc = json!({ "schemaVersion": 1, "revisions": { &bid: rev_val } });
+                rev_val["result"] = res;
+                rev_val["series"] = Value::Array(series);
+                let mut candidate_doc = json!({ "schemaVersion": 1, "revisions": {} });
+                candidate_doc["revisions"][&bid] = rev_val;
                 let fin_st = final_stats
                     .get(&bid)
                     .map(|(s, _)| s)
                     .unwrap_or(&Value::Null);
                 if validate_revision(b, Some(&candidate_doc), None, fin_st, bundle, ctx.rdps_v49).is_some() {
-                    let val = candidate_doc["revisions"][&bid].clone();
+                    let val = candidate_doc["revisions"][&bid].take();
                     rev_map.insert(bid, val);
                 } else {
                     rejected.push(bid);
@@ -1446,6 +1451,8 @@ fn compute_historical_attribution(
         }
 
         let recovered = rev_map.len();
+        let mut revisions = json!({ "schemaVersion": 1 });
+        revisions["revisions"] = Value::Object(rev_map);
         Ok(HistoricalAttributionOutput {
             status: if rejected.is_empty() {
                 "recovered".to_string()
@@ -1458,7 +1465,7 @@ fn compute_historical_attribution(
                 Some("部分场次缺少完整归因截止证据，保留原记录。".to_string())
             },
             recovered,
-            revisions: json!({ "schemaVersion": 1, "revisions": rev_map }),
+            revisions,
         })
     })();
 
@@ -1477,7 +1484,8 @@ fn compute_historical_attribution(
 struct SpillStore {
     file: File,
     offset: u64,
-    buffers: HashMap<(usize, &'static str), Vec<String>>,
+    buffers: HashMap<(usize, &'static str), Vec<u8>>,
+    pending: usize,
     chunks: HashMap<(usize, &'static str), Vec<(u64, u64)>>,
 }
 
@@ -1493,6 +1501,7 @@ impl SpillStore {
             file,
             offset: 0,
             buffers: HashMap::new(),
+            pending: 0,
             chunks: HashMap::new(),
         })
     }
@@ -1505,37 +1514,37 @@ impl SpillStore {
     }
 
     fn push(&mut self, fight_id: usize, field: &'static str, item: &Value) -> Result<()> {
-        let serialized = serde_json::to_string(item)?;
         let buf = self.buffers.entry((fight_id, field)).or_default();
-        buf.push(serialized);
-        if buf.len() >= SPILL_FLUSH_THRESHOLD {
+        let start = buf.len();
+        buf.extend_from_slice(&[0; 4]);
+        serde_json::to_writer(&mut *buf, item)?;
+        let size = u32::try_from(buf.len() - start - 4)?;
+        buf[start..start + 4].copy_from_slice(&size.to_le_bytes());
+        self.pending += buf.len() - start;
+        if buf.len() >= SPILL_FIELD_BYTES {
             self.flush_field(fight_id, field)?;
+        }
+        if self.pending >= SPILL_PENDING_BYTES {
+            let keys: Vec<_> = self.buffers.keys().copied().collect();
+            for (id, key) in keys {
+                self.flush_field(id, key)?;
+            }
         }
         Ok(())
     }
 
     fn flush_field(&mut self, fight_id: usize, field: &'static str) -> Result<()> {
-        let Some(buf) = self.buffers.get_mut(&(fight_id, field)) else {
+        let Some(buf) = self.buffers.remove(&(fight_id, field)) else {
             return Ok(());
         };
         if buf.is_empty() {
             return Ok(());
         }
         self.file.seek(SeekFrom::Start(self.offset))?;
-        let start = self.offset;
-        let mut written = 0u64;
-        for item_json in buf.drain(..) {
-            let b = item_json.as_bytes();
-            let len_bytes = (b.len() as u32).to_le_bytes();
-            self.file.write_all(&len_bytes)?;
-            self.file.write_all(b)?;
-            written += 4 + b.len() as u64;
-        }
-        self.offset += written;
-        self.chunks
-            .entry((fight_id, field))
-            .or_default()
-            .push((start, written));
+        self.file.write_all(&buf)?;
+        self.chunks.entry((fight_id, field)).or_default().push((self.offset, buf.len() as u64));
+        self.offset += buf.len() as u64;
+        self.pending -= buf.len();
         Ok(())
     }
 
@@ -1557,61 +1566,52 @@ impl SpillStore {
         line_limit: u64,
     ) -> Result<()> {
         self.flush_field(fight_id, field)?;
-        let Some(spans) = self.chunks.get(&(fight_id, field)).cloned() else {
+        let Some(spans) = self.chunks.remove(&(fight_id, field)) else {
             return Ok(());
         };
         let prefix = format!("{{\"section\":{},\"items\":[", serde_json::to_string(field)?);
-        let base_bytes = prefix.len() + 3;
-        let mut batch: Vec<String> = Vec::new();
-        let mut batch_bytes = base_bytes;
-
-        let flush_batch = |batch: &mut Vec<String>,
-                           batch_bytes: &mut usize,
-                           writer: &mut GzipMemberWriter|
-         -> Result<()> {
-            if batch.is_empty() {
-                return Ok(());
-            }
-            writer.write_chunk(prefix.as_bytes())?;
-            for (i, item) in batch.iter().enumerate() {
-                if i > 0 {
-                    writer.write_chunk(b",")?;
-                }
-                writer.write_chunk(item.as_bytes())?;
-            }
-            writer.write_chunk(b"]}\n")?;
-            batch.clear();
-            *batch_bytes = base_bytes;
+        let mut batch = prefix.as_bytes().to_vec();
+        let mut count = 0;
+        let mut raw = Vec::new();
+        let flush = |buf: &mut Vec<u8>, writer: &mut GzipMemberWriter| -> Result<()> {
+            buf.extend_from_slice(b"]}\n");
+            writer.write_chunk(buf)?;
+            buf.truncate(prefix.len());
             Ok(())
         };
-
         for (at, len) in spans {
-            let mut raw = vec![0u8; len as usize];
+            raw.resize(usize::try_from(len)?, 0);
             self.file.seek(SeekFrom::Start(at))?;
             self.file.read_exact(&mut raw)?;
-            let mut pos = 0usize;
-            while pos + 4 <= raw.len() {
-                let n = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]])
-                    as usize;
-                pos += 4;
-                anyhow::ensure!(pos + n <= raw.len(), "预解析临时数据不完整");
-                anyhow::ensure!((base_bytes + n) as u64 <= line_limit,
+            let mut rest = raw.as_slice();
+            while !rest.is_empty() {
+                let Some((size, tail)) = rest.split_first_chunk::<4>() else {
+                    bail!("预解析临时数据不完整");
+                };
+                let n = u32::from_le_bytes(*size) as usize;
+                anyhow::ensure!(n <= tail.len(), "预解析临时数据不完整");
+                anyhow::ensure!((prefix.len() + n + 3) as u64 <= line_limit,
                     "单条 {field} 数据已超过报告单行上限");
-                let item_str = String::from_utf8(raw[pos..pos + n].to_vec())?;
-                pos += n;
-                let needed = item_str.len() + if batch.is_empty() { 0 } else { 1 };
-                if !batch.is_empty()
-                    && (batch.len() >= SECTION_CHUNK_SIZE
-                        || batch_bytes + needed > MAX_SECTION_LINE_BYTES
-                        || (batch_bytes + needed) as u64 > line_limit)
+                let next_size = batch.len() + usize::from(count > 0) + n + 3;
+                if count > 0 && (count >= SECTION_CHUNK_SIZE
+                    || next_size > MAX_SECTION_LINE_BYTES || next_size as u64 > line_limit)
                 {
-                    flush_batch(&mut batch, &mut batch_bytes, writer)?;
+                    flush(&mut batch, writer)?;
+                    count = 0;
                 }
-                batch_bytes += item_str.len() + if batch.is_empty() { 0 } else { 1 };
-                batch.push(item_str);
+                if count > 0 {
+                    batch.push(b',');
+                }
+                // The sole writer serializes UTF-8 JSON. Reuse the bytes
+                // directly instead of allocating another String per item.
+                batch.extend_from_slice(&tail[..n]);
+                count += 1;
+                rest = &tail[n..];
             }
         }
-        flush_batch(&mut batch, &mut batch_bytes, writer)?;
+        if count > 0 {
+            flush(&mut batch, writer)?;
+        }
         Ok(())
     }
 }
@@ -1733,27 +1733,9 @@ where
         }),
     };
     let saved_revisions = reader.read_json("attribution-revisions.json")?;
-    let mut merged_revs = Map::new();
-    if let Some(obj) = saved_revisions
-        .as_ref()
-        .and_then(|v| v.get("revisions"))
-        .and_then(Value::as_object)
-    {
-        for (k, v) in obj {
-            merged_revs.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(obj) = recovered
-        .revisions
-        .get("revisions")
-        .and_then(Value::as_object)
-    {
-        for (k, v) in obj {
-            merged_revs.insert(k.clone(), v.clone());
-        }
-    }
-    let revisions_doc = json!({ "schemaVersion": 1, "revisions": merged_revs });
 
+    // The rebuilt revision has priority. Both sources remain borrowed until
+    // their selected rows have been written to the report, without a deep merge.
     let work_dir = crate::yylogs_pkg::package_workspace(destination, "parse")?;
 
     let res = (|| -> Result<PackageBuildResult> {
@@ -1827,7 +1809,7 @@ where
             let mut last_series_t: Option<f64> = None;
 
             let stat_rel = format!("battles/{}/statistics.jsonl", item.path_key);
-            reader.each_jsonl(&stat_rel, None, |r| {
+            reader.each_jsonl_as(&stat_rel, None, |Projected(r): Projected<false>| {
                 if let Some(c) = settled_candidate(b, &r) {
                     sealed_cand = Some(c);
                 }
@@ -1884,16 +1866,17 @@ where
                     None
                 },
             );
-            let saved_digest = if saved_revisions.as_ref().and_then(|v| v.get("revisions"))
-                .and_then(|v| v.get(&bid)).is_some()
-            {
+            let rebuilt = recovered.revisions["revisions"].get(&bid).is_some();
+            let saved = saved_revisions.as_ref().filter(|v| v["revisions"].get(&bid).is_some());
+            let saved_digest = if !rebuilt && saved.is_some() {
                 let rel = format!("battles/{}/battle.json", item.path_key);
                 reader.read_json_bytes(&rel)?.as_deref().and_then(|raw| saved_object_digest(raw, b))
             } else {
                 None
             };
-            let rev = validate_revision(b, Some(&revisions_doc), saved_digest.as_deref(), &final_stats, bundle, ctx.rdps_v49);
-            if let Some(ref rdoc) = rev {
+            let doc = if rebuilt { Some(&recovered.revisions) } else { saved };
+            let rev = validate_revision(b, doc, saved_digest.as_deref(), &final_stats, bundle, ctx.rdps_v49);
+            if let Some(rdoc) = rev {
                 if let Some(arr) = rdoc.get("series").and_then(Value::as_array) {
                     for row in arr {
                         let mut pt = row.clone();
@@ -1987,7 +1970,6 @@ where
                 .and_then(Value::as_f64)
                 .filter(|&v| v > 0.0);
             let final_attr = rev
-                .as_ref()
                 .and_then(|r| r.get("result"))
                 .cloned()
                 .or_else(|| {
@@ -2587,6 +2569,86 @@ where
 #[cfg(test)]
 mod replay_contract_tests {
     use super::*;
+
+    #[test]
+    fn replay_projection_discards_only_unused_evidence() {
+        let event = json!({
+            "source":{"sessionId":"a"}, "health":{"gap":true}, "transport":{"recordOrdinal":7},
+            "encounterClock":{"transportGaps":1}, "identityCoverage":{"unknown":3},
+            "actors":[{"idHash":"a","damage":12,"heal":2,"absorbDmg":3,"label":"名"}],
+            "attributionEstimate":{"actors":[{"damage":99}]},
+            "attribution":{"reasons":["buff_state_unknown_after_transport_gap"]},
+            "buffNo":1870156, "resourceChangeSuccess":null, "kind":"apply", "durationSeconds":2.5,
+            "observedAt":"2026-01-01T00:00:00Z"
+        });
+        let bytes = serde_json::to_vec(&event).unwrap();
+        let Projected(stats) = serde_json::from_slice::<Projected<false>>(&bytes).unwrap();
+        let Projected(buff) = serde_json::from_slice::<Projected<true>>(&bytes).unwrap();
+        let mut expected = event;
+        expected.as_object_mut().unwrap().remove("attributionEstimate");
+        assert_eq!(stats, expected);
+        assert!(known_gap(&stats));
+        assert_eq!(ordinal_of(&stats), Some(7));
+        let snap = replay_counter(&stats, 7);
+        assert_eq!(snap.actors[0].damage, 12.0);
+        assert_eq!(snap.actors[0].heal, 2.0);
+        assert_eq!(snap.actors[0].absorb_dmg, 3.0);
+        assert_eq!(buff.get("resourceChangeSuccess"), Some(&Value::Null));
+        assert!(buff.get("actors").is_none());
+        assert_eq!(buff["durationSeconds"], 2.5);
+        assert!(serde_json::from_slice::<Projected<false>>(br#"{"attributionEstimate":[}"#).is_err());
+    }
+
+    #[test]
+    fn spill_preserves_order_boundaries_and_utf8_across_flushes() -> Result<()> {
+        let dir = crate::yylogs_pkg::package_workspace(&std::env::temp_dir().join("spill.yylogs"), "test")?;
+        {
+            let mut store = SpillStore::create(&dir.join("test.spill"))?;
+            store.init_fight(1);
+            store.init_fight(2);
+            let text = "名".repeat(300);
+            for i in 0..600 {
+                store.push(1, "hits", &json!({"i":i, "s":text}))?;
+                store.push(2, "series", &json!(i))?;
+                assert!(store.pending < SPILL_PENDING_BYTES);
+            }
+            store.flush_all(2)?;
+            assert_eq!(store.pending, 0);
+            assert!(store.chunks[&(1, "hits")].len() > 1);
+            let mut writer = GzipMemberWriter::create(&dir, "payload")?;
+            store.write_section_lines(1, "hits", &mut writer, 3600)?;
+            store.write_section_lines(2, "series", &mut writer, 3600)?;
+            let payload = dir.join("payload.gz");
+            writer.finish_append_to(&mut File::create(&payload)?)?;
+            let mut data = String::new();
+            flate2::read::GzDecoder::new(File::open(payload)?).read_to_string(&mut data)?;
+            let mut next_hit = 0;
+            let mut next_series = 0;
+            for line in data.lines() {
+                assert!(line.len() + 1 <= 3600);
+                let obj: Value = serde_json::from_str(line)?;
+                let items = obj["items"].as_array().unwrap();
+                assert!((1..=SECTION_CHUNK_SIZE).contains(&items.len()));
+                for item in items {
+                    if obj["section"] == "hits" {
+                        assert_eq!(item["i"], next_hit);
+                        assert_eq!(item["s"], text);
+                        next_hit += 1;
+                    } else {
+                        assert_eq!(obj["section"], "series");
+                        assert_eq!(*item, next_series);
+                        next_series += 1;
+                    }
+                }
+            }
+            assert_eq!((next_hit, next_series), (600, 600));
+            let mut writer = GzipMemberWriter::create(&dir, "tiny")?;
+            store.push(1, "heals", &json!(text))?;
+            assert!(store.write_section_lines(1, "heals", &mut writer, 100).is_err());
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn replay_clock_must_match_both_saved_battle_and_cutoff() {

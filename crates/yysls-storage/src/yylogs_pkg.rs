@@ -697,10 +697,23 @@ impl SourceReader {
         &mut self,
         rel: &str,
         raw_includes: Option<&str>,
-        mut visit: F,
+        visit: F,
     ) -> Result<()>
     where
         F: FnMut(Value) -> Result<bool>,
+    {
+        self.each_jsonl_as(rel, raw_includes, visit)
+    }
+
+    pub(crate) fn each_jsonl_as<T, F>(
+        &mut self,
+        rel: &str,
+        raw_includes: Option<&str>,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        T: serde::de::DeserializeOwned,
+        F: FnMut(T) -> Result<bool>,
     {
         let (max_line, recover_tail) = match self {
             Self::Package { limits, .. } => {
@@ -761,7 +774,7 @@ impl SourceReader {
                     continue;
                 }
             }
-            match serde_json::from_slice::<Value>(trimmed) {
+            match serde_json::from_slice::<T>(trimmed) {
                 Ok(v) => {
                     if !visit(v)? {
                         break;
