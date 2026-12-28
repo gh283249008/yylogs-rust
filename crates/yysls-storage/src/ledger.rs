@@ -544,7 +544,7 @@ impl CaptureLocationConfig {
                 // byte-for-byte even when its schema or JSON is unreadable.
                 let raw = fs::read(data_root.join("capture-location.json"))?;
                 let saved = data_root.join(format!(
-                    "capture-location.json.invalid-{}-{}", std::process::id(), Utc::now().timestamp_micros()
+                    "capture-location.json.invalid-{}-{}", std::process::id(), DateTime::<Utc>::from(std::time::SystemTime::now()).timestamp_micros()
                 ));
                 let mut out = OpenOptions::new().write(true).create_new(true).open(saved)?;
                 out.write_all(&raw)?;
@@ -989,7 +989,7 @@ mod persistence_tests {
     fn roots_preserve_priority_legacy_layouts_and_damaged_preferences() {
         let temp = strip_extended_win_prefix(&fs::canonicalize(std::env::temp_dir()).unwrap());
         let tmp = temp.join(format!("yylogs-roots-{}-{}",
-            std::process::id(), Utc::now().timestamp_micros()));
+            std::process::id(), DateTime::<Utc>::from(std::time::SystemTime::now()).timestamp_micros()));
         let old = tmp.join("sessions");
         let new = tmp.join("archive");
         fs::create_dir_all(&old).unwrap();

@@ -2975,7 +2975,7 @@ mod scan_tests {
     fn configured_directories_are_combined_but_manual_choice_and_selection_are_scoped() {
         let cfg = AppConfigBundle::load(&crate::collector_engine::resolve_resources_root()).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "yylogs-multi-root-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()
+            "yylogs-multi-root-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         let (a, b) = (root.join("archive"), root.join("current"));
         let name = "2026-01-01T00-00-00-123Z-1";
