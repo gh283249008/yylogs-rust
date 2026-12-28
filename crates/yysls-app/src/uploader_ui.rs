@@ -178,77 +178,132 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-impl UploaderState {
-    fn repaint(&self) {
+// ── Panic-proof UI sync helpers (NEVER hold UP_APP.borrow_mut() across ANY Win32 message!) ──
+fn ui_repaint() {
+    let hwnd = UP_APP.with(|cell| cell.try_borrow().ok().and_then(|g| g.as_ref().map(|a| a.hwnd_main)));
+    if let Some(h) = hwnd {
         unsafe {
-            let _ = InvalidateRect(self.hwnd_main, None, false);
+            let _ = InvalidateRect(h, None, false);
         }
     }
+}
 
-    fn refresh_sessions(&mut self) {
-        self.sessions = scan_sessions(&self.source_root, &self.bundle.schema_profiles);
-        self.current_session_idx = None;
+fn ui_sync_button_states() {
+    let snap = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        let logged_in = a.client.current_user().is_some();
+        Some((
+            a.hwnd_gen_btn,
+            !a.busy_generate,
+            a.hwnd_login_btn,
+            !logged_in && !a.busy_upload,
+            a.hwnd_logout_btn,
+            logged_in && !a.busy_upload,
+            a.hwnd_upload_btn,
+            logged_in && !a.busy_upload && !a.packages.is_empty(),
+            a.hwnd_stop_btn,
+            a.busy_upload,
+            a.hwnd_chk_clean_sess,
+            a.settings.auto_clean_packages,
+            a.hwnd_open_report_btn,
+            a.last_report_url.is_some(),
+            [
+                a.hwnd_chk_local_pre,
+                a.hwnd_chk_up_pre,
+                a.hwnd_chk_clean_pkg,
+                a.hwnd_update_btn,
+            ],
+        ))
+    });
+    if let Some((
+        h_gen, en_gen, h_login, en_login, h_logout, en_logout, h_up, en_up, h_stop, en_stop,
+        h_cs, en_cs, h_rep, en_rep, extra,
+    )) = snap
+    {
         unsafe {
-            SendMessageW(self.hwnd_sessions, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            SendMessageW(self.hwnd_fights, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            for s in &self.sessions {
-                let w = to_wide(&s.id);
-                SendMessageW(
-                    self.hwnd_sessions,
-                    LB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(w.as_ptr() as isize),
-                );
+            let _ = EnableWindow(h_gen, en_gen);
+            let _ = EnableWindow(h_login, en_login);
+            let _ = EnableWindow(h_logout, en_logout);
+            let _ = EnableWindow(h_up, en_up);
+            let _ = EnableWindow(h_stop, en_stop);
+            let _ = EnableWindow(h_cs, en_cs);
+            let _ = EnableWindow(h_rep, en_rep);
+            for h in [h_gen, h_login, h_logout, h_up, h_stop, h_cs, h_rep]
+                .into_iter()
+                .chain(extra)
+            {
+                let _ = InvalidateRect(h, None, false);
             }
         }
-        self.repaint();
     }
+}
 
-    fn load_fights_for_session(&mut self, idx: usize) {
-        let Some(sess) = self.sessions.get(idx).cloned() else {
-            return;
-        };
-        self.current_session_idx = Some(idx);
-        if !self.session_battles.contains_key(&sess.id) {
-            let limits = UploadFormatLimits::default();
-            let cids = challenge_buff_ids(&self.bundle.rdps_legacy);
-            if let Ok(insp) = inspect_source_battles(
-                &sess.capture,
-                true,
-                &limits,
-                &self.bundle.schema_profiles,
-                &self.bundle.scoped_catalog,
-                &self.bundle.encounter_display_names,
-                &cids,
-            ) {
-                let all_paths: HashSet<String> = insp.summaries.iter().map(|b| b.path.clone()).collect();
-                self.selected_fight_paths
-                    .entry(sess.id.clone())
-                    .or_insert(all_paths);
-                self.session_battles.insert(sess.id.clone(), insp.summaries);
+fn ui_sync_sessions_listbox() {
+    let snap = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        let ids: Vec<String> = a.sessions.iter().map(|s| s.id.clone()).collect();
+        Some((a.hwnd_sessions, a.hwnd_fights, ids))
+    });
+    if let Some((hs, hf, ids)) = snap {
+        unsafe {
+            SendMessageW(hs, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            SendMessageW(hf, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for id in ids {
+                let w = to_wide(&id);
+                SendMessageW(hs, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
             }
         }
-        self.redraw_fights_list(&sess.id);
     }
+    ui_repaint();
+}
 
-    fn redraw_fights_list(&self, session_id: &str) {
+fn ui_refresh_sessions() {
+    let scan_args = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        Some((a.source_root.clone(), Arc::clone(&a.bundle)))
+    });
+    if let Some((root, bundle)) = scan_args {
+        let sessions = scan_sessions(&root, &bundle.schema_profiles);
+        UP_APP.with(|cell| {
+            if let Ok(mut g) = cell.try_borrow_mut() {
+                if let Some(a) = g.as_mut() {
+                    a.sessions = sessions;
+                    a.current_session_idx = None;
+                }
+            }
+        });
+        ui_sync_sessions_listbox();
+    }
+}
+
+fn ui_redraw_fights_list(session_id: &str) {
+    let snap = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        let battles = a.session_battles.get(session_id)?;
+        let selected = a.selected_fight_paths.get(session_id);
+        let rows: Vec<(String, bool)> = battles
+            .iter()
+            .map(|b| {
+                (
+                    b.name.clone(),
+                    selected.map(|s| s.contains(&b.path)).unwrap_or(true),
+                )
+            })
+            .collect();
+        Some((a.hwnd_fights, rows))
+    });
+    if let Some((hf, rows)) = snap {
         unsafe {
-            SendMessageW(self.hwnd_fights, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            let Some(battles) = self.session_battles.get(session_id) else {
-                return;
-            };
-            let selected = self.selected_fight_paths.get(session_id);
-            for (i, b) in battles.iter().enumerate() {
-                let w = to_wide(&b.name);
+            SendMessageW(hf, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for (i, (name, is_sel)) in rows.into_iter().enumerate() {
+                let w = to_wide(&name);
+                SendMessageW(hf, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
                 SendMessageW(
-                    self.hwnd_fights,
-                    LB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(w.as_ptr() as isize),
-                );
-                let is_sel = selected.map(|s| s.contains(&b.path)).unwrap_or(true);
-                SendMessageW(
-                    self.hwnd_fights,
+                    hf,
                     LB_SETSEL,
                     WPARAM(if is_sel { 1 } else { 0 }),
                     LPARAM(i as isize),
@@ -256,184 +311,227 @@ impl UploaderState {
             }
         }
     }
+}
 
-    fn sync_current_fight_selection(&mut self) {
-        let Some(idx) = self.current_session_idx else {
-            return;
-        };
-        let Some(sess) = self.sessions.get(idx) else {
-            return;
-        };
-        let Some(battles) = self.session_battles.get(&sess.id) else {
-            return;
-        };
-        let mut set = HashSet::new();
-        for (i, b) in battles.iter().enumerate() {
-            let sel = unsafe { SendMessageW(self.hwnd_fights, LB_GETSEL, WPARAM(i), LPARAM(0)).0 };
-            if sel > 0 {
-                set.insert(b.path.clone());
+fn ui_load_fights_for_session(idx: usize) {
+    let info = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        let sess = a.sessions.get(idx)?.clone();
+        let cached = a.session_battles.contains_key(&sess.id);
+        Some((sess, cached, Arc::clone(&a.bundle)))
+    });
+    let Some((sess, cached, bundle)) = info else {
+        return;
+    };
+    let fetched = if !cached {
+        let limits = UploadFormatLimits::default();
+        let cids = challenge_buff_ids(&bundle.rdps_legacy);
+        inspect_source_battles(
+            &sess.capture,
+            true,
+            &limits,
+            &bundle.schema_profiles,
+            &bundle.scoped_catalog,
+            &bundle.encounter_display_names,
+            &cids,
+        )
+        .ok()
+        .map(|insp| insp.summaries)
+    } else {
+        None
+    };
+    UP_APP.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            if let Some(a) = g.as_mut() {
+                a.current_session_idx = Some(idx);
+                if let Some(summaries) = fetched {
+                    let all_paths: HashSet<String> =
+                        summaries.iter().map(|b| b.path.clone()).collect();
+                    a.selected_fight_paths
+                        .entry(sess.id.clone())
+                        .or_insert(all_paths);
+                    a.session_battles.insert(sess.id.clone(), summaries);
+                }
             }
         }
-        self.selected_fight_paths.insert(sess.id.clone(), set);
-    }
+    });
+    ui_redraw_fights_list(&sess.id);
+}
 
-    fn refresh_packages_list(&self) {
-        unsafe {
-            SendMessageW(self.hwnd_packages, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            for p in &self.packages {
-                let name = p
-                    .file_name()
+fn ui_sync_current_fight_selection() {
+    let snap = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        let idx = a.current_session_idx?;
+        let sess = a.sessions.get(idx)?;
+        let paths: Vec<String> = a
+            .session_battles
+            .get(&sess.id)?
+            .iter()
+            .map(|b| b.path.clone())
+            .collect();
+        Some((a.hwnd_fights, sess.id.clone(), paths))
+    });
+    let Some((hf, sid, paths)) = snap else {
+        return;
+    };
+    let mut set = HashSet::new();
+    for (i, path) in paths.into_iter().enumerate() {
+        let sel = unsafe { SendMessageW(hf, LB_GETSEL, WPARAM(i), LPARAM(0)).0 };
+        if sel > 0 {
+            set.insert(path);
+        }
+    }
+    UP_APP.with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            if let Some(a) = g.as_mut() {
+                a.selected_fight_paths.insert(sid, set);
+            }
+        }
+    });
+}
+
+fn ui_refresh_packages_list() {
+    let snap = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        let names: Vec<String> = a
+            .packages
+            .iter()
+            .map(|p| {
+                p.file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            })
+            .collect();
+        Some((a.hwnd_packages, names))
+    });
+    if let Some((hp, names)) = snap {
+        unsafe {
+            SendMessageW(hp, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for name in names {
                 let w = to_wide(&name);
-                SendMessageW(
-                    self.hwnd_packages,
-                    LB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(w.as_ptr() as isize),
-                );
+                SendMessageW(hp, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
             }
-            let count = SendMessageW(self.hwnd_packages, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
+            let count = SendMessageW(hp, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
             for i in 0..count {
-                SendMessageW(self.hwnd_packages, LB_SETSEL, WPARAM(1), LPARAM(i));
+                SendMessageW(hp, LB_SETSEL, WPARAM(1), LPARAM(i));
             }
         }
-        self.update_button_states();
     }
+    ui_sync_button_states();
+}
 
-    fn refresh_tasks_list(&self) {
+fn ui_refresh_tasks_list() {
+    let snap = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        let ids: Vec<String> = a.tasks.iter().map(|t| t.id.clone()).collect();
+        Some((a.hwnd_tasks, ids))
+    });
+    if let Some((ht, ids)) = snap {
         unsafe {
-            SendMessageW(self.hwnd_tasks, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            for t in &self.tasks {
-                let w = to_wide(&t.id);
-                SendMessageW(
-                    self.hwnd_tasks,
-                    LB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(w.as_ptr() as isize),
-                );
+            SendMessageW(ht, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for id in ids {
+                let w = to_wide(&id);
+                SendMessageW(ht, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
             }
         }
     }
+}
 
-    fn update_button_states(&self) {
-        let logged_in = self.client.current_user().is_some();
-        unsafe {
-            let _ = EnableWindow(self.hwnd_gen_btn, !self.busy_generate);
-            let _ = EnableWindow(self.hwnd_login_btn, !logged_in && !self.busy_upload);
-            let _ = EnableWindow(self.hwnd_logout_btn, logged_in && !self.busy_upload);
-            let _ = EnableWindow(
-                self.hwnd_upload_btn,
-                logged_in && !self.busy_upload && !self.packages.is_empty(),
-            );
-            let _ = EnableWindow(self.hwnd_stop_btn, self.busy_upload);
-            let _ = EnableWindow(self.hwnd_chk_clean_sess, self.settings.auto_clean_packages);
-            let _ = EnableWindow(self.hwnd_open_report_btn, self.last_report_url.is_some());
-            for h in [
-                self.hwnd_gen_btn,
-                self.hwnd_login_btn,
-                self.hwnd_logout_btn,
-                self.hwnd_upload_btn,
-                self.hwnd_stop_btn,
-                self.hwnd_chk_local_pre,
-                self.hwnd_chk_up_pre,
-                self.hwnd_chk_clean_pkg,
-                self.hwnd_chk_clean_sess,
-                self.hwnd_open_report_btn,
-                self.hwnd_update_btn,
-            ] {
-                let _ = InvalidateRect(h, None, false);
-            }
-        }
-    }
-
-    fn start_generate(&mut self) {
-        self.sync_current_fight_selection();
-        let Some(idx) = self.current_session_idx else {
-            msg_warn(self.hwnd_main, "生成上传包", "请先在左侧列表选择一个战斗会话。");
-            return;
+fn ui_start_generate() {
+    ui_sync_current_fight_selection();
+    let prep = UP_APP.with(|cell| {
+        let mut g = cell.try_borrow_mut().ok()?;
+        let a = g.as_mut()?;
+        let Some(idx) = a.current_session_idx else {
+            return Some(Err(a.hwnd_main));
         };
-        let Some(sess) = self.sessions.get(idx).cloned() else {
-            return;
-        };
-        let local_preparse = self.settings.local_preparse;
-        let selected_paths: Option<Vec<String>> = self.selected_fight_paths.get(&sess.id).map(|s| {
+        let sess = a.sessions.get(idx)?.clone();
+        let local_preparse = a.settings.local_preparse;
+        let selected_paths: Option<Vec<String>> = a.selected_fight_paths.get(&sess.id).map(|s| {
             let mut v: Vec<String> = s.iter().cloned().collect();
             v.sort();
             v
         });
-        let total_battles = self
-            .session_battles
-            .get(&sess.id)
-            .map(|v| v.len())
-            .unwrap_or(0);
+        let total_battles = a.session_battles.get(&sess.id).map(|v| v.len()).unwrap_or(0);
         let full_session = selected_paths
             .as_ref()
             .map(|v| v.len() >= total_battles)
             .unwrap_or(true);
 
         let ext = if local_preparse { ".parsed.yylogs" } else { ".yylogs" };
-        let mut dest = self.output_dir.join(format!("{}{}", sess.id, ext));
+        let mut dest = a.output_dir.join(format!("{}{}", sess.id, ext));
         let mut suffix = 1u32;
         while dest.exists() {
-            dest = self
-                .output_dir
-                .join(format!("{}-{}{}", sess.id, suffix, ext));
+            dest = a.output_dir.join(format!("{}-{}{}", sess.id, suffix, ext));
             suffix += 1;
         }
+        a.busy_generate = true;
+        Some(Ok((
+            a.hwnd_status_log,
+            sess,
+            local_preparse,
+            selected_paths,
+            full_session,
+            dest,
+            Arc::clone(&a.bundle),
+            a.tx.clone(),
+            a.user_data_dir.clone(),
+        )))
+    });
+    let Some(res) = prep else {
+        return;
+    };
+    let (h_log, sess, local_preparse, selected_paths, full_session, dest, bundle, tx, user_data_dir) =
+        match res {
+            Ok(v) => v,
+            Err(h_main) => {
+                msg_warn(h_main, "生成上传包", "请先在左侧列表选择一个战斗会话。");
+                return;
+            }
+        };
+    ui_sync_button_states();
+    set_text(h_log, "正在生成上传包，请稍候…");
 
-        self.busy_generate = true;
-        self.update_button_states();
-        set_text(self.hwnd_status_log, "正在生成上传包，请稍候…");
-
-        let bundle = Arc::clone(&self.bundle);
-        let tx = self.tx.clone();
-        let user_data_dir = self.user_data_dir.clone();
-
-        std::thread::spawn(move || {
-            let limits = UploadFormatLimits::default();
-            let res = if local_preparse {
-                let ctx = PreparserContext {
-                    schemas: &bundle.schema_profiles,
-                    scoped: &bundle.scoped_catalog,
-                    display_names: &bundle.encounter_display_names,
-                    activity_lead_ins: &bundle.activity_lead_ins,
-                    rdps_legacy: &bundle.rdps_legacy,
-                    rdps_v49: &bundle.rdps_v49,
-                    baseline: &bundle.baseline,
-                    limits,
-                };
-                create_parsed_from_source(
-                    &sess.capture,
-                    &dest,
-                    selected_paths.as_deref(),
-                    true,
-                    &ctx,
-                    |p| {
+    std::thread::spawn(move || {
+        let limits = UploadFormatLimits::default();
+        let res = if local_preparse {
+            let ctx = PreparserContext {
+                schemas: &bundle.schema_profiles,
+                scoped: &bundle.scoped_catalog,
+                display_names: &bundle.encounter_display_names,
+                activity_lead_ins: &bundle.activity_lead_ins,
+                rdps_legacy: &bundle.rdps_legacy,
+                rdps_v49: &bundle.rdps_v49,
+                baseline: &bundle.baseline,
+                limits,
+            };
+            create_parsed_from_source(
+                &sess.capture,
+                &dest,
+                selected_paths.as_deref(),
+                true,
+                &ctx,
+                |p| {
+                    let _ = tx.send(WorkerMsg::StatusLog(format!(
+                        "预解析 [{}/{}] {}",
+                        p.done, p.total, p.file
+                    )));
+                },
+            )
+        } else if !full_session {
+            if let Some(ref sel) = selected_paths {
+                match yysls_storage::SourceReader::open(&sess.capture, true, limits.clone()) {
+                    Ok(mut r) => export_filtered_package(&mut r, &dest, sel, &limits, |p| {
                         let _ = tx.send(WorkerMsg::StatusLog(format!(
-                            "预解析 [{}/{}] {}",
+                            "筛选打包 [{}/{}] {}",
                             p.done, p.total, p.file
                         )));
-                    },
-                )
-            } else if !full_session {
-                if let Some(ref sel) = selected_paths {
-                    match yysls_storage::SourceReader::open(&sess.capture, true, limits.clone()) {
-                        Ok(mut r) => export_filtered_package(&mut r, &dest, sel, &limits, |p| {
-                            let _ = tx.send(WorkerMsg::StatusLog(format!(
-                                "筛选打包 [{}/{}] {}",
-                                p.done, p.total, p.file
-                            )));
-                        }),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    create_upload_package(&sess.capture, &dest, true, &limits, |p| {
-                        let _ = tx.send(WorkerMsg::StatusLog(format!(
-                            "打包 [{}/{}] {}",
-                            p.done, p.total, p.file
-                        )));
-                    })
+                    }),
+                    Err(e) => Err(e),
                 }
             } else {
                 create_upload_package(&sess.capture, &dest, true, &limits, |p| {
@@ -442,155 +540,181 @@ impl UploaderState {
                         p.done, p.total, p.file
                     )));
                 })
-            };
+            }
+        } else {
+            create_upload_package(&sess.capture, &dest, true, &limits, |p| {
+                let _ = tx.send(WorkerMsg::StatusLog(format!(
+                    "打包 [{}/{}] {}",
+                    p.done, p.total, p.file
+                )));
+            })
+        };
 
-            match res {
-                Ok(built) => {
-                    record_package_lineage(
+        match res {
+            Ok(built) => {
+                record_package_lineage(
+                    &user_data_dir,
+                    &built.path,
+                    &sess.id,
+                    &sess.session_dir,
+                    &sess.original_capture,
+                    full_session,
+                );
+                let msg = format!(
+                    "生成完成：{}（{}，原始 {}，共 {} 个文件）",
+                    built.path.display(),
+                    format_size(built.bytes),
+                    format_size(built.raw_bytes),
+                    built.files
+                );
+                let _ = tx.send(WorkerMsg::PackageGenerated {
+                    path: built.path,
+                    summary: msg.clone(),
+                });
+                let _ = tx.send(WorkerMsg::GenerateFinished(Ok(msg)));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerMsg::GenerateFinished(Err(format!("生成失败：{e}"))));
+            }
+        }
+    });
+}
+
+fn ui_start_upload() {
+    let pkg_snap = UP_APP.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let a = g.as_ref()?;
+        Some((a.hwnd_main, a.hwnd_packages, a.packages.clone()))
+    });
+    let Some((h_main, h_pkgs, pkgs)) = pkg_snap else {
+        return;
+    };
+    let mut chosen = Vec::new();
+    for (i, p) in pkgs.into_iter().enumerate() {
+        let sel = unsafe { SendMessageW(h_pkgs, LB_GETSEL, WPARAM(i), LPARAM(0)).0 };
+        if sel > 0 {
+            chosen.push(p);
+        }
+    }
+    if chosen.is_empty() {
+        msg_warn(h_main, "上传", "请在右侧列表中选择至少一个 .yylogs 文件。");
+        return;
+    }
+    let work = UP_APP.with(|cell| {
+        let mut g = cell.try_borrow_mut().ok()?;
+        let a = g.as_mut()?;
+        a.busy_upload = true;
+        Some((
+            a.hwnd_upload_status,
+            Arc::clone(&a.client),
+            Arc::clone(&a.bundle),
+            a.settings.clone(),
+            a.user_data_dir.clone(),
+            a.data_root.clone(),
+            vec![a.source_root.clone(), resolve_capture_root(&a.data_root)],
+            a.tx.clone(),
+        ))
+    });
+    let Some((h_status, client, bundle, settings, user_data_dir, data_root, valid_roots, tx)) =
+        work
+    else {
+        return;
+    };
+    ui_sync_button_states();
+    set_text(h_status, "准备上传所选包…");
+
+    std::thread::spawn(move || {
+        let limits = UploadFormatLimits::default();
+        let mut results = Vec::new();
+        let mut last_url: Option<String> = None;
+        for pkg in chosen {
+            let mut target_file = pkg.clone();
+            let mut temp_parsed: Option<PathBuf> = None;
+            if settings.upload_preparse {
+                if let Ok(info) = yysls_storage::inspect_package(&pkg, &limits) {
+                    if info.mode.is_none() {
+                        let tmp = pkg.with_extension(format!(
+                            "preparse-{}.parsed.yylogs",
+                            std::process::id()
+                        ));
+                        let _ = fs::remove_file(&tmp);
+                        let ctx = PreparserContext {
+                            schemas: &bundle.schema_profiles,
+                            scoped: &bundle.scoped_catalog,
+                            display_names: &bundle.encounter_display_names,
+                            activity_lead_ins: &bundle.activity_lead_ins,
+                            rdps_legacy: &bundle.rdps_legacy,
+                            rdps_v49: &bundle.rdps_v49,
+                            baseline: &bundle.baseline,
+                            limits: limits.clone(),
+                        };
+                        let _ = tx.send(WorkerMsg::UploadProgress("正在上传前本地预解析…".into()));
+                        if create_parsed_from_source(&pkg, &tmp, None, true, &ctx, |_| {}).is_ok() {
+                            target_file = tmp.clone();
+                            temp_parsed = Some(tmp);
+                        }
+                    }
+                }
+            }
+
+            let tx_p = tx.clone();
+            let up_res = client.upload_file(&target_file, move |p| {
+                let pct = if p.total > 0 {
+                    (p.done as f64 / p.total as f64 * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                let mibs = p.speed_bps / (1024.0 * 1024.0);
+                let stage_cn = match p.stage.as_str() {
+                    "uploading" => "上传中",
+                    "committing" => "服务器解析中",
+                    "complete" => "已完成",
+                    other => other,
+                };
+                let _ = tx_p.send(WorkerMsg::UploadProgress(format!(
+                    "{stage_cn} {pct:.1}% ({} / {}) · {mibs:.2} MiB/s",
+                    format_size(p.done),
+                    format_size(p.total)
+                )));
+            });
+
+            if let Some(tmp) = temp_parsed {
+                let _ = fs::remove_file(&tmp);
+            }
+
+            match up_res {
+                Ok(done) => {
+                    if !done.url.trim().is_empty() {
+                        last_url = Some(done.url.clone());
+                    }
+                    let clean = cleanup_after_completed_upload(
+                        &pkg,
+                        false,
                         &user_data_dir,
-                        &built.path,
-                        &sess.id,
-                        &sess.session_dir,
-                        &sess.original_capture,
-                        full_session,
+                        &data_root,
+                        &valid_roots,
+                        &settings,
                     );
-                    let msg = format!(
-                        "生成完成：{}（{}，原始 {}，共 {} 个文件）",
-                        built.path.display(),
-                        format_size(built.bytes),
-                        format_size(built.raw_bytes),
-                        built.files
-                    );
-                    let _ = tx.send(WorkerMsg::PackageGenerated {
-                        path: built.path,
-                        summary: msg.clone(),
-                    });
-                    let _ = tx.send(WorkerMsg::GenerateFinished(Ok(msg)));
+                    let mut line = format!("上传成功：{} -> {}", pkg.display(), done.url);
+                    if clean.package_deleted {
+                        line.push_str(" [已清理本地包]");
+                    }
+                    if clean.session_deleted {
+                        line.push_str(" [已清理原始记录]");
+                    }
+                    if let Some(note) = clean.note {
+                        line.push_str(&format!(" ({note})"));
+                    }
+                    results.push(line);
                 }
                 Err(e) => {
-                    let _ = tx.send(WorkerMsg::GenerateFinished(Err(format!("生成失败：{e}"))));
+                    let _ = tx.send(WorkerMsg::UploadDone(Err(format!("上传中断：{e}"))));
+                    return;
                 }
-            }
-        });
-    }
-
-    fn start_upload(&mut self) {
-        let mut chosen = Vec::new();
-        for (i, p) in self.packages.iter().enumerate() {
-            let sel = unsafe { SendMessageW(self.hwnd_packages, LB_GETSEL, WPARAM(i), LPARAM(0)).0 };
-            if sel > 0 {
-                chosen.push(p.clone());
             }
         }
-        if chosen.is_empty() {
-            msg_warn(self.hwnd_main, "上传", "请在右侧列表中选择至少一个 .yylogs 文件。");
-            return;
-        }
-        self.busy_upload = true;
-        self.update_button_states();
-        set_text(self.hwnd_upload_status, "准备上传所选包…");
-
-        let client = Arc::clone(&self.client);
-        let bundle = Arc::clone(&self.bundle);
-        let settings = self.settings.clone();
-        let user_data_dir = self.user_data_dir.clone();
-        let data_root = self.data_root.clone();
-        let valid_roots = vec![self.source_root.clone(), resolve_capture_root(&self.data_root)];
-        let tx = self.tx.clone();
-
-        std::thread::spawn(move || {
-            let limits = UploadFormatLimits::default();
-            let mut results = Vec::new();
-            let mut last_url: Option<String> = None;
-            for pkg in chosen {
-                let mut target_file = pkg.clone();
-                let mut temp_parsed: Option<PathBuf> = None;
-                if settings.upload_preparse {
-                    if let Ok(info) = yysls_storage::inspect_package(&pkg, &limits) {
-                        if info.mode.is_none() {
-                            let tmp = pkg.with_extension(format!(
-                                "preparse-{}.parsed.yylogs",
-                                std::process::id()
-                            ));
-                            let _ = fs::remove_file(&tmp);
-                            let ctx = PreparserContext {
-                                schemas: &bundle.schema_profiles,
-                                scoped: &bundle.scoped_catalog,
-                                display_names: &bundle.encounter_display_names,
-                                activity_lead_ins: &bundle.activity_lead_ins,
-                                rdps_legacy: &bundle.rdps_legacy,
-                                rdps_v49: &bundle.rdps_v49,
-                                baseline: &bundle.baseline,
-                                limits: limits.clone(),
-                            };
-                            let _ = tx.send(WorkerMsg::UploadProgress("正在上传前本地预解析…".into()));
-                            if create_parsed_from_source(&pkg, &tmp, None, true, &ctx, |_| {}).is_ok() {
-                                target_file = tmp.clone();
-                                temp_parsed = Some(tmp);
-                            }
-                        }
-                    }
-                }
-
-                let tx_p = tx.clone();
-                let up_res = client.upload_file(&target_file, move |p| {
-                    let pct = if p.total > 0 {
-                        (p.done as f64 / p.total as f64 * 100.0).min(100.0)
-                    } else {
-                        0.0
-                    };
-                    let mibs = p.speed_bps / (1024.0 * 1024.0);
-                    let stage_cn = match p.stage.as_str() {
-                        "uploading" => "上传中",
-                        "committing" => "服务器解析中",
-                        "complete" => "已完成",
-                        other => other,
-                    };
-                    let _ = tx_p.send(WorkerMsg::UploadProgress(format!(
-                        "{stage_cn} {pct:.1}% ({} / {}) · {mibs:.2} MiB/s",
-                        format_size(p.done),
-                        format_size(p.total)
-                    )));
-                });
-
-                if let Some(tmp) = temp_parsed {
-                    let _ = fs::remove_file(&tmp);
-                }
-
-                match up_res {
-                    Ok(done) => {
-                        if !done.url.trim().is_empty() {
-                            last_url = Some(done.url.clone());
-                        }
-                        let clean = cleanup_after_completed_upload(
-                            &pkg,
-                            false,
-                            &user_data_dir,
-                            &data_root,
-                            &valid_roots,
-                            &settings,
-                        );
-                        let mut line = format!("上传成功：{} -> {}", pkg.display(), done.url);
-                        if clean.package_deleted {
-                            line.push_str(" [已清理本地包]");
-                        }
-                        if clean.session_deleted {
-                            line.push_str(" [已清理原始记录]");
-                        }
-                        if let Some(note) = clean.note {
-                            line.push_str(&format!(" ({note})"));
-                        }
-                        results.push(line);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(WorkerMsg::UploadDone(Err(format!("上传中断：{e}"))));
-                        return;
-                    }
-                }
-            }
-            let _ = tx.send(WorkerMsg::UploadDone(Ok((results.join("\r\n"), last_url))));
-        });
-    }
+        let _ = tx.send(WorkerMsg::UploadDone(Ok((results.join("\r\n"), last_url))));
+    });
 }
 
 fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
@@ -1419,8 +1543,10 @@ unsafe extern "system" fn uploader_wndproc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             UP_APP.with(|cell| {
-                if let Some(app) = cell.borrow().as_ref() {
-                    paint_uploader_window(hwnd, hdc, app);
+                if let Ok(g) = cell.try_borrow() {
+                    if let Some(app) = g.as_ref() {
+                        paint_uploader_window(hwnd, hdc, app);
+                    }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
@@ -1439,9 +1565,9 @@ unsafe extern "system" fn uploader_wndproc(
         WM_DRAWITEM => {
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
             let handled = UP_APP.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|app| draw_uploader_item(dis, app))
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|app| draw_uploader_item(dis, app)))
                     .unwrap_or(false)
             });
             if handled {
@@ -1451,34 +1577,30 @@ unsafe extern "system" fn uploader_wndproc(
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as _);
             let ctrl_hwnd = HWND(lparam.0 as _);
-            let (bg, fg, is_inset) = UP_APP.with(|cell| {
-                if let Some(app) = cell.borrow().as_ref() {
-                    if ctrl_hwnd == app.hwnd_status_log || ctrl_hwnd == app.hwnd_upload_status {
-                        return (COL_BG_INSET, COL_TEXT_SECONDARY, true);
-                    }
+            let res = UP_APP.with(|cell| {
+                let g = cell.try_borrow().ok()?;
+                let app = g.as_ref()?;
+                if ctrl_hwnd == app.hwnd_status_log || ctrl_hwnd == app.hwnd_upload_status {
+                    Some((COL_BG_INSET, COL_TEXT_SECONDARY, app.gdi.br_inset.0 as isize))
+                } else {
+                    Some((COL_BG_INPUT, COL_TEXT_PRIMARY, app.gdi.br_input.0 as isize))
                 }
-                (COL_BG_INPUT, COL_TEXT_PRIMARY, false)
             });
-            SetTextColor(hdc, fg);
-            SetBkColor(hdc, bg);
-            let br = UP_APP.with(|cell| {
-                cell.borrow().as_ref().map(|app| {
-                    if is_inset {
-                        app.gdi.br_inset.0 as isize
-                    } else {
-                        app.gdi.br_input.0 as isize
-                    }
-                })
-            });
-            if let Some(b) = br {
-                return LRESULT(b);
+            if let Some((bg, fg, br)) = res {
+                SetTextColor(hdc, fg);
+                SetBkColor(hdc, bg);
+                return LRESULT(br);
             }
         }
         WM_CTLCOLORLISTBOX => {
             let hdc = HDC(wparam.0 as _);
             SetTextColor(hdc, COL_TEXT_PRIMARY);
             SetBkColor(hdc, COL_BG_INPUT);
-            let br = UP_APP.with(|cell| cell.borrow().as_ref().map(|app| app.gdi.br_input.0 as isize));
+            let br = UP_APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|app| app.gdi.br_input.0 as isize))
+            });
             if let Some(b) = br {
                 return LRESULT(b);
             }
@@ -1486,132 +1608,192 @@ unsafe extern "system" fn uploader_wndproc(
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as _);
             let ctrl_hwnd = HWND(lparam.0 as _);
-            let is_log = UP_APP.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .is_some_and(|app| ctrl_hwnd == app.hwnd_status_log || ctrl_hwnd == app.hwnd_upload_status)
+            let res = UP_APP.with(|cell| {
+                let g = cell.try_borrow().ok()?;
+                let app = g.as_ref()?;
+                if ctrl_hwnd == app.hwnd_status_log || ctrl_hwnd == app.hwnd_upload_status {
+                    Some((COL_BG_INSET, app.gdi.br_inset.0 as isize))
+                } else {
+                    Some((COL_BG_CARD, app.gdi.br_card.0 as isize))
+                }
             });
-            SetTextColor(hdc, COL_TEXT_SECONDARY);
-            SetBkColor(hdc, if is_log { COL_BG_INSET } else { COL_BG_CARD });
-            let br = UP_APP.with(|cell| {
-                cell.borrow().as_ref().map(|app| {
-                    if is_log {
-                        app.gdi.br_inset.0 as isize
-                    } else {
-                        app.gdi.br_card.0 as isize
-                    }
-                })
-            });
-            if let Some(b) = br {
-                return LRESULT(b);
+            if let Some((bg, br)) = res {
+                SetTextColor(hdc, COL_TEXT_SECONDARY);
+                SetBkColor(hdc, bg);
+                return LRESULT(br);
             }
         }
         WM_TIMER if wparam.0 == TIMER_UPLOADER_POLL => {
-            UP_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    while let Ok(m) = app.rx.try_recv() {
-                        match m {
-                            WorkerMsg::StatusLog(s) => set_text(app.hwnd_status_log, &s),
-                            WorkerMsg::PackageGenerated { path, summary } => {
-                                if !app.packages.contains(&path) {
-                                    app.packages.push(path);
-                                }
-                                app.refresh_packages_list();
-                                set_text(app.hwnd_status_log, &summary);
-                            }
-                            WorkerMsg::GenerateFinished(res) => {
-                                app.busy_generate = false;
-                                app.update_button_states();
-                                if let Err(e) = res {
-                                    set_text(app.hwnd_status_log, &e);
-                                }
-                            }
-                            WorkerMsg::LoginResult(res) => match res {
-                                Ok(u) => {
-                                    let name = u
-                                        .display_name
-                                        .clone()
-                                        .or_else(|| u.username.clone())
-                                        .unwrap_or_else(|| u.id_key());
-                                    app.account_text = format!("已登录：{name}");
-                                    set_text(app.hwnd_password, "");
-                                    app.repaint();
-                                    app.update_button_states();
-                                    let c = Arc::clone(&app.client);
-                                    let tx = app.tx.clone();
-                                    std::thread::spawn(move || {
-                                        let _ = tx.send(WorkerMsg::TasksLoaded(
-                                            c.tasks().map_err(|e| e.to_string()),
-                                        ));
-                                    });
-                                }
-                                Err(e) => {
-                                    msg_error(app.hwnd_main, "登录失败", &e);
-                                }
-                            },
-                            WorkerMsg::LogoutDone => {
-                                app.account_text = "燕云 LOGS 账号 · 未登录".into();
-                                app.tasks.clear();
-                                app.refresh_tasks_list();
-                                app.repaint();
-                                app.update_button_states();
-                            }
-                            WorkerMsg::TasksLoaded(res) => {
-                                if let Ok(list) = res {
-                                    app.tasks = list;
-                                    app.refresh_tasks_list();
-                                }
-                            }
-                            WorkerMsg::UploadProgress(s) => set_text(app.hwnd_upload_status, &s),
-                            WorkerMsg::UploadDone(res) => {
-                                app.busy_upload = false;
-                                match res {
-                                    Ok((summary, url)) => {
-                                        if url.is_some() {
-                                            app.last_report_url = url;
-                                        }
-                                        set_text(app.hwnd_upload_status, &summary);
-                                        app.packages.retain(|p| p.exists());
-                                        app.refresh_packages_list();
-                                        app.refresh_sessions();
-                                    }
-                                    Err(e) => set_text(app.hwnd_upload_status, &e),
-                                }
-                                app.update_button_states();
-                            }
-                            WorkerMsg::UpdateCheck(res) => match res {
-                                Ok(st) if st.status == "ready" => {
-                                    let v = st.target_version.unwrap_or_default();
-                                    app.update_btn_text = format!("重启更新 v{v}");
-                                    app.update_button_states();
-                                    if msg_confirm(
-                                        app.hwnd_main,
-                                        "发现新版本",
-                                        &format!("新版本 v{v} 已下载并验签完成，是否立即重启生效？"),
-                                    ) {
-                                        if let Ok(exe) = std::env::current_exe() {
-                                            let _ = std::process::Command::new(exe)
-                                                .args([
-                                                    "--wait-pid",
-                                                    &std::process::id().to_string(),
-                                                    "--generate-yylogs",
-                                                ])
-                                                .spawn();
-                                        }
-                                        PostQuitMessage(0);
+            let msgs: Vec<WorkerMsg> = UP_APP.with(|cell| {
+                let Ok(g) = cell.try_borrow() else {
+                    return Vec::new();
+                };
+                let Some(app) = g.as_ref() else {
+                    return Vec::new();
+                };
+                let mut out = Vec::new();
+                while let Ok(m) = app.rx.try_recv() {
+                    out.push(m);
+                }
+                out
+            });
+            let handles = UP_APP.with(|cell| {
+                let g = cell.try_borrow().ok()?;
+                let a = g.as_ref()?;
+                Some((a.hwnd_main, a.hwnd_status_log, a.hwnd_password, a.hwnd_upload_status))
+            });
+            let Some((h_main, h_log, h_pass, h_up_status)) = handles else {
+                return LRESULT(0);
+            };
+            for m in msgs {
+                match m {
+                    WorkerMsg::StatusLog(s) => set_text(h_log, &s),
+                    WorkerMsg::PackageGenerated { path, summary } => {
+                        UP_APP.with(|cell| {
+                            if let Ok(mut g) = cell.try_borrow_mut() {
+                                if let Some(a) = g.as_mut() {
+                                    if !a.packages.contains(&path) {
+                                        a.packages.push(path);
                                     }
                                 }
-                                Ok(_) => msg_info(
-                                    app.hwnd_main,
-                                    "检查更新",
-                                    &format!("当前已是最新版本（v{APP_VERSION}）。"),
-                                ),
-                                Err(e) => msg_warn(app.hwnd_main, "检查更新未完成", &e),
-                            },
+                            }
+                        });
+                        ui_refresh_packages_list();
+                        set_text(h_log, &summary);
+                    }
+                    WorkerMsg::GenerateFinished(res) => {
+                        UP_APP.with(|cell| {
+                            if let Ok(mut g) = cell.try_borrow_mut() {
+                                if let Some(a) = g.as_mut() {
+                                    a.busy_generate = false;
+                                }
+                            }
+                        });
+                        ui_sync_button_states();
+                        if let Err(e) = res {
+                            set_text(h_log, &e);
                         }
                     }
+                    WorkerMsg::LoginResult(res) => match res {
+                        Ok(u) => {
+                            let name = u
+                                .display_name
+                                .clone()
+                                .or_else(|| u.username.clone())
+                                .unwrap_or_else(|| u.id_key());
+                            let spawn_info = UP_APP.with(|cell| {
+                                let mut g = cell.try_borrow_mut().ok()?;
+                                let a = g.as_mut()?;
+                                a.account_text = format!("已登录：{name}");
+                                Some((Arc::clone(&a.client), a.tx.clone()))
+                            });
+                            set_text(h_pass, "");
+                            ui_repaint();
+                            ui_sync_button_states();
+                            if let Some((c, tx)) = spawn_info {
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(WorkerMsg::TasksLoaded(
+                                        c.tasks().map_err(|e| e.to_string()),
+                                    ));
+                                });
+                            }
+                        }
+                        Err(e) => msg_error(h_main, "登录失败", &e),
+                    },
+                    WorkerMsg::LogoutDone => {
+                        UP_APP.with(|cell| {
+                            if let Ok(mut g) = cell.try_borrow_mut() {
+                                if let Some(a) = g.as_mut() {
+                                    a.account_text = "燕云 LOGS 账号 · 未登录".into();
+                                    a.tasks.clear();
+                                }
+                            }
+                        });
+                        ui_refresh_tasks_list();
+                        ui_repaint();
+                        ui_sync_button_states();
+                    }
+                    WorkerMsg::TasksLoaded(res) => {
+                        if let Ok(list) = res {
+                            UP_APP.with(|cell| {
+                                if let Ok(mut g) = cell.try_borrow_mut() {
+                                    if let Some(a) = g.as_mut() {
+                                        a.tasks = list;
+                                    }
+                                }
+                            });
+                            ui_refresh_tasks_list();
+                        }
+                    }
+                    WorkerMsg::UploadProgress(s) => set_text(h_up_status, &s),
+                    WorkerMsg::UploadDone(res) => {
+                        match res {
+                            Ok((summary, url)) => {
+                                UP_APP.with(|cell| {
+                                    if let Ok(mut g) = cell.try_borrow_mut() {
+                                        if let Some(a) = g.as_mut() {
+                                            a.busy_upload = false;
+                                            if url.is_some() {
+                                                a.last_report_url = url;
+                                            }
+                                            a.packages.retain(|p| p.exists());
+                                        }
+                                    }
+                                });
+                                set_text(h_up_status, &summary);
+                                ui_refresh_packages_list();
+                                ui_refresh_sessions();
+                            }
+                            Err(e) => {
+                                UP_APP.with(|cell| {
+                                    if let Ok(mut g) = cell.try_borrow_mut() {
+                                        if let Some(a) = g.as_mut() {
+                                            a.busy_upload = false;
+                                        }
+                                    }
+                                });
+                                set_text(h_up_status, &e);
+                            }
+                        }
+                        ui_sync_button_states();
+                    }
+                    WorkerMsg::UpdateCheck(res) => match res {
+                        Ok(st) if st.status == "ready" => {
+                            let v = st.target_version.unwrap_or_default();
+                            UP_APP.with(|cell| {
+                                if let Ok(mut g) = cell.try_borrow_mut() {
+                                    if let Some(a) = g.as_mut() {
+                                        a.update_btn_text = format!("重启更新 v{v}");
+                                    }
+                                }
+                            });
+                            ui_sync_button_states();
+                            if msg_confirm(
+                                h_main,
+                                "发现新版本",
+                                &format!("新版本 v{v} 已下载并验签完成，是否立即重启生效？"),
+                            ) {
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = std::process::Command::new(exe)
+                                        .args([
+                                            "--wait-pid",
+                                            &std::process::id().to_string(),
+                                            "--generate-yylogs",
+                                        ])
+                                        .spawn();
+                                }
+                                PostQuitMessage(0);
+                            }
+                        }
+                        Ok(_) => msg_info(
+                            h_main,
+                            "检查更新",
+                            &format!("当前已是最新版本（v{APP_VERSION}）。"),
+                        ),
+                        Err(e) => msg_warn(h_main, "检查更新未完成", &e),
+                    },
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_COMMAND => {
@@ -1623,168 +1805,255 @@ unsafe extern "system" fn uploader_wndproc(
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
-            UP_APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if id == ID_SESSIONS_LIST && code == 1 {
-                        app.sync_current_fight_selection();
-                        let sel = SendMessageW(app.hwnd_sessions, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                        if sel >= 0 {
-                            app.load_fights_for_session(sel as usize);
-                        }
-                        return;
+            if id == ID_SESSIONS_LIST && code == 1 {
+                ui_sync_current_fight_selection();
+                let hs = UP_APP.with(|cell| {
+                    cell.try_borrow().ok().and_then(|g| g.as_ref().map(|a| a.hwnd_sessions))
+                });
+                if let Some(hs) = hs {
+                    let sel = SendMessageW(hs, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    if sel >= 0 {
+                        ui_load_fights_for_session(sel as usize);
                     }
-                    match id {
-                        ID_REFRESH_SESSIONS => app.refresh_sessions(),
-                        ID_CHANGE_SOURCE => {
-                            if let Some(dir) = pick_folder(hwnd, "选择采集记录会话根目录") {
-                                app.source_root = dir;
-                                app.refresh_sessions();
+                }
+                return LRESULT(0);
+            }
+            match id {
+                ID_REFRESH_SESSIONS => ui_refresh_sessions(),
+                ID_CHANGE_SOURCE => {
+                    if let Some(dir) = pick_folder(hwnd, "选择采集记录会话根目录") {
+                        UP_APP.with(|cell| {
+                            if let Ok(mut g) = cell.try_borrow_mut() {
+                                if let Some(a) = g.as_mut() {
+                                    a.source_root = dir;
+                                }
+                            }
+                        });
+                        ui_refresh_sessions();
+                    }
+                }
+                ID_SELECT_ALL_FIGHTS | ID_CLEAR_FIGHTS => {
+                    let hf = UP_APP.with(|cell| {
+                        cell.try_borrow().ok().and_then(|g| g.as_ref().map(|a| a.hwnd_fights))
+                    });
+                    if let Some(hf) = hf {
+                        let cnt = SendMessageW(hf, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
+                        let val = if id == ID_SELECT_ALL_FIGHTS { 1 } else { 0 };
+                        for i in 0..cnt {
+                            SendMessageW(hf, LB_SETSEL, WPARAM(val), LPARAM(i));
+                        }
+                        ui_sync_current_fight_selection();
+                    }
+                }
+                ID_CHANGE_DEST => {
+                    if let Some(dir) = pick_folder(hwnd, "选择上传包输出目录") {
+                        UP_APP.with(|cell| {
+                            if let Ok(mut g) = cell.try_borrow_mut() {
+                                if let Some(a) = g.as_mut() {
+                                    a.output_dir = dir;
+                                }
+                            }
+                        });
+                        ui_repaint();
+                    }
+                }
+                ID_OPEN_DEST => {
+                    let out = UP_APP.with(|cell| {
+                        cell.try_borrow().ok().and_then(|g| g.as_ref().map(|a| a.output_dir.clone()))
+                    });
+                    if let Some(dir) = out {
+                        let _ = fs::create_dir_all(&dir);
+                        shell_open_path_or_url(&dir.to_string_lossy());
+                    }
+                }
+                ID_CHK_LOCAL_PREPARSE
+                | ID_CHK_UPLOAD_PREPARSE
+                | ID_CHK_CLEAN_PKG
+                | ID_CHK_CLEAN_SESS => {
+                    UP_APP.with(|cell| {
+                        if let Ok(mut g) = cell.try_borrow_mut() {
+                            if let Some(a) = g.as_mut() {
+                                match id {
+                                    ID_CHK_LOCAL_PREPARSE => {
+                                        a.settings.local_preparse = !a.settings.local_preparse;
+                                    }
+                                    ID_CHK_UPLOAD_PREPARSE => {
+                                        a.settings.upload_preparse = !a.settings.upload_preparse;
+                                    }
+                                    ID_CHK_CLEAN_PKG => {
+                                        a.settings.auto_clean_packages = !a.settings.auto_clean_packages;
+                                        if !a.settings.auto_clean_packages {
+                                            a.settings.auto_clean_sessions = false;
+                                        }
+                                    }
+                                    ID_CHK_CLEAN_SESS => {
+                                        if a.settings.auto_clean_packages {
+                                            a.settings.auto_clean_sessions = !a.settings.auto_clean_sessions;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                let _ = a.settings.save(&a.user_data_dir);
                             }
                         }
-                        ID_SELECT_ALL_FIGHTS => {
-                            let cnt = SendMessageW(app.hwnd_fights, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
-                            for i in 0..cnt {
-                                SendMessageW(app.hwnd_fights, LB_SETSEL, WPARAM(1), LPARAM(i));
-                            }
-                            app.sync_current_fight_selection();
-                        }
-                        ID_CLEAR_FIGHTS => {
-                            let cnt = SendMessageW(app.hwnd_fights, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0;
-                            for i in 0..cnt {
-                                SendMessageW(app.hwnd_fights, LB_SETSEL, WPARAM(0), LPARAM(i));
-                            }
-                            app.sync_current_fight_selection();
-                        }
-                        ID_CHANGE_DEST => {
-                            if let Some(dir) = pick_folder(hwnd, "选择上传包输出目录") {
-                                app.output_dir = dir;
-                                app.repaint();
-                            }
-                        }
-                        ID_OPEN_DEST => {
-                            let _ = fs::create_dir_all(&app.output_dir);
-                            shell_open_path_or_url(&app.output_dir.to_string_lossy());
-                        }
-                        ID_CHK_LOCAL_PREPARSE => {
-                            app.settings.local_preparse = !app.settings.local_preparse;
-                            let _ = app.settings.save(&app.user_data_dir);
-                            app.update_button_states();
-                        }
-                        ID_CHK_UPLOAD_PREPARSE => {
-                            app.settings.upload_preparse = !app.settings.upload_preparse;
-                            let _ = app.settings.save(&app.user_data_dir);
-                            app.update_button_states();
-                        }
-                        ID_CHK_CLEAN_PKG => {
-                            app.settings.auto_clean_packages = !app.settings.auto_clean_packages;
-                            if !app.settings.auto_clean_packages {
-                                app.settings.auto_clean_sessions = false;
-                            }
-                            let _ = app.settings.save(&app.user_data_dir);
-                            app.update_button_states();
-                        }
-                        ID_CHK_CLEAN_SESS => {
-                            if app.settings.auto_clean_packages {
-                                app.settings.auto_clean_sessions = !app.settings.auto_clean_sessions;
-                                let _ = app.settings.save(&app.user_data_dir);
-                                app.update_button_states();
-                            }
-                        }
-                        ID_GENERATE => app.start_generate(),
-                        ID_LOGIN => {
-                            let user = get_text(app.hwnd_username).trim().to_string();
-                            let pass = get_text(app.hwnd_password);
-                            if user.is_empty() || pass.is_empty() {
-                                msg_warn(hwnd, "登录账号", "请输入用户名与密码。");
-                                return;
-                            }
-                            let c = Arc::clone(&app.client);
-                            let tx = app.tx.clone();
+                    });
+                    ui_sync_button_states();
+                }
+                ID_GENERATE => ui_start_generate(),
+                ID_LOGIN => {
+                    let info = UP_APP.with(|cell| {
+                        let g = cell.try_borrow().ok()?;
+                        let a = g.as_ref()?;
+                        Some((a.hwnd_username, a.hwnd_password, Arc::clone(&a.client), a.tx.clone()))
+                    });
+                    if let Some((hu, hp, c, tx)) = info {
+                        let user = get_text(hu).trim().to_string();
+                        let pass = get_text(hp);
+                        if user.is_empty() || pass.is_empty() {
+                            msg_warn(hwnd, "登录账号", "请输入用户名与密码。");
+                        } else {
                             std::thread::spawn(move || {
                                 let res = c.login(&user, &pass).map_err(|e| e.to_string());
                                 let _ = tx.send(WorkerMsg::LoginResult(res));
                             });
                         }
-                        ID_LOGOUT => {
-                            let c = Arc::clone(&app.client);
-                            let tx = app.tx.clone();
-                            std::thread::spawn(move || {
-                                let _ = c.logout();
-                                let _ = tx.send(WorkerMsg::LogoutDone);
-                            });
-                        }
-                        ID_SELECT_PACKAGES => {
-                            for p in pick_yylogs_files(hwnd, "选择已有 .yylogs 上传包") {
-                                if !app.packages.contains(&p) {
-                                    app.packages.push(p);
-                                }
-                            }
-                            app.refresh_packages_list();
-                        }
-                        ID_REMOVE_PACKAGE => {
-                            let mut keep = Vec::new();
-                            for (i, p) in app.packages.iter().enumerate() {
-                                let sel = SendMessageW(app.hwnd_packages, LB_GETSEL, WPARAM(i), LPARAM(0)).0;
-                                if sel <= 0 {
-                                    keep.push(p.clone());
-                                }
-                            }
-                            app.packages = keep;
-                            app.refresh_packages_list();
-                        }
-                        ID_UPLOAD => app.start_upload(),
-                        ID_STOP_UPLOAD => {
-                            app.client.stop();
-                            set_text(app.hwnd_upload_status, "正在停止上传并清理暂存…");
-                        }
-                        ID_REFRESH_TASKS => {
-                            let c = Arc::clone(&app.client);
-                            let tx = app.tx.clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(WorkerMsg::TasksLoaded(
-                                    c.tasks().map_err(|e| e.to_string()),
-                                ));
-                            });
-                        }
-                        ID_CANCEL_TASK => {
-                            let sel = SendMessageW(app.hwnd_tasks, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                            if sel >= 0 && (sel as usize) < app.tasks.len() {
-                                let tid = app.tasks[sel as usize].id.clone();
-                                let c = Arc::clone(&app.client);
-                                let tx = app.tx.clone();
-                                std::thread::spawn(move || {
-                                    if c.cancel_task(&tid).is_ok() {
-                                        let _ = tx.send(WorkerMsg::TasksLoaded(
-                                            c.tasks().map_err(|e| e.to_string()),
-                                        ));
-                                    }
-                                });
-                            }
-                        }
-                        ID_OPEN_REPORT => {
-                            if let Some(ref url) = app.last_report_url {
-                                shell_open_path_or_url(url);
-                            }
-                        }
-                        ID_CHECK_UPDATE => {
-                            let product_dir = app
-                                .resources_root
-                                .parent()
-                                .unwrap_or(&app.resources_root)
-                                .to_path_buf();
-                            let ctx = InstallContext::resolve(product_dir, app.data_root.clone());
-                            let chan = app.bundle.update_channel.clone();
-                            let tx = app.tx.clone();
-                            std::thread::spawn(move || {
-                                let res = check_and_stage_update(&ctx, APP_VERSION, &chan)
-                                    .map_err(|e| e.to_string());
-                                let _ = tx.send(WorkerMsg::UpdateCheck(res));
-                            });
-                        }
-                        _ => {}
                     }
                 }
-            });
+                ID_LOGOUT => {
+                    let info = UP_APP.with(|cell| {
+                        let g = cell.try_borrow().ok()?;
+                        let a = g.as_ref()?;
+                        Some((Arc::clone(&a.client), a.tx.clone()))
+                    });
+                    if let Some((c, tx)) = info {
+                        std::thread::spawn(move || {
+                            let _ = c.logout();
+                            let _ = tx.send(WorkerMsg::LogoutDone);
+                        });
+                    }
+                }
+                ID_SELECT_PACKAGES => {
+                    let picked = pick_yylogs_files(hwnd, "选择已有 .yylogs 上传包");
+                    if !picked.is_empty() {
+                        UP_APP.with(|cell| {
+                            if let Ok(mut g) = cell.try_borrow_mut() {
+                                if let Some(a) = g.as_mut() {
+                                    for p in picked {
+                                        if !a.packages.contains(&p) {
+                                            a.packages.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        ui_refresh_packages_list();
+                    }
+                }
+                ID_REMOVE_PACKAGE => {
+                    let snap = UP_APP.with(|cell| {
+                        let g = cell.try_borrow().ok()?;
+                        let a = g.as_ref()?;
+                        Some((a.hwnd_packages, a.packages.clone()))
+                    });
+                    if let Some((hp, pkgs)) = snap {
+                        let mut keep = Vec::new();
+                        for (i, p) in pkgs.into_iter().enumerate() {
+                            let sel = SendMessageW(hp, LB_GETSEL, WPARAM(i), LPARAM(0)).0;
+                            if sel <= 0 {
+                                keep.push(p);
+                            }
+                        }
+                        UP_APP.with(|cell| {
+                            if let Ok(mut g) = cell.try_borrow_mut() {
+                                if let Some(a) = g.as_mut() {
+                                    a.packages = keep;
+                                }
+                            }
+                        });
+                        ui_refresh_packages_list();
+                    }
+                }
+                ID_UPLOAD => ui_start_upload(),
+                ID_STOP_UPLOAD => {
+                    let info = UP_APP.with(|cell| {
+                        let g = cell.try_borrow().ok()?;
+                        let a = g.as_ref()?;
+                        Some((Arc::clone(&a.client), a.hwnd_upload_status))
+                    });
+                    if let Some((c, hs)) = info {
+                        c.stop();
+                        set_text(hs, "正在停止上传并清理暂存…");
+                    }
+                }
+                ID_REFRESH_TASKS => {
+                    let info = UP_APP.with(|cell| {
+                        let g = cell.try_borrow().ok()?;
+                        let a = g.as_ref()?;
+                        Some((Arc::clone(&a.client), a.tx.clone()))
+                    });
+                    if let Some((c, tx)) = info {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(WorkerMsg::TasksLoaded(
+                                c.tasks().map_err(|e| e.to_string()),
+                            ));
+                        });
+                    }
+                }
+                ID_CANCEL_TASK => {
+                    let info = UP_APP.with(|cell| {
+                        let g = cell.try_borrow().ok()?;
+                        let a = g.as_ref()?;
+                        Some((a.hwnd_tasks, a.tasks.clone(), Arc::clone(&a.client), a.tx.clone()))
+                    });
+                    if let Some((ht, tasks, c, tx)) = info {
+                        let sel = SendMessageW(ht, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        if sel >= 0 && (sel as usize) < tasks.len() {
+                            let tid = tasks[sel as usize].id.clone();
+                            std::thread::spawn(move || {
+                                if c.cancel_task(&tid).is_ok() {
+                                    let _ = tx.send(WorkerMsg::TasksLoaded(
+                                        c.tasks().map_err(|e| e.to_string()),
+                                    ));
+                                }
+                            });
+                        }
+                    }
+                }
+                ID_OPEN_REPORT => {
+                    let url = UP_APP.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|a| a.last_report_url.clone()))
+                    });
+                    if let Some(u) = url {
+                        shell_open_path_or_url(&u);
+                    }
+                }
+                ID_CHECK_UPDATE => {
+                    let info = UP_APP.with(|cell| {
+                        let g = cell.try_borrow().ok()?;
+                        let a = g.as_ref()?;
+                        let product_dir = a
+                            .resources_root
+                            .parent()
+                            .unwrap_or(&a.resources_root)
+                            .to_path_buf();
+                        Some((
+                            InstallContext::resolve(product_dir, a.data_root.clone()),
+                            a.bundle.update_channel.clone(),
+                            a.tx.clone(),
+                        ))
+                    });
+                    if let Some((ctx, chan, tx)) = info {
+                        std::thread::spawn(move || {
+                            let res = check_and_stage_update(&ctx, APP_VERSION, &chan)
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(WorkerMsg::UpdateCheck(res));
+                        });
+                    }
+                }
+                _ => {}
+            }
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -2133,12 +2402,8 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
         client,
     )?;
 
-    UP_APP.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.refresh_sessions();
-            st.update_button_states();
-        }
-    });
+    ui_refresh_sessions();
+    ui_sync_button_states();
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -2191,88 +2456,91 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
         client,
     )?;
 
-    UP_APP.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.sessions = vec![
-                ScannedSession {
-                    id: "2026-12-28T19-30-00-000Z-8120".into(),
-                    date: "2026-12-28".into(),
-                    time: "19:30:00".into(),
-                    session_dir: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120"),
-                    capture: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120\capture"),
-                    original_capture: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120\capture"),
-                    statistics_only: false,
-                    needs_recovery: false,
-                    raw_bytes: 18_400_000,
-                    battle_count: Some(3),
-                    interrupted: true,
-                    requires_schema_repair: false,
+    let sid = "2026-12-28T19-30-00-000Z-8120".to_string();
+    let hs = UP_APP.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let st = g.as_mut().unwrap();
+        st.sessions = vec![
+            ScannedSession {
+                id: sid.clone(),
+                date: "2026-12-28".into(),
+                time: "19:30:00".into(),
+                session_dir: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120"),
+                capture: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120\capture"),
+                original_capture: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120\capture"),
+                statistics_only: false,
+                needs_recovery: false,
+                raw_bytes: 18_400_000,
+                battle_count: Some(3),
+                interrupted: true,
+                requires_schema_repair: false,
+            },
+            ScannedSession {
+                id: "2026-12-28T15-10-12-400Z-5510".into(),
+                date: "2026-12-28".into(),
+                time: "15:10:12".into(),
+                session_dir: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510"),
+                capture: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510\capture"),
+                original_capture: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510\capture"),
+                statistics_only: false,
+                needs_recovery: false,
+                raw_bytes: 42_600_000,
+                battle_count: Some(5),
+                interrupted: false,
+                requires_schema_repair: false,
+            },
+        ];
+        st.current_session_idx = Some(0);
+        st.session_battles.insert(
+            sid.clone(),
+            vec![
+                BattleSummary {
+                    index: 1,
+                    id: "b1".into(),
+                    path: "battles/001.json".into(),
+                    name: "愁铃客（挑战模式）".into(),
+                    difficulty_mode: "challenge".into(),
+                    result: "kill".into(),
+                    start_observed_at: Some("2026-12-28T19:31:00Z".into()),
+                    duration_sec: 194.0,
+                    player_count: 10,
+                    total_damage: 34_820_500.0,
+                    status: "completed".into(),
                 },
-                ScannedSession {
-                    id: "2026-12-28T15-10-12-400Z-5510".into(),
-                    date: "2026-12-28".into(),
-                    time: "15:10:12".into(),
-                    session_dir: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510"),
-                    capture: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510\capture"),
-                    original_capture: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510\capture"),
-                    statistics_only: false,
-                    needs_recovery: false,
-                    raw_bytes: 42_600_000,
-                    battle_count: Some(5),
-                    interrupted: false,
-                    requires_schema_repair: false,
+                BattleSummary {
+                    index: 2,
+                    id: "b2".into(),
+                    path: "battles/002.json".into(),
+                    name: "虚妄身（竞速挑战）".into(),
+                    difficulty_mode: "challenge".into(),
+                    result: "wipe".into(),
+                    start_observed_at: Some("2026-12-28T19:36:00Z".into()),
+                    duration_sec: 88.0,
+                    player_count: 10,
+                    total_damage: 14_210_900.0,
+                    status: "completed".into(),
                 },
-            ];
-            let sid = st.sessions[0].id.clone();
-            st.current_session_idx = Some(0);
-            st.session_battles.insert(
-                sid.clone(),
-                vec![
-                    BattleSummary {
-                        index: 1,
-                        id: "b1".into(),
-                        path: "battles/001.json".into(),
-                        name: "愁铃客（挑战模式）".into(),
-                        difficulty_mode: "challenge".into(),
-                        result: "kill".into(),
-                        start_observed_at: Some("2026-12-28T19:31:00Z".into()),
-                        duration_sec: 194.0,
-                        player_count: 10,
-                        total_damage: 34_820_500.0,
-                        status: "completed".into(),
-                    },
-                    BattleSummary {
-                        index: 2,
-                        id: "b2".into(),
-                        path: "battles/002.json".into(),
-                        name: "虚妄身（竞速挑战）".into(),
-                        difficulty_mode: "challenge".into(),
-                        result: "wipe".into(),
-                        start_observed_at: Some("2026-12-28T19:36:00Z".into()),
-                        duration_sec: 88.0,
-                        player_count: 10,
-                        total_damage: 14_210_900.0,
-                        status: "completed".into(),
-                    },
-                ],
-            );
-            st.selected_fight_paths.insert(
-                sid.clone(),
-                ["battles/001.json".to_string()].into_iter().collect(),
-            );
-            unsafe {
-                for s in &st.sessions {
-                    let w = to_wide(&s.id);
-                    SendMessageW(st.hwnd_sessions, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
-                }
-                SendMessageW(st.hwnd_sessions, windows::Win32::UI::WindowsAndMessaging::LB_SETCURSEL, WPARAM(0), LPARAM(0));
-            }
-            st.redraw_fights_list(&sid);
-            st.packages.push(PathBuf::from(r"D:\yylogs123\exports\2026-12-28T19-30-00.parsed.yylogs"));
-            st.refresh_packages_list();
-            st.update_button_states();
-        }
+            ],
+        );
+        st.selected_fight_paths.insert(
+            sid.clone(),
+            ["battles/001.json".to_string()].into_iter().collect(),
+        );
+        st.packages.push(PathBuf::from(r"D:\yylogs123\exports\2026-12-28T19-30-00.parsed.yylogs"));
+        st.hwnd_sessions
     });
+    ui_sync_sessions_listbox();
+    unsafe {
+        SendMessageW(
+            hs,
+            windows::Win32::UI::WindowsAndMessaging::LB_SETCURSEL,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+    ui_redraw_fights_list(&sid);
+    ui_refresh_packages_list();
+    ui_sync_button_states();
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

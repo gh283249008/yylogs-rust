@@ -180,29 +180,8 @@ impl Drop for DarkGdiResources {
     }
 }
 
-/// Enable process-wide dark mode support for native menus/combos on Windows 10 1903+ / Windows 11.
-pub fn enable_app_dark_mode() {
-    unsafe {
-        let dll = to_wide("uxtheme.dll");
-        let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
-            return;
-        };
-        // SetPreferredAppMode (ordinal 135): AllowDark = 1, ForceDark = 2
-        if let Some(p) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
-            let f: extern "system" fn(i32) -> i32 = std::mem::transmute(p);
-            f(2);
-        }
-        // FlushMenuThemes (ordinal 136)
-        if let Some(p) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
-            let f: extern "system" fn() = std::mem::transmute(p);
-            f();
-        }
-    }
-}
-
 /// Applies Windows 10/11 dark titlebar, seamless dark caption fill, rounded corners, and embedded logo icon.
 pub fn apply_dark_window_chrome(hwnd: HWND, caption_color: COLORREF) {
-    enable_app_dark_mode();
     unsafe {
         if let Ok(hinst) = GetModuleHandleW(None) {
             if let Ok(hicon) = LoadIconW(
@@ -661,6 +640,9 @@ pub fn capture_hwnd_to_png(hwnd: HWND, out_path: &Path) -> Result<()> {
             let _ = windows::Win32::Graphics::Gdi::ReleaseDC(hwnd, win_dc);
         }
 
+        // Deselect bitmap before GetDIBits per Win32 contract
+        SelectObject(mem_dc, old_bmp);
+
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -683,7 +665,6 @@ pub fn capture_hwnd_to_png(hwnd: HWND, out_path: &Path) -> Result<()> {
             &mut bi,
             DIB_RGB_COLORS,
         );
-        SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(mem_dc);
         let _ = windows::Win32::Graphics::Gdi::ReleaseDC(HWND::default(), screen_dc);

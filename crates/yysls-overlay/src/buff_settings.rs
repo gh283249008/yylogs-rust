@@ -150,83 +150,107 @@ fn resolve_entry<'a>(
         .find(|e| e.key == key || e.ids.iter().any(|id| id == key))
 }
 
-fn refresh_choices_list(st: &DialogState) {
-    unsafe {
-        SendMessageW(st.hwnd_choices, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-        for item in &st.draft {
-            let label = resolve_entry(&st.catalog, &item.key)
-                .map(|e| e.name.as_str())
-                .unwrap_or(&item.key);
-            let w = to_wide(label);
-            SendMessageW(
-                st.hwnd_choices,
-                LB_ADDSTRING,
-                WPARAM(0),
-                LPARAM(w.as_ptr() as isize),
-            );
-        }
-    }
-}
-
-fn refresh_suggestions(st: &mut DialogState) {
-    let q = get_edit_text(st.hwnd_search).trim().to_string();
-    st.suggestions.clear();
-    unsafe {
-        SendMessageW(st.hwnd_suggest, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-    }
-
+fn compute_suggestions(catalog: &[BuffCatalogEntry], query: &str) -> Vec<usize> {
+    let q = query.trim();
+    let mut out = Vec::new();
     if q.is_empty() {
-        // Show curated popular buffs first, then remaining grouped entries so list is immediately helpful
         for &pop in POPULAR_NAMES {
-            if let Some(idx) = st.catalog.iter().position(|e| e.name == pop) {
-                if !st.suggestions.contains(&idx) {
-                    st.suggestions.push(idx);
+            if let Some(idx) = catalog.iter().position(|e| e.name == pop) {
+                if !out.contains(&idx) {
+                    out.push(idx);
                 }
             }
         }
-        for (idx, _) in st.catalog.iter().enumerate() {
-            if st.suggestions.len() >= 40 {
+        for (idx, _) in catalog.iter().enumerate() {
+            if out.len() >= 40 {
                 break;
             }
-            if !st.suggestions.contains(&idx) {
-                st.suggestions.push(idx);
+            if !out.contains(&idx) {
+                out.push(idx);
             }
         }
     } else {
         let numeric = q.bytes().all(|b| b.is_ascii_digit());
-        // Exact matches first, then substring matches
-        for (idx, entry) in st.catalog.iter().enumerate() {
-            if entry.name == q || (numeric && entry.ids.iter().any(|id| id == &q)) {
-                st.suggestions.push(idx);
+        for (idx, entry) in catalog.iter().enumerate() {
+            if entry.name == q || (numeric && entry.ids.iter().any(|id| id == q)) {
+                out.push(idx);
             }
         }
-        for (idx, entry) in st.catalog.iter().enumerate() {
-            if st.suggestions.len() >= 40 {
+        for (idx, entry) in catalog.iter().enumerate() {
+            if out.len() >= 40 {
                 break;
             }
-            if st.suggestions.contains(&idx) {
+            if out.contains(&idx) {
                 continue;
             }
-            let matches = entry.name.contains(&q)
-                || (numeric && entry.ids.iter().any(|id| id.starts_with(&q)));
-            if matches {
-                st.suggestions.push(idx);
+            if entry.name.contains(q)
+                || (numeric && entry.ids.iter().any(|id| id.starts_with(q)))
+            {
+                out.push(idx);
             }
         }
     }
+    out
+}
 
-    unsafe {
-        for &idx in &st.suggestions {
-            let w = to_wide(&st.catalog[idx].name);
-            SendMessageW(
-                st.hwnd_suggest,
-                LB_ADDSTRING,
-                WPARAM(0),
-                LPARAM(w.as_ptr() as isize),
-            );
+fn sync_choices_listbox() {
+    let items: Option<(HWND, Vec<String>)> = ACTIVE_STATE.with(|cell| {
+        let g = cell.try_borrow().ok()?;
+        let st = g.as_ref()?;
+        let labels = st
+            .draft
+            .iter()
+            .map(|item| {
+                resolve_entry(&st.catalog, &item.key)
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| item.key.clone())
+            })
+            .collect();
+        Some((st.hwnd_choices, labels))
+    });
+    if let Some((hwnd_choices, labels)) = items {
+        unsafe {
+            SendMessageW(hwnd_choices, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for label in labels {
+                let w = to_wide(&label);
+                SendMessageW(hwnd_choices, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+            }
         }
-        if !st.suggestions.is_empty() {
-            SendMessageW(st.hwnd_suggest, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn sync_suggestions_listbox() {
+    let hwnd_search = ACTIVE_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.hwnd_search))
+    });
+    let Some(hwnd_search) = hwnd_search else {
+        return;
+    };
+    let q = get_edit_text(hwnd_search);
+    let list_info: Option<(HWND, Vec<String>)> = ACTIVE_STATE.with(|cell| {
+        let mut g = cell.try_borrow_mut().ok()?;
+        let st = g.as_mut()?;
+        st.suggestions = compute_suggestions(&st.catalog, &q);
+        let labels = st
+            .suggestions
+            .iter()
+            .map(|&idx| st.catalog[idx].name.clone())
+            .collect();
+        Some((st.hwnd_suggest, labels))
+    });
+    if let Some((hwnd_suggest, labels)) = list_info {
+        unsafe {
+            SendMessageW(hwnd_suggest, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            let has_any = !labels.is_empty();
+            for label in labels {
+                let w = to_wide(&label);
+                SendMessageW(hwnd_suggest, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+            }
+            if has_any {
+                SendMessageW(hwnd_suggest, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
@@ -639,8 +663,10 @@ unsafe extern "system" fn settings_wndproc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             ACTIVE_STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    paint_settings_window(hwnd, hdc, st);
+                if let Ok(g) = cell.try_borrow() {
+                    if let Some(st) = g.as_ref() {
+                        paint_settings_window(hwnd, hdc, st);
+                    }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
@@ -656,9 +682,9 @@ unsafe extern "system" fn settings_wndproc(
         WM_DRAWITEM => {
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
             let handled = ACTIVE_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|st| draw_settings_item(dis, st))
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| draw_settings_item(dis, st)))
                     .unwrap_or(false)
             });
             if handled {
@@ -670,9 +696,9 @@ unsafe extern "system" fn settings_wndproc(
             SetTextColor(hdc, COL_TEXT_PRIMARY);
             SetBkColor(hdc, COL_BG_INPUT);
             let br = ACTIVE_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|st| st.gdi.br_input.0 as isize)
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.gdi.br_input.0 as isize))
                     .unwrap_or(0)
             });
             if br != 0 {
@@ -684,9 +710,9 @@ unsafe extern "system" fn settings_wndproc(
             SetTextColor(hdc, COL_TEXT_PRIMARY);
             SetBkColor(hdc, COL_BG_INPUT);
             let br = ACTIVE_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|st| st.gdi.br_input.0 as isize)
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.gdi.br_input.0 as isize))
                     .unwrap_or(0)
             });
             if br != 0 {
@@ -698,9 +724,9 @@ unsafe extern "system" fn settings_wndproc(
             SetTextColor(hdc, COL_TEXT_SECONDARY);
             SetBkColor(hdc, COL_BG_CARD);
             let br = ACTIVE_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|st| st.gdi.br_card.0 as isize)
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.gdi.br_card.0 as isize))
                     .unwrap_or(0)
             });
             if br != 0 {
@@ -715,58 +741,74 @@ unsafe extern "system" fn settings_wndproc(
                 return LRESULT(0);
             }
             if id == ID_SEARCH && code == EN_CHANGE {
-                ACTIVE_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        refresh_suggestions(st);
-                    }
-                });
+                sync_suggestions_listbox();
                 return LRESULT(0);
             }
             if id == ID_SUGGEST && code == 2 {
-                // Double-click suggestion to add immediately
-                ACTIVE_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let idx = SendMessageW(st.hwnd_suggest, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                // Double-click suggestion to add immediately (never hold borrow_mut across SendMessageW!)
+                let hwnd_suggest = ACTIVE_STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.hwnd_suggest))
+                });
+                if let Some(hs) = hwnd_suggest {
+                    let idx = SendMessageW(hs, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    let added = ACTIVE_STATE.with(|cell| {
+                        let Ok(mut g) = cell.try_borrow_mut() else {
+                            return false;
+                        };
+                        let Some(st) = g.as_mut() else {
+                            return false;
+                        };
                         if idx >= 0 && (idx as usize) < st.suggestions.len() {
                             let key = st.catalog[st.suggestions[idx as usize]].key.clone();
                             let target = st.scope_target.to_string();
                             if !st.draft.iter().any(|x| x.key == key && x.target == target) {
                                 st.draft.push(MonitorSelectionItem { key, target });
-                                refresh_choices_list(st);
-                                let _ = InvalidateRect(hwnd, None, false);
+                                return true;
                             }
                         }
+                        false
+                    });
+                    if added {
+                        sync_choices_listbox();
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
-                });
+                }
                 return LRESULT(0);
             }
             match id {
-                ID_SCOPE_SELF => {
-                    ACTIVE_STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            st.scope_target = "self";
-                            let _ = InvalidateRect(st.hwnd_scope_self, None, false);
-                            let _ = InvalidateRect(st.hwnd_scope_boss, None, false);
-                        }
+                ID_SCOPE_SELF | ID_SCOPE_BOSS => {
+                    let next_scope = if id == ID_SCOPE_BOSS { "boss" } else { "self" };
+                    let btns = ACTIVE_STATE.with(|cell| {
+                        let mut g = cell.try_borrow_mut().ok()?;
+                        let st = g.as_mut()?;
+                        st.scope_target = next_scope;
+                        Some((st.hwnd_scope_self, st.hwnd_scope_boss))
                     });
-                    return LRESULT(0);
-                }
-                ID_SCOPE_BOSS => {
-                    ACTIVE_STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            st.scope_target = "boss";
-                            let _ = InvalidateRect(st.hwnd_scope_self, None, false);
-                            let _ = InvalidateRect(st.hwnd_scope_boss, None, false);
-                        }
-                    });
+                    if let Some((b1, b2)) = btns {
+                        let _ = InvalidateRect(b1, None, false);
+                        let _ = InvalidateRect(b2, None, false);
+                    }
                     return LRESULT(0);
                 }
                 ID_ADD => {
-                    let mut warn_msg = None;
-                    ACTIVE_STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            let q = get_edit_text(st.hwnd_search).trim().to_string();
-                            let sidx = SendMessageW(st.hwnd_suggest, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    let handles = ACTIVE_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| (s.hwnd_search, s.hwnd_suggest)))
+                    });
+                    if let Some((h_search, h_suggest)) = handles {
+                        let q = get_edit_text(h_search).trim().to_string();
+                        let sidx = SendMessageW(h_suggest, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        let mut warn_msg = None;
+                        let added = ACTIVE_STATE.with(|cell| {
+                            let Ok(mut g) = cell.try_borrow_mut() else {
+                                return false;
+                            };
+                            let Some(st) = g.as_mut() else {
+                                return false;
+                            };
                             let raw_key = if sidx >= 0 && (sidx as usize) < st.suggestions.len() {
                                 Some(st.catalog[st.suggestions[sidx as usize]].key.clone())
                             } else if !q.is_empty() && q.bytes().all(|b| b.is_ascii_digit()) {
@@ -785,28 +827,41 @@ unsafe extern "system" fn settings_wndproc(
                                 let target = st.scope_target.to_string();
                                 if st.draft.iter().any(|x| x.key == key && x.target == target) {
                                     warn_msg = Some("该状态已在监控列表中");
+                                    false
                                 } else {
                                     st.draft.push(MonitorSelectionItem { key, target });
-                                    refresh_choices_list(st);
-                                    let empty = to_wide("");
-                                    let _ = SetWindowTextW(st.hwnd_search, PCWSTR(empty.as_ptr()));
-                                    refresh_suggestions(st);
-                                    let _ = InvalidateRect(hwnd, None, false);
+                                    true
                                 }
                             } else {
                                 warn_msg = Some("请在匹配列表中选择一项，或输入纯数字状态 ID。");
+                                false
                             }
+                        });
+                        if added {
+                            sync_choices_listbox();
+                            let empty = to_wide("");
+                            let _ = SetWindowTextW(h_search, PCWSTR(empty.as_ptr()));
+                            sync_suggestions_listbox();
+                            let _ = InvalidateRect(hwnd, None, false);
+                        } else if let Some(m) = warn_msg {
+                            msg_warn(hwnd, "Buff 设置", m);
                         }
-                    });
-                    if let Some(m) = warn_msg {
-                        msg_warn(hwnd, "Buff 设置", m);
                     }
                     return LRESULT(0);
                 }
                 ID_TOGGLE_SCOPE => {
-                    ACTIVE_STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            let idx = SendMessageW(st.hwnd_choices, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    let hc = ACTIVE_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.hwnd_choices))
+                    });
+                    if let Some(hc) = hc {
+                        let idx = SendMessageW(hc, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        let toggled = ACTIVE_STATE.with(|cell| {
+                            let Ok(mut g) = cell.try_borrow_mut() else {
+                                return None;
+                            };
+                            let st = g.as_mut()?;
                             if idx >= 0 && (idx as usize) < st.draft.len() {
                                 let i = idx as usize;
                                 let next_target = if st.draft[i].target == "boss" {
@@ -817,54 +872,86 @@ unsafe extern "system" fn settings_wndproc(
                                 let key = st.draft[i].key.clone();
                                 if !st.draft.iter().any(|x| x.key == key && x.target == next_target) {
                                     st.draft[i].target = next_target.to_string();
-                                    refresh_choices_list(st);
-                                    SendMessageW(st.hwnd_choices, LB_SETCURSEL, WPARAM(i), LPARAM(0));
+                                    return Some(i);
                                 }
                             }
+                            None
+                        });
+                        if let Some(i) = toggled {
+                            sync_choices_listbox();
+                            SendMessageW(hc, LB_SETCURSEL, WPARAM(i), LPARAM(0));
                         }
-                    });
+                    }
                     return LRESULT(0);
                 }
                 ID_REMOVE => {
-                    ACTIVE_STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            let idx = SendMessageW(st.hwnd_choices, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    let hc = ACTIVE_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.hwnd_choices))
+                    });
+                    if let Some(hc) = hc {
+                        let idx = SendMessageW(hc, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        let next_sel = ACTIVE_STATE.with(|cell| {
+                            let Ok(mut g) = cell.try_borrow_mut() else {
+                                return None;
+                            };
+                            let st = g.as_mut()?;
                             if idx >= 0 && (idx as usize) < st.draft.len() {
                                 let i = idx as usize;
                                 st.draft.remove(i);
-                                refresh_choices_list(st);
-                                if !st.draft.is_empty() {
-                                    let next = i.min(st.draft.len() - 1);
-                                    SendMessageW(st.hwnd_choices, LB_SETCURSEL, WPARAM(next), LPARAM(0));
-                                }
-                                let _ = InvalidateRect(hwnd, None, false);
+                                return Some(if st.draft.is_empty() {
+                                    None
+                                } else {
+                                    Some(i.min(st.draft.len() - 1))
+                                });
                             }
+                            None
+                        });
+                        if let Some(sel) = next_sel {
+                            sync_choices_listbox();
+                            if let Some(i) = sel {
+                                SendMessageW(hc, LB_SETCURSEL, WPARAM(i), LPARAM(0));
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
                         }
-                    });
+                    }
                     return LRESULT(0);
                 }
                 ID_FOLDER => {
                     if let Some(dir) = pick_folder(hwnd, "选择今后保存采集记录的目录") {
-                        ACTIVE_STATE.with(|cell| {
-                            if let Some(st) = cell.borrow_mut().as_mut() {
-                                st.folder_display = dir.display().to_string();
-                                st.new_folder = Some(dir);
-                                let _ = InvalidateRect(st.hwnd_folder_btn, None, false);
-                            }
+                        let btn = ACTIVE_STATE.with(|cell| {
+                            let mut g = cell.try_borrow_mut().ok()?;
+                            let st = g.as_mut()?;
+                            st.folder_display = dir.display().to_string();
+                            st.new_folder = Some(dir);
+                            Some(st.hwnd_folder_btn)
                         });
+                        if let Some(b) = btn {
+                            let _ = InvalidateRect(b, None, false);
+                        }
                     }
                     return LRESULT(0);
                 }
                 ID_SAVE => {
+                    let hs = ACTIVE_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.hwnd_subject))
+                    });
+                    let sidx = hs
+                        .map(|h| SendMessageW(h, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0)
+                        .unwrap_or(0);
                     ACTIVE_STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            let sidx = SendMessageW(st.hwnd_subject, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                            st.chosen_subject = if sidx > 0 && (sidx as usize) <= st.subjects.len() {
-                                Some(st.subjects[(sidx - 1) as usize].0.clone())
-                            } else {
-                                None
-                            };
-                            st.saved = true;
+                        if let Ok(mut g) = cell.try_borrow_mut() {
+                            if let Some(st) = g.as_mut() {
+                                st.chosen_subject = if sidx > 0 && (sidx as usize) <= st.subjects.len() {
+                                    Some(st.subjects[(sidx - 1) as usize].0.clone())
+                                } else {
+                                    None
+                                };
+                                st.saved = true;
+                            }
                         }
                     });
                     let _ = DestroyWindow(hwnd);
@@ -1112,7 +1199,8 @@ fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HW
         );
 
         let normalized_draft = normalize_selection_with_catalog(&input.selection, &input.catalog);
-        let mut st = DialogState {
+        let has_choices = !normalized_draft.is_empty();
+        let st = DialogState {
             catalog: input.catalog,
             subjects: input.subjects,
             draft: normalized_draft,
@@ -1132,15 +1220,14 @@ fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HW
             hwnd_choices,
             hwnd_folder_btn,
         };
-        refresh_suggestions(&mut st);
-        refresh_choices_list(&st);
-        if !st.draft.is_empty() {
-            SendMessageW(st.hwnd_choices, LB_SETCURSEL, WPARAM(0), LPARAM(0));
-        }
-
         ACTIVE_STATE.with(|cell| {
             *cell.borrow_mut() = Some(st);
         });
+        sync_suggestions_listbox();
+        sync_choices_listbox();
+        if has_choices {
+            SendMessageW(hwnd_choices, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
         Some(hwnd)
     }
 }
