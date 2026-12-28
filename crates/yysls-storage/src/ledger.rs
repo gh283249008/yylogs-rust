@@ -548,7 +548,7 @@ pub struct CommanderSessionSpec<'a> {
     pub kcp_meta: Option<Value>,
     pub rc4_i: u32,
     pub rc4_j: u32,
-    pub rc4_s: &'a [u8; 256],
+    pub rc4_s: &'a [u8],
     pub anchor_records: usize,
     pub buff_schema_evidence: Vec<Value>,
     pub property_schema_profile: Value,
@@ -579,6 +579,9 @@ pub fn write_commander_session_files(spec: &CommanderSessionSpec<'_>) -> Result<
     );
 
     // 1. initialization/initial-state.json
+    if spec.rc4_s.len() != 256 {
+        anyhow::bail!("RC4 S-box must contain 256 bytes, got {}", spec.rc4_s.len());
+    }
     let s_vec: Vec<u32> = spec.rc4_s.iter().map(|&b| b as u32).collect();
     let state_val = json!({
         "i": spec.rc4_i,
