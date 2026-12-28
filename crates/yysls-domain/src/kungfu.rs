@@ -25,6 +25,10 @@ pub struct EncounterSchool {
     pub liupai_name: String,
     pub channel: String,
     pub attribute_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_no: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_sha256: Option<String>,
     pub basis: String,
     pub kungfu_ids: Vec<i64>,
 }
@@ -202,6 +206,8 @@ pub fn resolve_encounter_school(
         liupai_name: entry.liupai_name.clone(),
         channel: entry.channel.clone(),
         attribute_name: entry.attribute_name.clone().unwrap_or_default(),
+        attribute_no: entry.attribute_no,
+        row_sha256: entry.row_sha256.clone(),
         basis: "fixed-encounter-school".into(),
         kungfu_ids: ch.kungfu_ids,
     })

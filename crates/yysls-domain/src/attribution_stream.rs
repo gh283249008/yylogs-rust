@@ -202,6 +202,12 @@ pub struct AttributionEstimateSnapshot {
     pub encounter_schools: HashMap<String, EncounterSchool>,
     pub gap_seconds: Vec<GapSecondRow>,
     pub hits: usize,
+    #[serde(default)]
+    pub hits_with_skipped_rules: usize,
+    #[serde(default)]
+    pub personal_baseline_known_hits: usize,
+    #[serde(default)]
+    pub observed_personal_baseline_hits: usize,
     pub deferred_hits: usize,
     pub reconstructed_gap_seconds: usize,
     pub reconstructed_gain: f64,
@@ -233,7 +239,7 @@ impl AttributionEstimateSnapshot {
         profile["id"] = json!(baseline.id);
         profile["configSha256"] = json!(baseline.config_sha256);
         record["attributionBasis"] = json!({
-            "mode": "simplified-estimate", "label": bundle.policy.label,
+            "mode": "simplified-estimate", "label": format!("{}·已采命中+缺口估算", bundle.policy.label),
             "profile": profile, "allocationPolicy": bundle.policy.allocation_policy,
         });
         let raw = self.actors.iter().map(|a| a.damage).sum::<f64>();
@@ -244,11 +250,32 @@ impl AttributionEstimateSnapshot {
             "givenTakenError": self.total_given - self.total_taken,
             "rdpsDamageError": allocated - raw,
         });
+        let timing = "statistic-jump-buff-snapshot-estimate";
+        let mut gaps = serde_json::to_value(&self.gap_seconds)?;
+        for (row, gap) in gaps.as_array_mut().into_iter().flatten().zip(&self.gap_seconds) {
+            row["timingBasis"] = json!(timing);
+            row["intervalStartMs"] = json!(gap.from_ms);
+            row["buffSnapshotAtMs"] = json!(gap.to_ms);
+            row["estimated"] = json!(true);
+        }
+        record["limitations"] = json!([
+            "rDPS 是根据已观测命中与服务器累计值估算的结果。",
+            "缺口按统计跳变时的状态估算，不增加真实命中次数或原始伤害。",
+            "缺少目标、来源或适用条件时，相关增益可能无法归因。"
+        ]);
         record["coverage"] = json!({
             "encounterSchools": self.encounter_schools, "hits": self.hits,
             "transportGaps": transport_gaps, "deferredHits": self.deferred_hits,
             "reconstructedGapSeconds": self.reconstructed_gap_seconds,
-            "reconstructedGain": self.reconstructed_gain, "gapSeconds": self.gap_seconds,
+            "kind": "observed-hits-plus-gap-reconstruction",
+            "hitsWithSkippedRules": self.hits_with_skipped_rules,
+            "personalBaselineKnownHits": self.personal_baseline_known_hits,
+            "personalBaselineUnknownHits": self.hits.saturating_sub(self.personal_baseline_known_hits),
+            "observedPersonalBaselineHits": self.observed_personal_baseline_hits,
+            "personalBuffBaseline": bundle.policy.personal_buff_baseline,
+            "timingBasis": timing,
+            "reconciliation": "cumulative-residual; late notifications retract most recent unmatched intervals",
+            "reconstructedGain": self.reconstructed_gain, "gapSeconds": gaps,
             "fullAttribution": false,
         });
         Ok(record)
@@ -1310,6 +1337,9 @@ impl SimpleRdpsStream {
             encounter_schools: HashMap::new(),
             gap_seconds: Vec::new(),
             hits: 0,
+            hits_with_skipped_rules: 0,
+            personal_baseline_known_hits: 0,
+            observed_personal_baseline_hits: 0,
             deferred_hits: 0,
             reconstructed_gap_seconds: 0,
             reconstructed_gain: 0.0,
@@ -1379,6 +1409,9 @@ impl SimpleRdpsStream {
         let mut blocked: HashSet<String> = HashSet::new();
         let mut admitted_indices: Vec<usize> = Vec::new();
         let mut school_choices: HashMap<String, HashMap<i64, EncounterSchool>> = HashMap::new();
+        let mut hits_with_skipped_rules = 0usize;
+        let mut personal_baseline_known_hits = 0usize;
+        let mut observed_personal_baseline_hits = 0usize;
         let mut hits_count = 0usize;
         let mut deferred_hits = 0usize;
         let mut issues: BTreeMap<String, usize> = BTreeMap::new();
@@ -1441,6 +1474,12 @@ impl SimpleRdpsStream {
                     h.school_key = school_key;
                 }
             }
+            if h.result.issues.iter().chain(h.context_issues.iter())
+                .any(|r| r != "personal_damage_bonus_unobserved") {
+                hits_with_skipped_rules += 1;
+            }
+            if h.result.personal_baseline_known { personal_baseline_known_hits += 1; }
+            if h.result.observed_personal_entries_count != 0 { observed_personal_baseline_hits += 1; }
             for reason in h.result.issues.iter().chain(h.context_issues.iter()) {
                 *issues.entry(reason.clone()).or_insert(0) += 1;
             }
@@ -1729,8 +1768,8 @@ impl SimpleRdpsStream {
             transfers: transfers.into_values().collect(),
             encounter_schools,
             gap_seconds,
-            hits: hits_count,
-            deferred_hits,
+            hits: hits_count, hits_with_skipped_rules, personal_baseline_known_hits,
+            observed_personal_baseline_hits, deferred_hits,
             reconstructed_gap_seconds: reconstructed_hits,
             reconstructed_gain,
             total_given,

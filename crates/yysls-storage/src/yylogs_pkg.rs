@@ -155,6 +155,63 @@ pub struct PackageInfo {
     pub by_path: HashMap<String, IndexedMember>,
 }
 
+/// Verify decompressed bytes against the declared length and digest as they are
+/// streamed. A truncated, corrupt or substituted member cannot become a valid row.
+struct CheckedMember {
+    input: GzDecoder<io::Take<File>>,
+    member: PackageMember,
+    bytes: u64,
+    hash: Sha256,
+    finished: bool,
+}
+
+impl CheckedMember {
+    fn open(info: &PackageInfo, entry: &IndexedMember) -> Result<Self> {
+        let mut file = File::open(&info.file)?;
+        file.seek(SeekFrom::Start(entry.offset))?;
+        Ok(Self {
+            input: GzDecoder::new(file.take(entry.member.size)),
+            member: entry.member.clone(), bytes: 0, hash: Sha256::new(), finished: false,
+        })
+    }
+}
+
+impl Read for CheckedMember {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.finished || buffer.is_empty() { return Ok(0); }
+        let n = self.input.read(buffer)?;
+        if n != 0 {
+            self.bytes += n as u64;
+            if self.bytes > self.member.raw_size {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("解压后长度超过记录值：{}", self.member.path)));
+            }
+            self.hash.update(&buffer[..n]);
+        } else {
+            if self.bytes != self.member.raw_size || hex::encode(self.hash.clone().finalize()) != self.member.sha256 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("文件长度或校验值不符：{}", self.member.path)));
+            }
+            self.finished = true;
+        }
+        Ok(n)
+    }
+}
+
+impl PackageInfo {
+    pub fn verify_members(&self, cancelled: impl Fn() -> bool) -> Result<()> {
+        let mut buffer = vec![0; 128 * 1024];
+        for member in &self.manifest.files {
+            let mut input = CheckedMember::open(self, &self.by_path[&member.path])?;
+            loop {
+                if cancelled() { bail!("已停止上传"); }
+                if input.read(&mut buffer)? == 0 { break; }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn assert_member_sizes(member: &PackageMember, limits: &UploadFormatLimits) -> Result<()> {
     if member.encoding == "gzip" && member.size == 0 {
         bail!("{}：压缩文件大小无效。", member.path);
@@ -222,6 +279,7 @@ pub fn inspect_package(file: &Path, limits: &UploadFormatLimits) -> Result<Packa
 
     let payload_offset = 12 + length;
     let mut cursor = payload_offset;
+    let mut expanded = 0u64;
     let mut seen_lower = HashSet::new();
     let mut by_path = HashMap::new();
     for m in &manifest.files {
@@ -239,6 +297,9 @@ pub fn inspect_package(file: &Path, limits: &UploadFormatLimits) -> Result<Packa
             bail!("压缩包文件清单无效: {}", m.path);
         }
         assert_member_sizes(m, limits)?;
+        expanded = expanded.checked_add(m.raw_size)
+            .filter(|n| *n <= limits.expanded_package_bytes)
+            .ok_or_else(|| anyhow!("解压后总大小超过上限"))?;
         seen_lower.insert(lower);
         by_path.insert(
             m.path.clone(),
@@ -423,24 +484,24 @@ impl SourceReader {
     }
 
     pub fn read_json(&mut self, rel: &str) -> Result<Option<Value>> {
+        let Some(bytes) = self.read_json_bytes(rel)? else { return Ok(None) };
+        Ok(Some(serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?))
+    }
+
+    pub(crate) fn read_json_bytes(&mut self, rel: &str) -> Result<Option<Vec<u8>>> {
         match self {
             Self::Package { info, limits } => {
                 let Some(entry) = info.by_path.get(rel) else {
                     return Ok(None);
                 };
-                let mut f = File::open(&info.file)?;
-                f.seek(SeekFrom::Start(entry.offset))?;
-                let slice = f.take(entry.member.size);
-                let dec = GzDecoder::new(slice);
-                let max_bytes = limits.json_bytes.max(entry.member.raw_size) as usize;
+                let dec = CheckedMember::open(info, entry)?;
+                let max_bytes = limits.json_bytes as usize;
                 let mut buf = Vec::new();
                 dec.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
                 if buf.len() > max_bytes {
                     bail!("JSON文件过大：{}", rel);
                 }
-                let text = std::str::from_utf8(&buf)?;
-                let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-                Ok(Some(serde_json::from_str(trimmed)?))
+                Ok(Some(buf))
             }
             Self::Capture {
                 capture_dir,
@@ -469,9 +530,7 @@ impl SourceReader {
                 if buf.len() as u64 > limits.json_bytes {
                     bail!("JSON文件过大：{}", rel);
                 }
-                let text = std::str::from_utf8(&buf)?;
-                let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-                Ok(Some(serde_json::from_str(trimmed)?))
+                Ok(Some(buf))
             }
         }
     }
@@ -482,12 +541,7 @@ impl SourceReader {
                 let Some(entry) = info.by_path.get(rel) else {
                     return Ok(None);
                 };
-                if entry.member.size == 0 {
-                    return Ok(None);
-                }
-                let mut f = File::open(&info.file)?;
-                f.seek(SeekFrom::Start(entry.offset))?;
-                let dec = GzDecoder::new(f.take(entry.member.size));
+                let dec = CheckedMember::open(info, entry)?;
                 Ok(Some(Box::new(BufReader::with_capacity(128 * 1024, dec))))
             }
             Self::Capture {
@@ -556,7 +610,10 @@ impl SourceReader {
 
         loop {
             line_buf.clear();
-            let n = reader.read_until(b'\n', &mut line_buf)?;
+            let n = (&mut reader).take(max_line as u64 + 3).read_until(b'\n', &mut line_buf)?;
+            if n == max_line + 3 {
+                bail!("日志单行过大：{}", rel);
+            }
             if n == 0 {
                 break;
             }
@@ -853,7 +910,10 @@ where
                 let mut line = Vec::new();
                 loop {
                     line.clear();
-                    let n = rdr.read_until(b'\n', &mut line)?;
+                    let n = (&mut rdr).take(limits.jsonl_line_bytes + 3).read_until(b'\n', &mut line)?;
+                    if n as u64 == limits.jsonl_line_bytes + 3 {
+                        bail!("日志单行过大：{}", rel);
+                    }
                     if n == 0 {
                         break;
                     }

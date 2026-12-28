@@ -106,6 +106,18 @@ mod tests {
         assert!(built.files >= 4);
 
         let info = inspect_package(&raw_pkg, &limits).unwrap();
+        info.verify_members(|| false).unwrap();
+        assert!(info.verify_members(|| true).is_err());
+        let mut wrong = info.clone();
+        let member = &info.manifest.files[0].path;
+        wrong.by_path.get_mut(member).unwrap().member.sha256 = "00".repeat(32);
+        assert!(wrong.verify_members(|| false).is_err());
+        wrong = info.clone();
+        wrong.by_path.get_mut(member).unwrap().member.raw_size += 1;
+        assert!(wrong.verify_members(|| false).is_err());
+        let mut tiny = limits.clone();
+        tiny.expanded_package_bytes = 1;
+        assert!(inspect_package(&raw_pkg, &tiny).is_err());
         assert!(info.mode.is_none());
         assert!(info.by_path.contains_key("battles/index.jsonl"));
 

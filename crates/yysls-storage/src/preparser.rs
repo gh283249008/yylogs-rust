@@ -667,7 +667,7 @@ fn valid_attribution_snapshot(
         {
             return false;
         }
-        if gain > dmg + 0.01 || (exact && (dmg - orig_dmg).abs() > 0.01) {
+        if gain > dmg + 0.01 || (exact && dmg != orig_dmg) {
             return false;
         }
         given += ext_given;
@@ -695,9 +695,42 @@ fn valid_attribution_snapshot(
     (given - taken).abs() <= 1e-6 * given.max(taken).max(1.0)
 }
 
+/// A legacy revision hashes JSON.stringify(battle), preserving the writer's
+/// original key order. serde_json::Value normally sorts keys. Accept the original
+/// representation only after checking the whole document against the parsed object.
+fn saved_object_digest(bytes: &[u8], battle: &Value) -> Option<String> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if &serde_json::from_slice::<Value>(bytes).ok()? != battle {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (index, &ch) in bytes.iter().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                quoted = false;
+            }
+        } else if ch == b'"' {
+            quoted = true;
+        } else if ch.is_ascii_whitespace() {
+            if start < index { hash.update(&bytes[start..index]); }
+            start = index + 1;
+        }
+    }
+    hash.update(&bytes[start..]);
+    Some(hex::encode(hash.finalize()))
+}
+
 fn validate_revision(
     battle: &Value,
     revisions_doc: Option<&Value>,
+    saved_digest: Option<&str>,
     final_stats: &Value,
     bundle: &RdpsRuleBundle,
 ) -> Option<Value> {
@@ -711,7 +744,8 @@ fn validate_revision(
         return None;
     }
     let expected_digest = hex::encode(Sha256::digest(serde_json::to_vec(battle).ok()?));
-    if rev.get("battleObjectSha256")?.as_str()? != expected_digest {
+    let signed_object = rev.get("battleObjectSha256")?.as_str()?;
+    if signed_object != expected_digest && Some(signed_object) != saved_digest {
         return None;
     }
     let a = rev.get("result")?;
@@ -773,6 +807,7 @@ struct HistoricalAttributionOutput {
 /// Streaming sidecar cursor over an open `BufRead` yielding JSONL records with ordinal ordering.
 struct SidecarCursor {
     reader: Box<dyn BufRead>,
+    max_line: u64,
     rank: u8,
     dedup_qi: bool,
     last_weak: HashMap<String, bool>,
@@ -792,8 +827,12 @@ impl SidecarCursor {
         let Some(reader) = source.open_line_reader(rel)? else {
             return Ok(None);
         };
+        let max_line = match source {
+            SourceReader::Capture { limits, .. } | SourceReader::Package { limits, .. } => limits.jsonl_line_bytes,
+        };
         let mut cursor = Self {
             reader,
+            max_line,
             rank,
             dedup_qi,
             last_weak: HashMap::new(),
@@ -809,7 +848,10 @@ impl SidecarCursor {
         let mut buf = String::new();
         loop {
             buf.clear();
-            let n = self.reader.read_line(&mut buf)?;
+            let n = (&mut self.reader).take(self.max_line + 3).read_line(&mut buf)?;
+            if buf.trim_end_matches(['\r', '\n']).len() as u64 > self.max_line {
+                bail!("记录单行过大");
+            }
             if n == 0 {
                 self.next_item = None;
                 return Ok(());
@@ -1293,7 +1335,7 @@ fn compute_historical_attribution(
                     .get(&bid)
                     .map(|(s, _)| s)
                     .unwrap_or(&Value::Null);
-                if validate_revision(b, Some(&candidate_doc), fin_st, bundle).is_some() {
+                if validate_revision(b, Some(&candidate_doc), None, fin_st, bundle).is_some() {
                     let val = candidate_doc["revisions"][&bid].clone();
                     rev_map.insert(bid, val);
                 } else {
@@ -1743,7 +1785,15 @@ where
                     None
                 },
             );
-            let rev = validate_revision(b, Some(&revisions_doc), &final_stats, bundle);
+            let saved_digest = if saved_revisions.as_ref().and_then(|v| v.get("revisions"))
+                .and_then(|v| v.get(&bid)).is_some()
+            {
+                let rel = format!("battles/{}/battle.json", item.path_key);
+                reader.read_json_bytes(&rel)?.as_deref().and_then(|raw| saved_object_digest(raw, b))
+            } else {
+                None
+            };
+            let rev = validate_revision(b, Some(&revisions_doc), saved_digest.as_deref(), &final_stats, bundle);
             if let Some(ref rdoc) = rev {
                 if let Some(arr) = rdoc.get("series").and_then(Value::as_array) {
                     for row in arr {
@@ -2418,6 +2468,19 @@ where
 #[cfg(test)]
 mod replay_contract_tests {
     use super::*;
+
+    #[test]
+    fn legacy_revision_digest_preserves_order_and_string_content() {
+        let compact = br#"{"z":{"text":"a b \"test\""},"a":1.5}"#;
+        let pretty = br#"{
+            "z": { "text": "a b \"test\"" }, "a": 1.5
+        }"#;
+        let value: Value = serde_json::from_slice(compact).unwrap();
+        let digest = hex::encode(Sha256::digest(compact));
+        assert_eq!(saved_object_digest(pretty, &value).as_deref(), Some(digest.as_str()));
+        assert_ne!(digest, hex::encode(Sha256::digest(serde_json::to_vec(&value).unwrap())));
+        assert!(saved_object_digest(pretty, &json!({"z":"other","a":1.5})).is_none());
+    }
 
     #[test]
     fn saved_decimal_and_numeric_flags_have_identical_hit_types() {

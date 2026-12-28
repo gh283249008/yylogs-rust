@@ -378,6 +378,7 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()
     let raw_pkg = out_dir.join("verify-raw.yylogs");
     let raw_res = create_upload_package(capture_dir, &raw_pkg, true, &limits, |_| {})?;
     let raw_info = inspect_package(&raw_pkg, &limits)?;
+    raw_info.verify_members(|| false)?;
 
     let parsed_pkg = out_dir.join("verify.parsed.yylogs");
     let prep_ctx = PreparserContext {
@@ -392,6 +393,7 @@ pub fn run_verify_saved_capture(capture_dir: &Path, out_dir: &Path) -> Result<()
     };
     let parsed_res = create_parsed_from_source(&raw_pkg, &parsed_pkg, None, true, &prep_ctx, |_| {})?;
     let parsed_info = inspect_package(&parsed_pkg, &limits)?;
+    parsed_info.verify_members(|| false)?;
     anyhow::ensure!(parsed_info.mode.as_deref() == Some(PARSED_MODE), "wrong report mode");
 
     // Exercise both the cumulative stream and the same per-fight loader the tray uses.

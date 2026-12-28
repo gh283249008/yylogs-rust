@@ -79,6 +79,8 @@ pub struct RdpsRouteConfig {
 pub struct ConfigFileRef {
     pub file: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +425,10 @@ pub struct LiupaiRow {
     pub channel: String,
     #[serde(default)]
     pub attribute_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_no: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

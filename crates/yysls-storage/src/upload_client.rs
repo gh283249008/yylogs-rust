@@ -355,6 +355,7 @@ impl UploadClient {
 
         let result = (|| -> Result<UploadComplete> {
             let pack = inspect_package(file, &self.limits)?;
+            pack.verify_members(|| self.cancel.load(Ordering::Relaxed))?;
             let meta = fs::metadata(file)?;
             if meta.len() != pack.file_size || meta.modified().ok() != pack.modified {
                 bail!("压缩包发生变化，请重新选择");
