@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
+use yysls_overlay::MainOverlayState;
 use yysls_config::AppConfigBundle;
 use yysls_domain::attribution_stream::{
     parse_rfc3339_ms, ActorAttributionRow, CumulativeCounterActor, DifficultyBadge,
@@ -69,7 +70,11 @@ struct HistoryReader {
 impl HistoryReader {
     fn new(dir: &Path) -> Self {
         let mut reader = Self {
-            identity_file: read_optional(&dir.join("identities.json")),
+            identity_file: read_optional(&dir.join("identities.json")).or_else(|| {
+                let parent = dir.parent()?;
+                if parent.file_name()? != "battles" { return None; }
+                read_optional(&parent.parent()?.join("identities.json"))
+            }),
             ..Self::default()
         };
         if let Some(map) = read_optional(&dir.join("schools.json"))
@@ -143,10 +148,76 @@ impl HistoryReader {
     }
 }
 
+/// Keep at most one live frame while a saved encounter is on screen. Switching
+/// back must also restore an empty frame if the live encounter disappeared.
+#[derive(Default)]
+pub struct LiveDuringReplay(Option<OverlayEncounterView>);
+
+impl LiveDuringReplay {
+    pub fn select(&mut self, state: &mut MainOverlayState, view: OverlayEncounterView) {
+        if state.mode == "live" {
+            self.0 = state.view.take();
+        }
+        state.mode = "replay".into();
+        state.scroll_offset = 0;
+        state.view = Some(view);
+    }
+
+    pub fn update(&mut self, state: &mut MainOverlayState, view: Option<OverlayEncounterView>) -> bool {
+        if state.mode == "live" {
+            state.view = view;
+            true
+        } else {
+            self.0 = view;
+            false
+        }
+    }
+
+    pub fn resume(&mut self, state: &mut MainOverlayState) {
+        if state.mode != "live" {
+            state.view = self.0.take();
+            state.scroll_offset = 0;
+            state.mode = "live".into();
+        }
+    }
+}
+
+pub fn saved_file(dir: &Path) -> Option<std::path::PathBuf> {
+    ["latest.json", "battle.json"].into_iter().map(|name| dir.join(name)).find(|path| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    })
+}
+
+// Some saved and exported archives only have a battle document. Its counters
+// inherit the enclosing session and clock, but conflicting fields are invalid.
+fn battle_snapshot(battle: &Value) -> Result<Value> {
+    let sid = battle.pointer("/source/sessionId").and_then(Value::as_str)
+        .filter(|s| !s.is_empty()).context("missing battle session")?;
+    let clock = EncounterClock::from_record(&battle["clock"], sid).context("invalid battle clock")?;
+    let mut row = battle.get("statistics").filter(|s| s.is_object())
+        .context("missing battle statistics")?.clone();
+    ensure!(clock.npc_no == row.get("npcNo").and_then(Value::as_i64), "battle target mismatch");
+    for source in [battle.pointer("/clock/source"), row.get("source")].into_iter().flatten() {
+        ensure!(source.get("sessionId").and_then(Value::as_str) == Some(sid), "battle session mismatch");
+        if let Some(gd) = source.get("gameData") {
+            ensure!(Some(gd) == battle.pointer("/source/gameData"), "battle version mismatch");
+        }
+    }
+    if let Some(nested) = row.get("encounterClock") {
+        ensure!(EncounterClock::from_record(nested, sid).is_some_and(|c| clock.matches(&c)),
+            "battle clock mismatch");
+    }
+    row["source"] = battle["source"].clone();
+    row["encounterClock"] = battle["clock"].clone();
+    Ok(row)
+}
+
 pub fn load_saved_view(bundle: &AppConfigBundle, file: &Path) -> Result<Option<OverlayEncounterView>> {
     let dir = file.parent().context("missing capture directory")?;
     let mut reader = HistoryReader::new(dir);
-    let row: Value = serde_json::from_reader(fs::File::open(file)?)?;
+    let document: Value = serde_json::from_reader(fs::File::open(file)?)?;
+    let is_battle = file.file_name().is_some_and(|name| name == "battle.json");
+    let row = if is_battle { battle_snapshot(&document)? } else { document };
     reader.ingest(&row)?;
     if reader.model.current.is_none() {
         return Ok(None);
@@ -194,8 +265,7 @@ pub fn saved_fights(bundle: &AppConfigBundle, dir: &Path) -> Result<Vec<OverlayE
     for entry in fs::read_dir(battles)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() { continue; }
-        let latest = entry.path().join("latest.json");
-        if latest.is_file() { entries.push(latest); }
+        if let Some(snapshot) = saved_file(&entry.path()) { entries.push(snapshot); }
     }
     entries.sort();
     let mut views = Vec::new();
@@ -213,6 +283,46 @@ pub fn saved_fights(bundle: &AppConfigBundle, dir: &Path) -> Result<Vec<OverlayE
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn history_accepts_only_the_enclosing_battle_and_resumes_the_last_live_frame() {
+        let mut battle = json!({
+            "source":{"sessionId":"s"},
+            "clock":{"spaceHash":"space","npcNo":1,"startObservedAt":"2026-01-01T00:00:00Z"},
+            "statistics":{"observedAt":"2026-01-01T00:00:10Z","npcNo":1,"timeCostSeconds":10.0,
+                "actors":[{"idHash":"a","damage":250}]}
+        });
+        let cfg = AppConfigBundle::load(&crate::collector_engine::resolve_resources_root()).unwrap();
+        let mut reader = HistoryReader::default();
+        reader.ingest(&battle_snapshot(&battle).unwrap()).unwrap();
+        let saved = reader.view(&cfg, None).unwrap();
+        assert_eq!(saved.total_damage, 250.0);
+        assert_eq!(saved.total_dps, Some(25.0));
+        battle["statistics"]["source"] = json!({"sessionId":"elsewhere"});
+        assert!(battle_snapshot(&battle).is_err());
+        battle["statistics"]["source"] = json!({"sessionId":"s","gameData":null});
+        assert!(battle_snapshot(&battle).is_err());
+
+        let mut cache = LiveDuringReplay::default();
+        let mut state = MainOverlayState::default();
+        let mut live = saved.clone();
+        live.encounter_id = "live".into();
+        assert!(cache.update(&mut state, Some(live.clone())));
+        cache.select(&mut state, saved.clone());
+        cache.select(&mut state, saved.clone());
+        cache.resume(&mut state);
+        assert_eq!(state.view.as_ref().unwrap().encounter_id, "live");
+        cache.select(&mut state, saved.clone());
+        live.encounter_id = "new".into();
+        assert!(!cache.update(&mut state, Some(live)));
+        assert_eq!(state.view.as_ref().unwrap().encounter_id, saved.encounter_id);
+        cache.resume(&mut state);
+        assert_eq!(state.view.as_ref().unwrap().encounter_id, "new");
+        cache.select(&mut state, saved);
+        assert!(!cache.update(&mut state, None));
+        cache.resume(&mut state);
+        assert!(state.view.is_none());
+    }
 
     #[test]
     fn legacy_overlay_credit_needs_the_same_actors_snapshot_and_balanced_transfers() {

@@ -83,6 +83,7 @@ struct CollectorAppState {
     bounds_main: WindowBounds,
     bounds_buff: WindowBounds,
     bounds_boss: WindowBounds,
+    replay: crate::replay::LiveDuringReplay,
     main_state: MainOverlayState,
     buff_state: BuffOverlayState,
     boss_state: BossHpOverlayState,
@@ -226,10 +227,8 @@ impl CollectorAppState {
                 };
                 for b in brd.flatten() {
                     let bjson = b.path().join("battle.json");
-                    let latest = b.path().join("latest.json");
-                    if !bjson.is_file() || !latest.is_file() {
-                        continue;
-                    }
+                    if !b.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) { continue; }
+                    let Some(latest) = crate::replay::saved_file(&b.path()) else { continue };
                     if let Ok(raw) = fs::read_to_string(&bjson) {
                         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                             let start = val
@@ -297,9 +296,7 @@ impl CollectorAppState {
         let Ok(Some(view)) = crate::replay::load_saved_view(&self.bundle, file) else {
             return;
         };
-        self.main_state.mode = "replay".to_string();
-        self.main_state.scroll_offset = 0;
-        self.main_state.view = Some(view);
+        self.replay.select(&mut self.main_state, view);
         self.redraw_main();
     }
 
@@ -392,7 +389,7 @@ impl CollectorAppState {
             },
             TrayAction::ToggleBossHpLock => self.toggle_boss_lock(),
             TrayAction::LiveCapture => {
-                self.main_state.mode = "live".to_string();
+                self.replay.resume(&mut self.main_state);
                 self.redraw_main();
             }
             TrayAction::SelectHistory(file) => self.load_saved_latest_file(&file),
@@ -555,10 +552,7 @@ unsafe extern "system" fn main_overlay_wndproc(
                                 dirty_main = true;
                             }
                             CollectorUiEvent::MainView(v) => {
-                                if app.main_state.mode == "live" {
-                                    app.main_state.view = v;
-                                    dirty_main = true;
-                                }
+                                dirty_main |= app.replay.update(&mut app.main_state, v);
                             }
                             CollectorUiEvent::BuffSnapshot(s) => {
                                 app.buff_state.snapshot = s;
@@ -1314,6 +1308,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         bounds_main,
         bounds_buff,
         bounds_boss,
+        replay: Default::default(),
         main_state: MainOverlayState {
             show_given: col_prefs.show_given,
             show_taken: col_prefs.show_taken,

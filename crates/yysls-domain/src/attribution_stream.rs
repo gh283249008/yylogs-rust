@@ -75,6 +75,10 @@ pub struct BuffIntervalRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_change_success: Option<bool>,
     pub ambiguous_stack_owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_providers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_parts: Option<Vec<(String, f64)>>,
     pub start_ms: f64,
     pub end_ms: f64,
 }
@@ -435,6 +439,8 @@ impl SimpleRdpsStream {
             charge_level: buff.charge_level,
             resource_change_success: buff.resource_change_success,
             ambiguous_stack_owner: buff.ambiguous_stack_owner,
+            chain_providers: buff.chain_providers.clone(),
+            stack_parts: buff.stack_parts.clone(),
             start_ms,
             end_ms: buff.expires_ms,
         });

@@ -82,9 +82,12 @@ fn integer_field(v: &Value) -> Option<i64> {
 }
 
 fn damage_flags(row: &Value) -> Option<i64> {
-    row.get("damageFlags")
-        .and_then(integer_field)
-        .filter(|f| (0..=9_007_199_254_740_991).contains(f))
+    let field = row.get("damageFlags")?;
+    let flags = integer_field(field)?;
+    if field.as_str().is_some_and(|s| s != flags.to_string()) {
+        return None;
+    }
+    (0..=9_007_199_254_740_991).contains(&flags).then_some(flags)
 }
 
 fn hit_type(flags: Option<i64>) -> &'static str {
@@ -803,6 +806,34 @@ struct HistoricalAttributionOutput {
     revisions: Value,
 }
 
+// Legacy rows may omit gameData. Never assign a hit, buff, resource or
+// counter explicitly marked with another HD to the selected session.
+#[derive(Clone)]
+struct ProjectionSource {
+    session_id: String,
+    manifest: Option<Option<String>>,
+}
+
+impl ProjectionSource {
+    fn new(session_id: &str, game_data: Option<&Value>) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            manifest: manifest_marker(game_data).map(|v| v.map(str::to_owned)),
+        }
+    }
+
+    fn check(&self, row: &Value) -> Result<()> {
+        if row.pointer("/source/sessionId").and_then(Value::as_str) != Some(self.session_id.as_str()) {
+            bail!("invalid-projection-session");
+        }
+        let observed = manifest_marker(row.pointer("/source/gameData"));
+        if observed.is_some() && observed != self.manifest.as_ref().map(|v| v.as_deref()) {
+            bail!("invalid-projection-game-data");
+        }
+        Ok(())
+    }
+}
+
 /// Streaming sidecar cursor over an open `BufRead` yielding JSONL records with ordinal ordering.
 struct SidecarCursor {
     reader: Box<dyn BufRead>,
@@ -811,7 +842,7 @@ struct SidecarCursor {
     dedup_qi: bool,
     last_weak: HashMap<String, bool>,
     prev_ord: Option<u64>,
-    session_id: String,
+    projection: ProjectionSource,
     next_item: Option<(u64, Value)>,
 }
 
@@ -821,7 +852,7 @@ impl SidecarCursor {
         rel: &str,
         rank: u8,
         dedup_qi: bool,
-        session_id: &str,
+        projection: &ProjectionSource,
     ) -> Result<Option<Self>> {
         let Some(reader) = source.open_line_reader(rel)? else {
             return Ok(None);
@@ -836,7 +867,7 @@ impl SidecarCursor {
             dedup_qi,
             last_weak: HashMap::new(),
             prev_ord: None,
-            session_id: session_id.to_string(),
+            projection: projection.clone(),
             next_item: None,
         };
         cursor.advance()?;
@@ -866,14 +897,7 @@ impl SidecarCursor {
                     bail!("invalid-projection-order");
                 }
             }
-            if row
-                .get("source")
-                .and_then(|s| s.get("sessionId"))
-                .and_then(Value::as_str)
-                != Some(self.session_id.as_str())
-            {
-                bail!("invalid-projection-session");
-            }
+            self.projection.check(&row)?;
             self.prev_ord = Some(ord);
             if let Some(o) = row.as_object_mut() {
                 o.insert("transportRecordOrdinal".into(), json!(ord));
@@ -1057,6 +1081,7 @@ fn compute_historical_attribution(
             }
         }
 
+        let projection = ProjectionSource::new(&session_id, first_gd);
         // Gather settled final statistics per battle
         let mut final_stats: HashMap<String, (Value, Option<Value>)> = HashMap::new();
         for lb in chosen {
@@ -1101,6 +1126,7 @@ fn compute_historical_attribution(
         for lb in &sorted_chosen {
             let rel = format!("battles/{}/statistics.jsonl", lb.path_key);
             reader.each_jsonl(&rel, None, |row| {
+                projection.check(&row)?;
                 let ord = ordinal_of(&row).ok_or_else(|| anyhow!("missing_stat_ordinal"))?;
                 if ord < prev_stat_ord {
                     bail!("overlapping-battle-statistics");
@@ -1120,7 +1146,7 @@ fn compute_historical_attribution(
             ("encounter-events.jsonl", 3u8, true),
             ("settlement-details.jsonl", 4u8, false),
         ] {
-            if let Some(c) = SidecarCursor::open(reader, rel, rank, dedup, &session_id)? {
+            if let Some(c) = SidecarCursor::open(reader, rel, rank, dedup, &projection)? {
                 cursors.push(c);
             }
         }
@@ -1683,7 +1709,7 @@ where
             start_time: f64,
             end_time: f64,
             server_duration_sec: Option<f64>,
-            timing_basis: Value,
+            timing_basis: Option<Value>,
             ended: bool,
             start_iso: String,
             npcs: Vec<Value>,
@@ -1928,8 +1954,7 @@ where
                 timing_basis: b
                     .get("clock")
                     .and_then(|c| c.get("timingBasis"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
+                    .cloned(),
                 ended: end_iso.is_some(),
                 start_iso,
                 npcs,
@@ -2016,6 +2041,11 @@ where
                     "seq": r.get("sequence").cloned().unwrap_or(Value::Null),
                     "ord": r.get("transportRecordOrdinal").cloned().unwrap_or(Value::Null),
                 });
+                for (field, key) in [("hurt", "hurt"), ("sequence", "seq"), ("transportRecordOrdinal", "ord")] {
+                    if r.get(field).is_none() {
+                        item.as_object_mut().unwrap().remove(key);
+                    }
+                }
                 if current_hd {
                     if let Some(ck) = r.get("currentKungfu").and_then(Value::as_i64) {
                         item.as_object_mut()
@@ -2115,6 +2145,16 @@ where
                         "ord": r.get("transportRecordOrdinal").cloned().unwrap_or(Value::Null),
                         "sk": r.get("skill_id").cloned().unwrap_or(Value::Null),
                     });
+                    for (field, key) in [
+                        ("kind","k"), ("buffInstanceHash","i"), ("targetClass","dc"),
+                        ("buffNo","n"), ("level","lv"), ("sourceActorHash","s"),
+                        ("durationSeconds","dur"), ("startTimestampSeconds","st"),
+                        ("transportRecordOrdinal","ord"), ("skill_id","sk"),
+                    ] {
+                        if r.get(field).is_none() {
+                            row.as_object_mut().unwrap().remove(key);
+                        }
+                    }
                     if current_hd {
                         if let Some(cl) = r.get("charge_level").and_then(Value::as_i64) {
                             if cl > 0 {
@@ -2366,7 +2406,7 @@ where
                 if let Some(num) = rest.strip_suffix(".jsonl") {
                     if let Ok(fid) = num.parse::<usize>() {
                         if let Some(f) = fights.get(fid.saturating_sub(1)) {
-                            let head = json!({
+                            let mut head = json!({
                                 "section": "head",
                                 "fight": {
                                     "id": f.id,
@@ -2396,6 +2436,9 @@ where
                                     "preStartHits": f.pre_start_hits,
                                 }
                             });
+                            if f.timing_basis.is_none() {
+                                head["fight"].as_object_mut().unwrap().remove("timingBasis");
+                            }
                             let s = serde_json::to_string(&head)?;
                             w.write_chunk(s.as_bytes())?;
                             w.write_chunk(b"\n")?;
@@ -2489,11 +2532,24 @@ mod replay_contract_tests {
             }
         }
         for bad in [json!(null), json!(-1), json!(""), json!("1.2"), json!(true),
-                    json!("9007199254740992"), json!("not recorded")] {
+                    json!("9007199254740992"), json!("0001"), json!("+1"), json!("not recorded")] {
             assert_eq!(damage_flags(&json!({"damageFlags": bad})), None);
         }
         assert_eq!(integer_field(&json!("233000040104")), Some(233000040104));
         assert_eq!(integer_field(&json!("9007199254740993")), Some(9007199254740993));
+    }
+
+    #[test]
+    fn replay_rejects_cross_session_and_cross_version_events() {
+        let game = json!({"manifestSha256":"a".repeat(64)});
+        let source = ProjectionSource::new("s", Some(&game));
+        assert!(source.check(&json!({"source":{"sessionId":"s","gameData":game}})).is_ok());
+        assert!(source.check(&json!({"source":{"sessionId":"s"}})).is_ok());
+        assert!(source.check(&json!({"source":{"sessionId":"different","gameData":game}})).is_err());
+        assert!(source.check(&json!({"source":{"sessionId":"s","gameData":{"manifestSha256":"b".repeat(64)}}})).is_err());
+        assert!(source.check(&json!({"source":{"sessionId":"s","gameData":null}})).is_err());
+        assert!(ProjectionSource::new("s", None)
+            .check(&json!({"source":{"sessionId":"s","gameData":game}})).is_err());
     }
 
     #[test]
