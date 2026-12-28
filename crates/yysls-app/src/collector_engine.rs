@@ -15,7 +15,7 @@ use yysls_capture::candidates::{
     build_candidates, still_bound, CandidateSelector, ConnectionCandidate,
 };
 use yysls_capture::kcp_stream::{
-    parse_segments, unwrap_datagram, KcpEndpoint, KcpStream,
+    unwrap_datagram, KcpEndpoint, KcpStream,
 };
 use yysls_capture::late_attach::{
     align_kcp_midstream_opts, align_tcp_midstream_opts, AlignedKcpStream, AlignedTcpStream,
@@ -1793,6 +1793,7 @@ pub fn run_live_capture_service(
             };
 
         let mut tcp_state: Option<(AlignedTcpStream, OrderedCipher)> = None;
+        let mut framing_failed = false;
         let mut kcp_state: Option<(AlignedKcpStream, KcpStream, OrderedCipher)> = None;
 
         match aligned {
@@ -1852,7 +1853,12 @@ pub fn run_live_capture_service(
                         }
                         if let Ok(un) = unwrap_datagram(&u.data, kcp_ep.as_ref(), Some(a.envelope))
                         {
-                            if let Ok(segs) = parse_segments(un.body) {
+                            let parsed = ks.bound_segments(&un, u.iface, u.time_secs, now_u64);
+                            if parsed.is_err() {
+                                framing_failed = true;
+                                break;
+                            }
+                            if let Ok(Some(segs)) = parsed {
                                 if segs.iter().all(|s| s.conversation == a.conversation) {
                                     if let Some(ref mut ledger) = pipe.ledger {
                                         ledger.record(|l| l.transport_writer.write_raw_line(&format_udp_tsv_line(&u)));
@@ -1904,7 +1910,7 @@ pub fn run_live_capture_service(
         let mut drained = false;
         let mut draining = false;
         loop {
-            if pipe.ledger.as_ref().is_some_and(SessionLedger::write_failed) {
+            if framing_failed || pipe.ledger.as_ref().is_some_and(SessionLedger::write_failed) {
                 break;
             }
             if !draining && stop.load(Ordering::Relaxed) {
@@ -1977,8 +1983,12 @@ pub fn run_live_capture_service(
                             else {
                                 continue;
                             };
-                            let Ok(segs) = parse_segments(unwrapped.body) else {
-                                continue;
+                            let segs = match ks.bound_segments(
+                                &unwrapped, udp.iface, udp.time_secs, now_u64,
+                            ) {
+                                Ok(Some(rows)) => rows,
+                                Ok(None) => continue,
+                                Err(_) => break,
                             };
                             if segs.iter().all(|s| s.conversation == a.conversation) {
                                 if let Some(ref mut ledger) = pipe.ledger {
@@ -2144,7 +2154,8 @@ pub fn run_live_capture_service(
         }
 
         let producer_ok = stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
-        let complete = producer_ok && drained;
+        let complete = producer_ok && drained
+            && kcp_state.as_ref().is_none_or(|(_, stream, _)| stream.pending_len() == 0);
         let _ = tx.send(CollectorUiEvent::BossHpSnapshot(pipe.poll_boss_hp(true)));
         let _ = tx.send(CollectorUiEvent::BuffSnapshot(pipe.poll_buffs(true)));
         let _ = tx.send(CollectorUiEvent::SubjectsUpdated(Vec::new()));

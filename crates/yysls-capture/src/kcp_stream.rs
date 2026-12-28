@@ -165,6 +165,7 @@ pub struct KcpStream {
     history_bytes: usize,
     pub offset: u64,
     pub gap_since: Option<u64>,
+    fragments: crate::kcp_fragments::FragmentGroups,
 }
 
 impl KcpStream {
@@ -180,11 +181,36 @@ impl KcpStream {
             history_bytes: 0,
             offset: 0,
             gap_since: None,
+            fragments: Default::default(),
         }
     }
 
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.fragments.pending()
+    }
+
+    /// Call only after matching both endpoints to the selected connection.
+    /// Keep the bootstrap parser and relay encapsulation strictly unchanged.
+    /// An empty vector is a received shard and must still be recorded as-is.
+    pub fn bound_segments(
+        &mut self,
+        datagram: &UnwrappedDatagram<'_>,
+        iface: u32,
+        time_secs: f64,
+        now_ms: u64,
+    ) -> Result<Option<Vec<KcpSegment>>> {
+        if iface != 0 || !time_secs.is_finite() || time_secs < 0.0 {
+            bail!("Unexpected bound KCP interface or timestamp");
+        }
+        let bytes = datagram.body;
+        let capture_ms = (time_secs * 1000.0) as u64;
+        if datagram.envelope == KcpEnvelope::Direct {
+            self.fragments.tick(now_ms, Some(capture_ms), self.gap_ms)?;
+            if bytes.get(4).is_some_and(|b| b & 0x80 != 0) {
+                return self.fragments.accept(bytes, self.conversation, capture_ms, now_ms, self.gap_ms);
+            }
+        }
+        Ok(parse_segments(bytes).ok())
     }
 
     pub fn push(
@@ -263,6 +289,7 @@ impl KcpStream {
     }
 
     pub fn tick(&self, now_ms: u64) -> Result<()> {
+        self.fragments.tick(now_ms, None, self.gap_ms)?;
         if let Some(since) = self.gap_since {
             if now_ms.saturating_sub(since) >= self.gap_ms {
                 bail!("Unresolved KCP gap; continuity invalid");
@@ -291,6 +318,24 @@ pub fn parse_udp_tsv_row(
     remote: Option<&KcpEndpoint>,
     envelope: Option<KcpEnvelope>,
 ) -> Result<ParsedUdpPacket> {
+    let raw = decode_udp_tsv(line)?;
+    let unwrapped = unwrap_datagram(&raw.data, remote, envelope)?;
+    let segments = parse_segments(unwrapped.body)?;
+    Ok(ParsedUdpPacket {
+        frame: raw.frame,
+        time: raw.time_secs,
+        iface: raw.iface,
+        src: raw.src,
+        sport: raw.sport,
+        dst: raw.dst,
+        dport: raw.dport,
+        endpoint: unwrapped.endpoint,
+        envelope: unwrapped.envelope,
+        segments,
+    })
+}
+
+pub fn decode_udp_tsv(line: &str) -> Result<crate::npcap::ParsedRawUdpPacket> {
     let trimmed = line.strip_prefix('\u{feff}').unwrap_or(line);
     let parts: Vec<&str> = trimmed.split('\t').collect();
     if parts.len() != 8 {
@@ -333,20 +378,82 @@ pub fn parse_udp_tsv_row(
         bail!("Invalid UDP capture metadata");
     }
 
-    let unwrapped = unwrap_datagram(&payload, remote, envelope)?;
-    let segments = parse_segments(unwrapped.body)?;
-    Ok(ParsedUdpPacket {
+    let seconds = time.trunc() as i64;
+    let nanos = ((time.fract() * 1_000_000_000.0).round() as u32).min(999_999_999);
+    Ok(crate::npcap::ParsedRawUdpPacket {
         frame,
-        time,
+        time_secs: time,
+        observed_at: crate::npcap::epoch_to_iso_utc(seconds, nanos),
         iface,
         src: src_ip.to_string(),
         sport,
         dst: dst_ip.to_string(),
         dport,
-        endpoint: unwrapped.endpoint,
-        envelope: unwrapped.envelope,
-        segments,
+        data: payload,
     })
+}
+
+/// Strict verification of saved single-flow direct UDP rows. No device,
+/// connection lookup, application decoder or session files are opened.
+pub fn verify_saved_kcp(mut reader: impl std::io::BufRead) -> Result<serde_json::Value> {
+    use std::io::{BufRead, Read};
+    use anyhow::ensure;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let mut stream: Option<KcpStream> = None;
+    let mut binding = None;
+    let (mut frames, mut shards, mut emitted) = (0u64, 0u64, 0u64);
+    let mut digest = Sha256::new();
+    let mut completed = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = (&mut reader).take(200_000).read_line(&mut line)?;
+        if n == 0 { break; }
+        ensure!(n < 200_000, "Oversized UDP row");
+        let row = decode_udp_tsv(line.trim_end_matches(['\r', '\n']))?;
+        ensure!(row.frame > frames && row.iface == 0, "Invalid UDP frame order or interface");
+        frames = row.frame;
+        let packet = unwrap_datagram(&row.data, None, Some(KcpEnvelope::Direct))?;
+        let now = (row.time_secs * 1000.0) as u64;
+        if binding.is_none() {
+            let initial = parse_segments(packet.body)?;
+            binding = Some((row.src.clone(), row.sport, row.dst.clone(), row.dport, initial[0].conversation));
+        }
+        let (src, sport, dst, dport, conversation) = binding.as_ref().unwrap();
+        ensure!((src, *sport, dst, *dport) == (&row.src, row.sport, &row.dst, row.dport),
+            "Recording changed UDP endpoints");
+        if stream.is_none() {
+            let ordinary = parse_segments(packet.body)?;
+            ensure!(ordinary[0].conversation == *conversation, "Recording changed conversation");
+            let Some(first) = ordinary.iter().find(|s| s.command == 81) else { continue };
+            stream = Some(KcpStream::new(*conversation, first.sequence, 3000));
+        }
+        let ks = stream.as_mut().unwrap();
+        ks.tick(now)?;
+        let segments = ks.bound_segments(&packet, row.iface, row.time_secs, now)?
+            .ok_or_else(|| anyhow!("Unsupported direct datagram"))?;
+        if packet.body[4] & 0x80 != 0 {
+            shards += 1;
+            if let Some(seg) = segments.first() {
+                ensure!(completed.len() < 4096, "Too many groups for diagnostic summary");
+                completed.push(json!({"frame":frames,"partBytes":packet.body.len()-10,
+                    "segmentBytes":seg.data.len()+24}));
+            }
+        }
+        for seg in segments {
+            for chunk in ks.push(&seg, row.frame, row.observed_at.clone(), now)? {
+                emitted += 1;
+                digest.update(&chunk.data);
+            }
+        }
+    }
+    let ks = stream.ok_or_else(|| anyhow!("Missing KCP PUSH"))?;
+    ensure!(ks.pending_len() == 0, "Incomplete KCP recording");
+    Ok(json!({"passed":true,"lastFrame":frames,"emittedPushes":emitted,"shards":shards,
+        "completed":completed,"unresolved":ks.pending_len(),"bytes":ks.offset,
+        "transportSha256":hex::encode(digest.finalize())}))
 }
 
 #[derive(Debug, Clone)]

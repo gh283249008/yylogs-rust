@@ -2,6 +2,7 @@ pub mod align_late;
 pub mod block_stream;
 pub mod candidates;
 pub mod kcp_stream;
+mod kcp_fragments;
 pub mod late_attach;
 pub mod npcap;
 pub mod ordered_cipher;

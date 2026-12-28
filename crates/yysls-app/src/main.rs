@@ -113,6 +113,11 @@ fn dispatch() -> Result<()> {
         return verify::run_verify_saved_capture(&cap_dir, &out_dir);
     }
 
+    if args.get(1).is_some_and(|a| a == "--verify-kcp-rows") && args.len() == 2 {
+        let check = yysls_capture::kcp_stream::verify_saved_kcp(std::io::stdin().lock())?;
+        println!("{check}");
+        return Ok(());
+    }
     if let Some(source) = verify::resolve_arg_path(&args, "--verify-selection") {
         let selected: Vec<_> = args.windows(2).filter(|args| args[0] == "--battle")
             .map(|args| args[1].to_owned()).collect();
