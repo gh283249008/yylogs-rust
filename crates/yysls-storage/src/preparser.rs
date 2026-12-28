@@ -1318,7 +1318,7 @@ fn compute_historical_attribution(
                                 let ended = stream.current.as_ref().is_some_and(|c| c.end_ms.is_some());
                                 if ended || is_final {
                                     let raw_s = stream.snapshot(bundle, ctx.baseline, &personal_engine);
-                                    let applied = recorded.apply(
+                                    let mut applied = recorded.apply(
                                         &mut stream,
                                         raw_s,
                                         bundle,
@@ -1326,10 +1326,6 @@ fn compute_historical_attribution(
                                         &personal_engine,
                                     );
                                     if applied.status == "estimated" {
-                                        let v = applied.to_record(
-                                            bundle, ctx.baseline, &ctx.published_at,
-                                            stream.current.as_ref().map(|f| f.transport_gaps),
-                                        )?;
                                         let pt = json!({
                                             "observedAt": applied.through_observed_at,
                                             "status": applied.status,
@@ -1341,6 +1337,17 @@ fn compute_historical_attribution(
                                         });
                                         series_map.entry(bid.clone()).or_default().push(pt);
                                         if is_final {
+                                            // Keep the original capture mode as source metadata.
+                                            // The enclosing revision still identifies saved replay.
+                                            if let Some(mode) = first_source.and_then(|s| s["mode"].as_str())
+                                                .filter(|m| matches!(*m, "live" | "replay"))
+                                            {
+                                                applied.mode = mode.to_owned();
+                                            }
+                                            let v = applied.to_record(
+                                                bundle, ctx.baseline, &ctx.published_at,
+                                                stream.current.as_ref().map(|f| f.transport_gaps),
+                                            )?;
                                             results.insert(bid.clone(), v);
                                         }
                                     }

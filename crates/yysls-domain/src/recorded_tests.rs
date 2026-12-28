@@ -189,3 +189,80 @@ fn live_or_conflicting_late_counters_do_not_advance_the_pull() {
     assert!(f.stream.observe_archived_statistic(&late, catalog, &presets, Some(&clock)));
     assert_eq!(f.stream.current.as_ref().unwrap().stat_history.len(), 3);
 }
+
+#[test]
+fn buff_interval_keeps_missing_unknown_and_false_distinct() {
+    let mut f = Fixture::new(2000, None);
+    let mut buff = update(1870156, 20, "apply_candidate", "dealer");
+    let bundle = &f.cfg.rdps_legacy;
+    f.stream.observe_buff(&buff, bundle, &f.engine);
+    let row = |stream: &SimpleRdpsStream| {
+        serde_json::to_value(stream.buff_history.last().unwrap()).unwrap()
+    };
+    assert!(row(&f.stream).get("resourceChangeSuccess").is_none());
+    buff["kind"] = json!("update");
+    buff["observedAt"] = json!("2026-01-01T00:00:03Z");
+    buff["resourceChangeSuccess"] = JsonValue::Null;
+    f.stream.observe_buff(&buff, bundle, &f.engine);
+    assert_eq!(row(&f.stream).get("resourceChangeSuccess"), Some(&JsonValue::Null));
+    buff["observedAt"] = json!("2026-01-01T00:00:04Z");
+    buff["resourceChangeSuccess"] = json!(false);
+    f.stream.observe_buff(&buff, bundle, &f.engine);
+    assert_eq!(row(&f.stream)["resourceChangeSuccess"], false);
+}
+
+#[test]
+fn only_one_uninterrupted_start_cause_is_accepted() {
+    let mut p = policy(2000);
+    p.models.get_mut("20").unwrap().starts = Some(serde_json::from_value(json!([
+        {"buffNo":17, "order":"after", "cause":"stack", "removalStacks":7, "includeApply":false}
+    ])).unwrap());
+    let run = |stacks: u64, interrupted: bool, duplicate: bool| {
+        let mut tracker = RecordedDamageTracker::new(Some(p.clone()));
+        tracker.observe_buff(&update(17, 10, "apply_candidate", "dealer"));
+        if interrupted {
+            tracker.observe_buff(&update(17, 15, "snapshot", "dealer"));
+        }
+        tracker.observe_buff(&update(20, 20, "apply_candidate", "dealer"));
+        let mut remove = update(17, 20, "remove_candidate", "dealer");
+        remove["sequence"] = json!(21);
+        remove["charge_level"] = json!(stacks);
+        tracker.observe_buff(&remove);
+        if duplicate {
+            tracker.observe_buff(&remove);
+        }
+        tracker.observe_buff(&update(20, 40, "remove_candidate", "dealer"));
+        tracker.context.bounds(&tracker.windows[0], &p.models["20"])
+    };
+    assert_eq!(run(7, false, false).unwrap()["cause"], "stack");
+    assert!(run(6, false, false).is_none());
+    assert!(run(7, true, false).is_none());
+    assert!(run(7, false, true).is_none());
+}
+
+#[test]
+fn duplicate_or_out_of_order_exclusions_never_fill_a_residual() {
+    for record in [34, 33] {
+        let mut f = Fixture::new(2000, Some("dealer"));
+        f.tracker.observe_damage(&f.stream, 1, "dealer", "dealer", 10.0, None,
+            "2026-01-01T00:00:03Z", Some(record), Some(2), &f.engine);
+        let result = f.report(detail());
+        assert!(result["transfers"].as_array().unwrap().is_empty());
+        assert_eq!(result["coverage"]["recordedDamage"]["rejected"][0]["reason"],
+            "nonunique-or-missing-residual");
+    }
+}
+
+#[test]
+fn no_aggregate_substitution_after_a_gap_or_a_partial_model() {
+    let mut f = Fixture::new(100, None);
+    f.stream.current.as_mut().unwrap().history_incomplete = true;
+    let result = f.report(detail());
+    assert!(result["coverage"].get("recordedDamage").is_none());
+    f.stream.current.as_mut().unwrap().history_incomplete = false;
+    let mut summary = detail();
+    summary["actors"][0]["targets"][0]["categories"]["damage"]["skills"][0]["amount"] = json!(55);
+    let result = f.report(summary);
+    assert!(result["transfers"].as_array().unwrap().is_empty());
+    assert!(result["coverage"]["recordedDamage"].get("wholeSources").is_none());
+}

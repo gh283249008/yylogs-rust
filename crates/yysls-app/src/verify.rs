@@ -412,16 +412,7 @@ pub fn run_verify_saved_capture(
     let parsed_res = create_parsed_from_source(&raw_pkg, &parsed_pkg, None, true, &prep_ctx, |_| {})?;
     let parsed_info = inspect_package(&parsed_pkg, &limits)?;
     if retry {
-        // Start with freshly loaded rules and a fresh reader, as after restarting
-        // the uploader. Reuse only the original preparation timestamp.
-        let reloaded = AppConfigBundle::load(&resources_root)?;
-        let mut again = crate::package_jobs::preparse_context(&reloaded);
-        again.published_at.clone_from(&prep_ctx.published_at);
-        create_parsed_from_source(&raw_pkg, &second, None, false, &again, |_| {})?;
-        let repeated = inspect_package(&second, &limits)?;
-        anyhow::ensure!(parsed_info.fingerprint == repeated.fingerprint
-            && parsed_info.verified_payload_sha256(|| false)? == repeated.verified_payload_sha256(|| false)?,
-            "重新预解析未能复现同一份上传数据");
+        verify_rebuild(&raw_pkg, &second, &parsed_info, &prep_ctx.published_at)?;
     } else {
         parsed_info.verify_members(|| false)?;
     }
@@ -595,24 +586,50 @@ pub fn verify_all_schema_dictionaries() -> Result<Value> {
     }))
 }
 
+fn verify_rebuild(
+    raw: &Path,
+    second: &Path,
+    first: &yysls_storage::yylogs_pkg::PackageInfo,
+    prepared_at: &str,
+) -> Result<()> {
+    // Reload the rules and reader as after restarting the uploader.
+    // Only the original preparation time is shared between runs.
+    let reloaded = AppConfigBundle::load(&resolve_resources_root())?;
+    let mut again = crate::package_jobs::preparse_context(&reloaded);
+    again.published_at = prepared_at.to_owned();
+    create_parsed_from_source(raw, second, None, false, &again, |_| {})?;
+    let repeated = inspect_package(second, &again.limits)?;
+    anyhow::ensure!(first.fingerprint == repeated.fingerprint
+        && first.verified_payload_sha256(|| false)? == repeated.verified_payload_sha256(|| false)?,
+        "重新预解析未能复现同一份上传数据");
+    Ok(())
+}
+
 /// Reuse a sealed selection for repeatable comparisons without copying its
 /// raw data for every build. The caller supplies an unused report directory.
-pub fn run_verify_preparse(source: &Path, output: &Path) -> Result<()> {
+pub fn run_verify_preparse(source: &Path, output: &Path, retry: bool) -> Result<()> {
     let bundle = AppConfigBundle::load(&resolve_resources_root())?;
     let limits = UploadFormatLimits::from(&bundle.upload_format);
     let report = output.join("replay.parsed.yylogs");
-    anyhow::ensure!(!report.try_exists()?, "choose an unused output directory");
+    let second = output.join("verify-retry.parsed.yylogs");
+    anyhow::ensure!(!report.try_exists()? && (!retry || !second.try_exists()?),
+        "choose an unused output directory");
     let index = inspect_package(source, &limits)?;
     index.verify_members(|| false)?;
     let ctx = crate::package_jobs::preparse_context(&bundle);
     let parsed = create_parsed_from_source(source, &report, None, false, &ctx, |_| {})?;
     let info = inspect_package(&report, &limits)?;
-    info.verify_members(|| false)?;
+    if retry {
+        verify_rebuild(source, &second, &info, &ctx.published_at)?;
+    } else {
+        info.verify_members(|| false)?;
+    }
     let is_battle = |p: &&String| p.starts_with("battles/") && p.ends_with("/battle.json");
     let source_ids: std::collections::BTreeSet<_> = index.by_path.keys().filter(is_battle).collect();
     let report_ids: std::collections::BTreeSet<_> = info.by_path.keys().filter(is_battle).collect();
     anyhow::ensure!(!source_ids.is_empty() && source_ids == report_ids, "replay fight mismatch");
-    println!("{}", json!({"passed":true, "fights":source_ids.len(), "parsedBytes":parsed.bytes}));
+    println!("{}", json!({"passed":true, "fights":source_ids.len(),
+        "parsedBytes":parsed.bytes, "verifiedRetry":retry}));
     Ok(())
 }
 

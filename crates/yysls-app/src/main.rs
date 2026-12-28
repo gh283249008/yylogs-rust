@@ -123,7 +123,8 @@ fn dispatch() -> Result<()> {
     if let Some(source) = verify::resolve_arg_path(&args, "--verify-preparse") {
         let output = verify::resolve_arg_path(&args, "--out")
             .ok_or_else(|| anyhow::anyhow!("--verify-preparse requires --out"))?;
-        return verify::run_verify_preparse(&source, &output);
+        let retry = args.iter().any(|arg| arg == "--verify-retry");
+        return verify::run_verify_preparse(&source, &output, retry);
     }
     if let Some(source) = verify::resolve_arg_path(&args, "--verify-selection") {
         let selected: Vec<_> = args.windows(2).filter(|args| args[0] == "--battle")

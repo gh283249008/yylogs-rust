@@ -74,7 +74,9 @@ pub struct BuffIntervalRecord {
     #[serde(rename = "charge_level", alias = "chargeLevel")]
     pub charge_level: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub resource_change_success: Option<bool>,
+    // Absent in old schemas, explicitly null for an observed but unknown
+    // resource change, or a measured true/false value.
+    pub resource_change_success: Option<Option<bool>>,
     pub ambiguous_stack_owner: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_providers: Option<Vec<String>>,
@@ -262,7 +264,11 @@ impl AttributionEstimateSnapshot {
         record["conservation"] = json!({
             "unit": "damage", "totalGiven": self.total_given, "totalTaken": self.total_taken,
             "givenTakenError": self.total_given - self.total_taken,
-            "rdpsDamageError": allocated - raw,
+            "rdpsDamageError": if self.recorded_damage.is_some() {
+                self.total_given - self.total_taken
+            } else {
+                allocated - raw
+            },
         });
         let timing = "statistic-jump-buff-snapshot-estimate";
         let mut gaps = serde_json::to_value(&self.gap_seconds)?;
@@ -474,7 +480,10 @@ impl SimpleRdpsStream {
         }
     }
 
-    fn open_history_interval(&mut self, key: &str, buff: &ActiveBuffEffect, start_ms: f64) {
+    fn open_history_interval(
+        &mut self, key: &str, buff: &ActiveBuffEffect, start_ms: f64,
+        resource_change_success: Option<Option<bool>>,
+    ) {
         *self
             .buff_revisions
             .entry(buff.target_actor_hash.clone())
@@ -488,7 +497,7 @@ impl SimpleRdpsStream {
             source_actor_hash: buff.source_actor_hash.clone(),
             target_actor_hash: buff.target_actor_hash.clone(),
             charge_level: buff.charge_level,
-            resource_change_success: buff.resource_change_success,
+            resource_change_success,
             ambiguous_stack_owner: buff.ambiguous_stack_owner,
             chain_providers: buff.chain_providers.clone(),
             stack_parts: buff.stack_parts.clone(),
@@ -947,7 +956,11 @@ impl SimpleRdpsStream {
             self.buff_revisions = revs;
         }
 
-        let changed = refresh
+        let resource_success = e.get("resourceChangeSuccess").map(JsonValue::as_bool);
+        let provenance_changed = self.open_buff_history.get(&key)
+            .and_then(|i| self.buff_history.get(*i))
+            .is_some_and(|iv| iv.resource_change_success != resource_success);
+        let changed = refresh || provenance_changed
             || (self.is_current_v49
                 && next.chain_providers.is_some()
                 && (prior.as_ref().and_then(|p| p.chain_providers.as_ref())
@@ -981,7 +994,7 @@ impl SimpleRdpsStream {
             }
         }
         if changed {
-            self.open_history_interval(&key, &next, t);
+            self.open_history_interval(&key, &next, t, resource_success);
         }
     }
 
