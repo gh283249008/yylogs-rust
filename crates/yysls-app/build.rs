@@ -79,6 +79,51 @@ fn build_icon_res(ico_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(res)
 }
 
+const APP_MANIFEST_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="0.6.0.0" processorArchitecture="*" name="YyslsLogs.Native" type="win32"/>
+  <description>Yysls Logs Native Rust Collector and Uploader</description>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#;
+
+fn build_combined_res(ico_bytes: Option<&[u8]>) -> Vec<u8> {
+    let mut res = ico_bytes
+        .and_then(build_icon_res)
+        .unwrap_or_else(|| {
+            let mut empty = Vec::with_capacity(APP_MANIFEST_XML.len() + 128);
+            empty.extend_from_slice(&0u32.to_le_bytes());
+            empty.extend_from_slice(&32u32.to_le_bytes());
+            empty.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            empty.extend_from_slice(&0x0000u16.to_le_bytes());
+            empty.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            empty.extend_from_slice(&0x0000u16.to_le_bytes());
+            empty.extend_from_slice(&[0u8; 16]);
+            empty
+        });
+    // RT_MANIFEST = 24, CREATEPROCESS_MANIFEST_RESOURCE_ID = 1
+    push_res_entry(&mut res, 24, 1, APP_MANIFEST_XML);
+    res
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -86,19 +131,16 @@ fn main() {
     if target_os != "windows" || target_env != "msvc" {
         return;
     }
-    let Some(ico_path) = find_icon_path() else {
-        return;
-    };
-    println!("cargo:rerun-if-changed={}", ico_path.display());
-    let Ok(ico_bytes) = fs::read(&ico_path) else {
-        return;
-    };
-    let Some(res_bytes) = build_icon_res(&ico_bytes) else {
-        return;
-    };
+    let ico_bytes = find_icon_path().and_then(|ico_path| {
+        println!("cargo:rerun-if-changed={}", ico_path.display());
+        fs::read(&ico_path).ok()
+    });
+    let res_bytes = build_combined_res(ico_bytes.as_deref());
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let res_path: PathBuf = Path::new(&out_dir).join("yysls-app-icon.res");
+    let res_path: PathBuf = Path::new(&out_dir).join("yysls-app-resources.res");
     if fs::write(&res_path, res_bytes).is_ok() {
         println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        // Instruct MSVC linker not to auto-generate a conflicting default manifest
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
     }
 }

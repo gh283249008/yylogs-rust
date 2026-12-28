@@ -17,9 +17,9 @@ use yysls_domain::buff_monitor::{BuffMonitorSnapshot, MonitorBuffItem};
 use yysls_domain::combat_model::{CombatModel, OverlayActorRow, OverlayEncounterView, SchoolDisplayTracker};
 use yysls_domain::personal_buffs::PersonalBuffEngine;
 use yysls_overlay::{
-    compute_buff_bounds, render_boss_hp_overlay, render_buff_overlay, render_main_overlay,
-    BossHpOverlayState, BuffOverlayState, D2dContext, MainOverlayState, MainOverlayTab,
-    BOSS_HP_WIN_HEIGHT,
+    compute_buff_bounds, render_boss_hp_overlay, render_buff_overlay,
+    render_buff_settings_preview_png, render_main_overlay, BossHpOverlayState, BuffOverlayState,
+    D2dContext, MainOverlayState, MainOverlayTab, BOSS_HP_WIN_HEIGHT,
 };
 use yysls_storage::{
     create_parsed_from_source, create_upload_package, inspect_package, PreparserContext,
@@ -27,6 +27,7 @@ use yysls_storage::{
 };
 
 use crate::collector_engine::resolve_resources_root;
+use crate::uploader_ui::render_uploader_preview_png;
 
 /// Headless Direct2D UI verification: renders all overlays (Main DPS, Main Qi, Main Mechanic row,
 /// Buff unlocked, Buff locked transparent, Boss HP normal + 愁铃客 split + Qi + markers) to PNGs!
@@ -331,9 +332,14 @@ pub fn run_verify_ui(out_dir: &Path) -> Result<()> {
     render_boss_hp_overlay(&ctx, &mut surf, 780, BOSS_HP_WIN_HEIGHT as u32, &boss_split)?;
     surf.save_png(&out_dir.join("boss-hp-split.png"))?;
 
+    // 5. Modern dark Buff Settings dialog & Uploader Workbench previews
+    render_buff_settings_preview_png(&out_dir.join("buff-settings.png"))?;
+    let res_root = resolve_resources_root();
+    render_uploader_preview_png(&res_root, &out_dir.join("uploader-workbench.png"))?;
+
     let report = json!({
         "passed": true,
-        "renderer": "Direct2D-1.0 + DirectWrite + WIC",
+        "renderer": "Direct2D-1.0 + DirectWrite + WIC + Obsidian Dark Win32",
         "files": [
             "main-dps.png",
             "main-dps-given-taken.png",
@@ -341,7 +347,9 @@ pub fn run_verify_ui(out_dir: &Path) -> Result<()> {
             "buff-unlocked.png",
             "buff-locked.png",
             "boss-hp-normal.png",
-            "boss-hp-split.png"
+            "boss-hp-split.png",
+            "buff-settings.png",
+            "uploader-workbench.png"
         ]
     });
     fs::write(

@@ -2,6 +2,7 @@ pub mod boss_hp_overlay;
 pub mod buff_overlay;
 pub mod buff_settings;
 pub mod d2d;
+pub mod dark_theme;
 pub mod main_overlay;
 pub mod tray;
 pub mod window_util;
@@ -16,7 +17,8 @@ pub use buff_overlay::{
     BuffOverlayState,
 };
 pub use buff_settings::{
-    open_buff_settings_dialog, BuffCatalogEntry, BuffSettingsInput, BuffSettingsResult,
+    open_buff_settings_dialog, render_buff_settings_preview_png, BuffCatalogEntry,
+    BuffSettingsInput, BuffSettingsResult,
 };
 pub use d2d::{D2dContext, LayeredSurface};
 pub use main_overlay::{

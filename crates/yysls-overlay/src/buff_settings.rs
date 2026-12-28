@@ -1,22 +1,39 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::Result;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontW, GetStockObject, DEFAULT_GUI_FONT, HBRUSH};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, FillRect, InvalidateRect, SetBkColor, SetTextColor, HDC, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL,
-    IDC_ARROW, LBS_NOTIFY, LB_ADDSTRING, LB_DELETESTRING, LB_GETCURSEL, LB_RESETCONTENT, MSG,
-    SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PeekMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, UpdateWindow,
+    BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT,
+    EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, LBS_HASSTRINGS,
+    LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    LB_SETITEMHEIGHT, MSG, PM_REMOVE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use yysls_domain::buff_monitor::MonitorSelectionItem;
 
+use crate::dark_theme::{
+    apply_dark_control_theme, apply_dark_window_chrome, capture_hwnd_to_png,
+    center_window_on_owner, draw_dark_button, draw_dark_list_row_bg, draw_hline,
+    draw_list_row_right_tag, draw_pill, draw_round_box, draw_text_line, set_edit_placeholder,
+    ButtonVariant, DarkGdiResources, COL_BG_CARD, COL_BG_HEADER, COL_BG_INPUT, COL_BG_WINDOW,
+    COL_BORDER_CARD, COL_BORDER_DIVIDER, COL_BORDER_INPUT, COL_BOSS_BG, COL_BOSS_BORDER,
+    COL_BOSS_TEXT, COL_GOLD, COL_SELF_BG, COL_SELF_BORDER, COL_SELF_TEXT, COL_TEXT_MUTED,
+    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+};
 use crate::window_util::{msg_warn, pick_folder, scale_px, to_wide, window_dpi_scale};
 
 #[derive(Debug, Clone)]
@@ -46,12 +63,17 @@ struct DialogState {
     catalog: Vec<BuffCatalogEntry>,
     subjects: Vec<(String, String)>,
     draft: Vec<MonitorSelectionItem>,
-    suggestions: Vec<String>,
+    suggestions: Vec<usize>, // indices into catalog
+    scope_target: &'static str, // "self" | "boss"
     new_folder: Option<PathBuf>,
+    folder_display: String,
     saved: bool,
     chosen_subject: Option<String>,
+    dpi_scale: f32,
+    gdi: DarkGdiResources,
     hwnd_subject: HWND,
-    hwnd_scope: HWND,
+    hwnd_scope_self: HWND,
+    hwnd_scope_boss: HWND,
     hwnd_search: HWND,
     hwnd_suggest: HWND,
     hwnd_choices: HWND,
@@ -63,7 +85,8 @@ thread_local! {
 }
 
 const ID_SUBJECT: i32 = 101;
-const ID_SCOPE: i32 = 102;
+const ID_SCOPE_SELF: i32 = 102;
+const ID_SCOPE_BOSS: i32 = 112;
 const ID_SEARCH: i32 = 103;
 const ID_ADD: i32 = 104;
 const ID_SUGGEST: i32 = 105;
@@ -73,6 +96,10 @@ const ID_REMOVE: i32 = 108;
 const ID_FOLDER: i32 = 109;
 const ID_SAVE: i32 = 110;
 const ID_CANCEL: i32 = 111;
+
+const POPULAR_NAMES: &[&str] = &[
+    "烁鼓", "崩解", "连中", "增伤", "易伤", "破竹", "会心", "血祭", "霖", "断石",
+];
 
 fn get_edit_text(hwnd: HWND) -> String {
     unsafe {
@@ -86,31 +113,50 @@ fn get_edit_text(hwnd: HWND) -> String {
     }
 }
 
-fn format_item_label(catalog: &[BuffCatalogEntry], item: &MonitorSelectionItem) -> String {
-    let scope = if item.target == "boss" {
-        "[Boss Debuff] "
-    } else {
-        "[自身 Buff] "
-    };
-    if let Some(entry) = catalog
-        .iter()
-        .find(|e| e.key == item.key || e.ids.iter().any(|id| id == &item.key))
-    {
-        if entry.ids.len() > 1 {
-            format!("{scope}{}（全部 {} 个 ID）", entry.name, entry.ids.len())
-        } else {
-            format!("{scope}{} · {}", entry.name, entry.ids.first().map(String::as_str).unwrap_or(&entry.key))
+/// Canonicalizes & deduplicates saved selection entries against the grouped Buff catalog
+/// so legacy multi-ID entries (e.g. 3 raw IDs of "连中") never appear as duplicates.
+fn normalize_selection_with_catalog(
+    raw: &[MonitorSelectionItem],
+    catalog: &[BuffCatalogEntry],
+) -> Vec<MonitorSelectionItem> {
+    let mut out: Vec<MonitorSelectionItem> = Vec::new();
+    for item in raw {
+        let target = if item.target == "boss" { "boss" } else { "self" };
+        let canonical_key = catalog
+            .iter()
+            .find(|e| e.key == item.key || e.ids.iter().any(|id| id == &item.key))
+            .map(|e| e.key.clone())
+            .unwrap_or_else(|| item.key.clone());
+        if !out
+            .iter()
+            .any(|x| x.key == canonical_key && x.target == target)
+        {
+            out.push(MonitorSelectionItem {
+                key: canonical_key,
+                target: target.to_string(),
+            });
         }
-    } else {
-        format!("{scope}ID {}", item.key)
     }
+    out
+}
+
+fn resolve_entry<'a>(
+    catalog: &'a [BuffCatalogEntry],
+    key: &str,
+) -> Option<&'a BuffCatalogEntry> {
+    catalog
+        .iter()
+        .find(|e| e.key == key || e.ids.iter().any(|id| id == key))
 }
 
 fn refresh_choices_list(st: &DialogState) {
     unsafe {
         SendMessageW(st.hwnd_choices, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
         for item in &st.draft {
-            let w = to_wide(&format_item_label(&st.catalog, item));
+            let label = resolve_entry(&st.catalog, &item.key)
+                .map(|e| e.name.as_str())
+                .unwrap_or(&item.key);
+            let w = to_wide(label);
             SendMessageW(
                 st.hwnd_choices,
                 LB_ADDSTRING,
@@ -127,39 +173,456 @@ fn refresh_suggestions(st: &mut DialogState) {
     unsafe {
         SendMessageW(st.hwnd_suggest, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
     }
+
     if q.is_empty() {
-        return;
+        // Show curated popular buffs first, then remaining grouped entries so list is immediately helpful
+        for &pop in POPULAR_NAMES {
+            if let Some(idx) = st.catalog.iter().position(|e| e.name == pop) {
+                if !st.suggestions.contains(&idx) {
+                    st.suggestions.push(idx);
+                }
+            }
+        }
+        for (idx, _) in st.catalog.iter().enumerate() {
+            if st.suggestions.len() >= 40 {
+                break;
+            }
+            if !st.suggestions.contains(&idx) {
+                st.suggestions.push(idx);
+            }
+        }
+    } else {
+        let numeric = q.bytes().all(|b| b.is_ascii_digit());
+        // Exact matches first, then substring matches
+        for (idx, entry) in st.catalog.iter().enumerate() {
+            if entry.name == q || (numeric && entry.ids.iter().any(|id| id == &q)) {
+                st.suggestions.push(idx);
+            }
+        }
+        for (idx, entry) in st.catalog.iter().enumerate() {
+            if st.suggestions.len() >= 40 {
+                break;
+            }
+            if st.suggestions.contains(&idx) {
+                continue;
+            }
+            let matches = entry.name.contains(&q)
+                || (numeric && entry.ids.iter().any(|id| id.starts_with(&q)));
+            if matches {
+                st.suggestions.push(idx);
+            }
+        }
     }
-    let numeric = q.bytes().all(|b| b.is_ascii_digit());
-    let mut added = 0usize;
-    for entry in &st.catalog {
-        let matches = entry.name.contains(&q)
-            || (numeric && entry.ids.iter().any(|id| id.starts_with(&q)));
-        if matches {
-            st.suggestions.push(entry.key.clone());
-            let label = if entry.ids.len() > 1 {
-                format!("{}（{} 个 ID）", entry.name, entry.ids.len())
+
+    unsafe {
+        for &idx in &st.suggestions {
+            let w = to_wide(&st.catalog[idx].name);
+            SendMessageW(
+                st.hwnd_suggest,
+                LB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(w.as_ptr() as isize),
+            );
+        }
+        if !st.suggestions.is_empty() {
+            SendMessageW(st.hwnd_suggest, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn paint_settings_window(hwnd: HWND, hdc: HDC, st: &DialogState) {
+    let sx = |v: i32| scale_px(v, st.dpi_scale);
+    let mut cli = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut cli);
+        FillRect(hdc, &cli, st.gdi.br_window);
+    }
+
+    // Header band
+    let header_rc = RECT {
+        left: 0,
+        top: 0,
+        right: cli.right,
+        bottom: sx(58),
+    };
+    unsafe {
+        FillRect(hdc, &header_rc, st.gdi.br_header);
+    }
+    draw_hline(hdc, 0, cli.right, sx(58), COL_BORDER_DIVIDER);
+    // Gold vertical bar accent
+    draw_round_box(
+        hdc,
+        RECT {
+            left: sx(18),
+            top: sx(15),
+            right: sx(22),
+            bottom: sx(43),
+        },
+        sx(2),
+        COL_GOLD,
+        COL_GOLD,
+    );
+    draw_text_line(
+        hdc,
+        st.gdi.font_title,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: sx(32),
+            top: sx(10),
+            right: cli.right - sx(18),
+            bottom: sx(33),
+        },
+        "自选 Buff / Debuff 与记录设置",
+        0,
+    );
+    draw_text_line(
+        hdc,
+        st.gdi.font_small,
+        COL_TEXT_MUTED,
+        RECT {
+            left: sx(32),
+            top: sx(33),
+            right: cli.right - sx(18),
+            bottom: sx(50),
+        },
+        "同名状态自动合并 · 自身 Buff 与 Boss Debuff 分开监控",
+        0,
+    );
+
+    let card_l = sx(16);
+    let card_r = cli.right - sx(16);
+    let card_rad = sx(10);
+
+    // Card 1: 本人角色
+    draw_round_box(
+        hdc,
+        RECT {
+            left: card_l,
+            top: sx(70),
+            right: card_r,
+            bottom: sx(122),
+        },
+        card_rad,
+        COL_BG_CARD,
+        COL_BORDER_CARD,
+    );
+    draw_text_line(
+        hdc,
+        st.gdi.font_section,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: sx(30),
+            top: sx(79),
+            right: sx(220),
+            bottom: sx(99),
+        },
+        "本人角色",
+        0,
+    );
+    draw_text_line(
+        hdc,
+        st.gdi.font_small,
+        COL_TEXT_MUTED,
+        RECT {
+            left: sx(30),
+            top: sx(99),
+            right: sx(220),
+            bottom: sx(115),
+        },
+        "仅本次采集会话生效",
+        0,
+    );
+
+    // Card 2: 添加监控状态
+    draw_round_box(
+        hdc,
+        RECT {
+            left: card_l,
+            top: sx(134),
+            right: card_r,
+            bottom: sx(336),
+        },
+        card_rad,
+        COL_BG_CARD,
+        COL_BORDER_CARD,
+    );
+    draw_text_line(
+        hdc,
+        st.gdi.font_section,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: sx(30),
+            top: sx(144),
+            right: sx(240),
+            bottom: sx(164),
+        },
+        "添加监控状态",
+        0,
+    );
+    draw_text_line(
+        hdc,
+        st.gdi.font_small,
+        COL_TEXT_MUTED,
+        RECT {
+            left: sx(145),
+            top: sx(145),
+            right: card_r - sx(14),
+            bottom: sx(164),
+        },
+        "点击对象标签切换 · 双击候选列表快速添加",
+        windows::Win32::Graphics::Gdi::DT_RIGHT.0,
+    );
+
+    // Sleek rounded input frame around search EDIT
+    let search_focused = unsafe { GetFocus() } == st.hwnd_search;
+    draw_round_box(
+        hdc,
+        RECT {
+            left: sx(196),
+            top: sx(171),
+            right: sx(470),
+            bottom: sx(201),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        if search_focused {
+            COL_GOLD
+        } else {
+            COL_BORDER_INPUT
+        },
+    );
+    // Border frame around suggestion listbox
+    draw_round_box(
+        hdc,
+        RECT {
+            left: sx(29),
+            top: sx(209),
+            right: card_r - sx(13),
+            bottom: sx(324),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        COL_BORDER_CARD,
+    );
+
+    // Card 3: 已选监控状态
+    draw_round_box(
+        hdc,
+        RECT {
+            left: card_l,
+            top: sx(348),
+            right: card_r,
+            bottom: sx(542),
+        },
+        card_rad,
+        COL_BG_CARD,
+        COL_BORDER_CARD,
+    );
+    let sel_title = format!("已选监控状态（共 {} 项）", st.draft.len());
+    draw_text_line(
+        hdc,
+        st.gdi.font_section,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: sx(30),
+            top: sx(358),
+            right: sx(300),
+            bottom: sx(378),
+        },
+        &sel_title,
+        0,
+    );
+    draw_text_line(
+        hdc,
+        st.gdi.font_small,
+        COL_TEXT_MUTED,
+        RECT {
+            left: sx(250),
+            top: sx(359),
+            right: card_r - sx(14),
+            bottom: sx(378),
+        },
+        "选中后可在右侧切换对象或移除",
+        windows::Win32::Graphics::Gdi::DT_RIGHT.0,
+    );
+    // Border frame around choices listbox
+    draw_round_box(
+        hdc,
+        RECT {
+            left: sx(29),
+            top: sx(384),
+            right: sx(452),
+            bottom: sx(529),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        COL_BORDER_CARD,
+    );
+
+    // Footer separator
+    draw_hline(hdc, 0, cli.right, sx(554), COL_BORDER_DIVIDER);
+}
+
+fn draw_settings_item(dis: &DRAWITEMSTRUCT, st: &DialogState) -> bool {
+    let id = dis.CtlID as i32;
+    let sx = |v: i32| scale_px(v, st.dpi_scale);
+
+    match id {
+        ID_SCOPE_SELF => {
+            let var = if st.scope_target == "self" {
+                ButtonVariant::SelfScopeActive
+            } else {
+                ButtonVariant::Quiet
+            };
+            draw_dark_button(dis, "自身 Buff", var, st.gdi.font_badge, COL_BG_CARD, st.dpi_scale, false);
+            true
+        }
+        ID_SCOPE_BOSS => {
+            let var = if st.scope_target == "boss" {
+                ButtonVariant::BossScopeActive
+            } else {
+                ButtonVariant::Quiet
+            };
+            draw_dark_button(dis, "Boss Debuff", var, st.gdi.font_badge, COL_BG_CARD, st.dpi_scale, false);
+            true
+        }
+        ID_ADD => {
+            draw_dark_button(dis, "+ 添加", ButtonVariant::Secondary, st.gdi.font_body_bold, COL_BG_CARD, st.dpi_scale, false);
+            true
+        }
+        ID_TOGGLE_SCOPE => {
+            draw_dark_button(dis, "切换对象", ButtonVariant::Secondary, st.gdi.font_body, COL_BG_CARD, st.dpi_scale, false);
+            true
+        }
+        ID_REMOVE => {
+            draw_dark_button(dis, "移除所选", ButtonVariant::Danger, st.gdi.font_body, COL_BG_CARD, st.dpi_scale, false);
+            true
+        }
+        ID_FOLDER => {
+            let lbl = format!("记录目录：{}", st.folder_display);
+            draw_dark_button(dis, &lbl, ButtonVariant::Quiet, st.gdi.font_small, COL_BG_WINDOW, st.dpi_scale, true);
+            true
+        }
+        ID_SAVE => {
+            draw_dark_button(dis, "保存设置", ButtonVariant::Primary, st.gdi.font_body_bold, COL_BG_WINDOW, st.dpi_scale, false);
+            true
+        }
+        ID_CANCEL => {
+            draw_dark_button(dis, "取消", ButtonVariant::Quiet, st.gdi.font_body, COL_BG_WINDOW, st.dpi_scale, false);
+            true
+        }
+        ID_SUGGEST => {
+            let idx = dis.itemID as usize;
+            if dis.itemID == u32::MAX || idx >= st.suggestions.len() {
+                return true;
+            }
+            let entry = &st.catalog[st.suggestions[idx]];
+            let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+            draw_dark_list_row_bg(dis.hDC, dis.rcItem, idx, selected, st.dpi_scale);
+
+            let right_tag = if entry.ids.len() > 1 {
+                format!("全部 {} 个 ID", entry.ids.len())
             } else {
                 format!(
-                    "{} · {}",
-                    entry.name,
+                    "ID {}",
                     entry.ids.first().map(String::as_str).unwrap_or(&entry.key)
                 )
             };
-            let w = to_wide(&label);
-            unsafe {
-                SendMessageW(
-                    st.hwnd_suggest,
-                    LB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(w.as_ptr() as isize),
-                );
-            }
-            added += 1;
-            if added >= 30 {
-                break;
-            }
+            draw_list_row_right_tag(
+                dis.hDC,
+                st.gdi.font_small,
+                dis.rcItem,
+                sx(12),
+                &right_tag,
+                if selected { COL_GOLD } else { COL_TEXT_MUTED },
+            );
+            let name_rc = RECT {
+                left: dis.rcItem.left + sx(12),
+                top: dis.rcItem.top,
+                right: dis.rcItem.right - sx(115),
+                bottom: dis.rcItem.bottom,
+            };
+            draw_text_line(
+                dis.hDC,
+                if selected { st.gdi.font_body_bold } else { st.gdi.font_body },
+                COL_TEXT_PRIMARY,
+                name_rc,
+                &entry.name,
+                0,
+            );
+            true
         }
+        ID_CHOICES => {
+            let idx = dis.itemID as usize;
+            if dis.itemID == u32::MAX || idx >= st.draft.len() {
+                return true;
+            }
+            let item = &st.draft[idx];
+            let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+            draw_dark_list_row_bg(dis.hDC, dis.rcItem, idx, selected, st.dpi_scale);
+
+            let is_boss = item.target == "boss";
+            let (pill_txt, pill_bg, pill_bd, pill_fg) = if is_boss {
+                ("Boss Debuff", COL_BOSS_BG, COL_BOSS_BORDER, COL_BOSS_TEXT)
+            } else {
+                ("自身 Buff", COL_SELF_BG, COL_SELF_BORDER, COL_SELF_TEXT)
+            };
+            let pill_h = sx(20);
+            let pill_y = dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top - pill_h) / 2);
+            let pill_w = draw_pill(
+                dis.hDC,
+                st.gdi.font_badge,
+                dis.rcItem.left + sx(10),
+                pill_y,
+                pill_h,
+                sx(7),
+                sx(4),
+                pill_txt,
+                pill_bg,
+                pill_bd,
+                pill_fg,
+            );
+
+            let (name_str, meta_str) = if let Some(entry) = resolve_entry(&st.catalog, &item.key) {
+                let m = if entry.ids.len() > 1 {
+                    format!("全部 {} 个 ID", entry.ids.len())
+                } else {
+                    format!(
+                        "ID {}",
+                        entry.ids.first().map(String::as_str).unwrap_or(&entry.key)
+                    )
+                };
+                (entry.name.clone(), m)
+            } else {
+                (format!("状态 {}", item.key), format!("ID {}", item.key))
+            };
+
+            draw_list_row_right_tag(
+                dis.hDC,
+                st.gdi.font_small,
+                dis.rcItem,
+                sx(10),
+                &meta_str,
+                if selected { COL_TEXT_SECONDARY } else { COL_TEXT_MUTED },
+            );
+
+            let name_rc = RECT {
+                left: dis.rcItem.left + sx(10) + pill_w + sx(10),
+                top: dis.rcItem.top,
+                right: dis.rcItem.right - sx(100),
+                bottom: dis.rcItem.bottom,
+            };
+            draw_text_line(
+                dis.hDC,
+                if selected { st.gdi.font_body_bold } else { st.gdi.font_body },
+                COL_TEXT_PRIMARY,
+                name_rc,
+                &name_str,
+                0,
+            );
+            true
+        }
+        _ => false,
     }
 }
 
@@ -170,9 +633,86 @@ unsafe extern "system" fn settings_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            ACTIVE_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    paint_settings_window(hwnd, hdc, st);
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_MEASUREITEM => {
+            let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+            let scale = window_dpi_scale(hwnd);
+            let h = if mis.CtlID as i32 == ID_CHOICES { 34 } else { 28 };
+            mis.itemHeight = scale_px(h, scale) as u32;
+            return LRESULT(1);
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            let handled = ACTIVE_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|st| draw_settings_item(dis, st))
+                    .unwrap_or(false)
+            });
+            if handled {
+                return LRESULT(1);
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as _);
+            SetTextColor(hdc, COL_TEXT_PRIMARY);
+            SetBkColor(hdc, COL_BG_INPUT);
+            let br = ACTIVE_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|st| st.gdi.br_input.0 as isize)
+                    .unwrap_or(0)
+            });
+            if br != 0 {
+                return LRESULT(br);
+            }
+        }
+        WM_CTLCOLORLISTBOX => {
+            let hdc = HDC(wparam.0 as _);
+            SetTextColor(hdc, COL_TEXT_PRIMARY);
+            SetBkColor(hdc, COL_BG_INPUT);
+            let br = ACTIVE_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|st| st.gdi.br_input.0 as isize)
+                    .unwrap_or(0)
+            });
+            if br != 0 {
+                return LRESULT(br);
+            }
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as _);
+            SetTextColor(hdc, COL_TEXT_SECONDARY);
+            SetBkColor(hdc, COL_BG_CARD);
+            let br = ACTIVE_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|st| st.gdi.br_card.0 as isize)
+                    .unwrap_or(0)
+            });
+            if br != 0 {
+                return LRESULT(br);
+            }
+        }
         WM_COMMAND => {
             let id = (wparam.0 & 0xffff) as i32;
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
+            if id == ID_SEARCH && (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             if id == ID_SEARCH && code == EN_CHANGE {
                 ACTIVE_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
@@ -182,16 +722,17 @@ unsafe extern "system" fn settings_wndproc(
                 return LRESULT(0);
             }
             if id == ID_SUGGEST && code == 2 {
+                // Double-click suggestion to add immediately
                 ACTIVE_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         let idx = SendMessageW(st.hwnd_suggest, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                         if idx >= 0 && (idx as usize) < st.suggestions.len() {
-                            let key = st.suggestions[idx as usize].clone();
-                            let scope_idx = SendMessageW(st.hwnd_scope, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                            let target = if scope_idx == 1 { "boss" } else { "self" }.to_string();
+                            let key = st.catalog[st.suggestions[idx as usize]].key.clone();
+                            let target = st.scope_target.to_string();
                             if !st.draft.iter().any(|x| x.key == key && x.target == target) {
                                 st.draft.push(MonitorSelectionItem { key, target });
                                 refresh_choices_list(st);
+                                let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
                     }
@@ -199,6 +740,26 @@ unsafe extern "system" fn settings_wndproc(
                 return LRESULT(0);
             }
             match id {
+                ID_SCOPE_SELF => {
+                    ACTIVE_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.scope_target = "self";
+                            let _ = InvalidateRect(st.hwnd_scope_self, None, false);
+                            let _ = InvalidateRect(st.hwnd_scope_boss, None, false);
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_SCOPE_BOSS => {
+                    ACTIVE_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.scope_target = "boss";
+                            let _ = InvalidateRect(st.hwnd_scope_self, None, false);
+                            let _ = InvalidateRect(st.hwnd_scope_boss, None, false);
+                        }
+                    });
+                    return LRESULT(0);
+                }
                 ID_ADD => {
                     let mut warn_msg = None;
                     ACTIVE_STATE.with(|cell| {
@@ -206,12 +767,10 @@ unsafe extern "system" fn settings_wndproc(
                             let q = get_edit_text(st.hwnd_search).trim().to_string();
                             let sidx = SendMessageW(st.hwnd_suggest, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                             let raw_key = if sidx >= 0 && (sidx as usize) < st.suggestions.len() {
-                                Some(st.suggestions[sidx as usize].clone())
+                                Some(st.catalog[st.suggestions[sidx as usize]].key.clone())
                             } else if !q.is_empty() && q.bytes().all(|b| b.is_ascii_digit()) {
                                 Some(
-                                    st.catalog
-                                        .iter()
-                                        .find(|e| e.ids.iter().any(|i| i == &q) || e.key == q)
+                                    resolve_entry(&st.catalog, &q)
                                         .map(|e| e.key.clone())
                                         .unwrap_or(q),
                                 )
@@ -222,8 +781,7 @@ unsafe extern "system" fn settings_wndproc(
                                     .map(|e| e.key.clone())
                             };
                             if let Some(key) = raw_key {
-                                let scope_idx = SendMessageW(st.hwnd_scope, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                                let target = if scope_idx == 1 { "boss" } else { "self" }.to_string();
+                                let target = st.scope_target.to_string();
                                 if st.draft.iter().any(|x| x.key == key && x.target == target) {
                                     warn_msg = Some("该状态已在监控列表中");
                                 } else {
@@ -232,6 +790,7 @@ unsafe extern "system" fn settings_wndproc(
                                     let empty = to_wide("");
                                     let _ = SetWindowTextW(st.hwnd_search, PCWSTR(empty.as_ptr()));
                                     refresh_suggestions(st);
+                                    let _ = InvalidateRect(hwnd, None, false);
                                 }
                             } else {
                                 warn_msg = Some("请在匹配列表中选择一项，或输入纯数字状态 ID。");
@@ -258,6 +817,7 @@ unsafe extern "system" fn settings_wndproc(
                                 if !st.draft.iter().any(|x| x.key == key && x.target == next_target) {
                                     st.draft[i].target = next_target.to_string();
                                     refresh_choices_list(st);
+                                    SendMessageW(st.hwnd_choices, LB_SETCURSEL, WPARAM(i), LPARAM(0));
                                 }
                             }
                         }
@@ -269,8 +829,14 @@ unsafe extern "system" fn settings_wndproc(
                         if let Some(st) = cell.borrow_mut().as_mut() {
                             let idx = SendMessageW(st.hwnd_choices, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                             if idx >= 0 && (idx as usize) < st.draft.len() {
-                                st.draft.remove(idx as usize);
-                                SendMessageW(st.hwnd_choices, LB_DELETESTRING, WPARAM(idx as usize), LPARAM(0));
+                                let i = idx as usize;
+                                st.draft.remove(i);
+                                refresh_choices_list(st);
+                                if !st.draft.is_empty() {
+                                    let next = i.min(st.draft.len() - 1);
+                                    SendMessageW(st.hwnd_choices, LB_SETCURSEL, WPARAM(next), LPARAM(0));
+                                }
+                                let _ = InvalidateRect(hwnd, None, false);
                             }
                         }
                     });
@@ -280,9 +846,9 @@ unsafe extern "system" fn settings_wndproc(
                     if let Some(dir) = pick_folder(hwnd, "选择今后保存采集记录的目录") {
                         ACTIVE_STATE.with(|cell| {
                             if let Some(st) = cell.borrow_mut().as_mut() {
-                                let lbl = to_wide(&format!("记录目录：{}", dir.display()));
-                                let _ = SetWindowTextW(st.hwnd_folder_btn, PCWSTR(lbl.as_ptr()));
+                                st.folder_display = dir.display().to_string();
                                 st.new_folder = Some(dir);
+                                let _ = InvalidateRect(st.hwnd_folder_btn, None, false);
                             }
                         });
                     }
@@ -320,70 +886,46 @@ unsafe extern "system" fn settings_wndproc(
         }
         _ => {}
     }
-    let _ = BM_GETCHECK;
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Opens a native Win32 modal dialog for Buff Monitor settings (Chinese IME supported natively).
-pub fn open_buff_settings_dialog(
-    owner: HWND,
-    input: BuffSettingsInput,
-) -> Option<BuffSettingsResult> {
-    let class_name = to_wide("YyslsBuffSettingsDlg");
+fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HWND> {
+    let class_name = to_wide("YyslsBuffSettingsDarkDlg");
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     unsafe {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(settings_wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH(16 as _), // COLOR_BTNFACE + 1
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
 
-        let title = to_wide("自选 Buff / Debuff 与记录目录设置");
+        let title = to_wide("燕云 Logs · Buff 监控与记录设置");
         let init_scale = window_dpi_scale(owner);
         let hwnd = CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            scale_px(520, init_scale),
-            scale_px(490, init_scale),
+            scale_px(584, init_scale),
+            scale_px(642, init_scale),
             owner,
             None,
             hinst,
             None,
         )
         .ok()?;
+        apply_dark_window_chrome(hwnd, COL_BG_HEADER);
+        center_window_on_owner(hwnd, owner);
+
         let dpi_scale = window_dpi_scale(hwnd);
         let sx = |v: i32| scale_px(v, dpi_scale);
-
-        let font_name = to_wide("Microsoft YaHei UI");
-        let hfont = CreateFontW(
-            -sx(13),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            PCWSTR(font_name.as_ptr()),
-        );
-        let font_lparam = LPARAM(if hfont.is_invalid() {
-            GetStockObject(DEFAULT_GUI_FONT).0 as isize
-        } else {
-            hfont.0 as isize
-        });
+        let gdi = DarkGdiResources::new(dpi_scale);
+        let font_body_ptr = gdi.font_body.0 as usize;
 
         let make_ctrl = |cls: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32| -> HWND {
             let cw = to_wide(cls);
@@ -392,34 +934,36 @@ pub fn open_buff_settings_dialog(
                 Default::default(),
                 PCWSTR(cw.as_ptr()),
                 PCWSTR(tw.as_ptr()),
-                windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style),
+                WINDOW_STYLE(style),
                 sx(x),
                 sx(y),
                 sx(w),
                 sx(h),
                 hwnd,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(id as _),
+                HMENU(id as _),
                 hinst,
                 None,
             )
             .unwrap_or_default();
-            SendMessageW(c, WM_SETFONT, WPARAM(font_lparam.0 as usize), LPARAM(1));
+            SendMessageW(c, WM_SETFONT, WPARAM(font_body_ptr), LPARAM(1));
             c
         };
 
         let ws_base = WS_CHILD.0 | WS_VISIBLE.0;
-        make_ctrl("STATIC", "本人角色（仅本次采集有效）：", ws_base, 14, 14, 210, 20, 0);
+
+        // Card 1: 本人角色
         let hwnd_subject = make_ctrl(
             "COMBOBOX",
             "",
             ws_base | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | WS_TABSTOP.0,
-            224,
-            10,
-            268,
-            180,
+            228,
+            82,
+            312,
+            220,
             ID_SUBJECT,
         );
-        let auto_w = to_wide("自动识别");
+        apply_dark_control_theme(hwnd_subject, "DarkMode_CFD");
+        let auto_w = to_wide("自动识别（推荐）");
         SendMessageW(hwnd_subject, CB_ADDSTRING, WPARAM(0), LPARAM(auto_w.as_ptr() as isize));
         let mut sel_sub = 0usize;
         for (i, (id, name)) in input.subjects.iter().enumerate() {
@@ -432,106 +976,201 @@ pub fn open_buff_settings_dialog(
         }
         SendMessageW(hwnd_subject, CB_SETCURSEL, WPARAM(sel_sub), LPARAM(0));
 
-        make_ctrl("STATIC", "监控对象与搜索（输入中文名或 Buff ID）：", ws_base, 14, 46, 360, 20, 0);
-        let hwnd_scope = make_ctrl(
-            "COMBOBOX",
-            "",
-            ws_base | CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0,
-            14,
-            70,
-            116,
-            120,
-            ID_SCOPE,
+        // Card 2: Scope pill buttons + Search input + Add button + Suggestion ListBox
+        let hwnd_scope_self = make_ctrl(
+            "BUTTON",
+            "自身 Buff",
+            ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            30,
+            172,
+            76,
+            28,
+            ID_SCOPE_SELF,
         );
-        let s1 = to_wide("自身 Buff");
-        let s2 = to_wide("Boss Debuff");
-        SendMessageW(hwnd_scope, CB_ADDSTRING, WPARAM(0), LPARAM(s1.as_ptr() as isize));
-        SendMessageW(hwnd_scope, CB_ADDSTRING, WPARAM(0), LPARAM(s2.as_ptr() as isize));
-        SendMessageW(hwnd_scope, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-
+        let hwnd_scope_boss = make_ctrl(
+            "BUTTON",
+            "Boss Debuff",
+            ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            110,
+            172,
+            80,
+            28,
+            ID_SCOPE_BOSS,
+        );
         let hwnd_search = make_ctrl(
             "EDIT",
             "",
-            ws_base | WS_BORDER.0 | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0,
-            138,
-            70,
-            274,
-            24,
+            ws_base | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0,
+            204,
+            177,
+            258,
+            19,
             ID_SEARCH,
         );
-        make_ctrl("BUTTON", "添加", ws_base | WS_TABSTOP.0, 420, 69, 72, 26, ID_ADD);
+        apply_dark_control_theme(hwnd_search, "DarkMode_Explorer");
+        set_edit_placeholder(hwnd_search, "搜索中文名或输入纯数字 ID...");
+
+        make_ctrl(
+            "BUTTON",
+            "+ 添加",
+            ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            476,
+            172,
+            66,
+            28,
+            ID_ADD,
+        );
 
         let hwnd_suggest = make_ctrl(
             "LISTBOX",
             "",
-            ws_base | WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32,
-            14,
-            100,
-            478,
+            ws_base
+                | WS_VSCROLL.0
+                | LBS_NOTIFY as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32,
+            32,
+            212,
+            508,
             110,
             ID_SUGGEST,
         );
+        apply_dark_control_theme(hwnd_suggest, "DarkMode_Explorer");
+        SendMessageW(hwnd_suggest, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(28) as isize));
 
-        make_ctrl("STATIC", "已选监控状态（同名自动合并，自身与 Boss 分开监控）：", ws_base, 14, 218, 360, 20, 0);
+        // Card 3: Selected choices ListBox + action buttons
         let hwnd_choices = make_ctrl(
             "LISTBOX",
             "",
-            ws_base | WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32,
-            14,
-            242,
-            378,
-            145,
+            ws_base
+                | WS_VSCROLL.0
+                | LBS_NOTIFY as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32,
+            32,
+            387,
+            418,
+            139,
             ID_CHOICES,
         );
-        make_ctrl("BUTTON", "切换对象", ws_base | WS_TABSTOP.0, 400, 242, 92, 28, ID_TOGGLE_SCOPE);
-        make_ctrl("BUTTON", "移除所选", ws_base | WS_TABSTOP.0, 400, 278, 92, 28, ID_REMOVE);
+        apply_dark_control_theme(hwnd_choices, "DarkMode_Explorer");
+        SendMessageW(hwnd_choices, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(34) as isize));
 
-        let folder_lbl = format!("记录目录：{}", input.capture_folder.display());
+        make_ctrl(
+            "BUTTON",
+            "切换对象",
+            ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            460,
+            387,
+            82,
+            30,
+            ID_TOGGLE_SCOPE,
+        );
+        make_ctrl(
+            "BUTTON",
+            "移除所选",
+            ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            460,
+            425,
+            82,
+            30,
+            ID_REMOVE,
+        );
+
+        // Footer bar
+        let folder_display = input.capture_folder.display().to_string();
         let hwnd_folder_btn = make_ctrl(
             "BUTTON",
-            &folder_lbl,
-            ws_base | WS_TABSTOP.0,
-            14,
-            402,
-            310,
-            30,
+            "",
+            ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            16,
+            564,
+            352,
+            32,
             ID_FOLDER,
         );
-        make_ctrl("BUTTON", "保存", ws_base | WS_TABSTOP.0, 336, 402, 74, 30, ID_SAVE);
-        make_ctrl("BUTTON", "取消", ws_base | WS_TABSTOP.0, 418, 402, 74, 30, ID_CANCEL);
+        make_ctrl(
+            "BUTTON",
+            "保存设置",
+            ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            380,
+            564,
+            92,
+            32,
+            ID_SAVE,
+        );
+        make_ctrl(
+            "BUTTON",
+            "取消",
+            ws_base | BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            480,
+            564,
+            72,
+            32,
+            ID_CANCEL,
+        );
 
-        let st = DialogState {
+        let normalized_draft = normalize_selection_with_catalog(&input.selection, &input.catalog);
+        let mut st = DialogState {
             catalog: input.catalog,
             subjects: input.subjects,
-            draft: input.selection,
+            draft: normalized_draft,
             suggestions: Vec::new(),
+            scope_target: "self",
             new_folder: None,
+            folder_display,
             saved: false,
             chosen_subject: input.current_subject,
+            dpi_scale,
+            gdi,
             hwnd_subject,
-            hwnd_scope,
+            hwnd_scope_self,
+            hwnd_scope_boss,
             hwnd_search,
             hwnd_suggest,
             hwnd_choices,
             hwnd_folder_btn,
         };
+        refresh_suggestions(&mut st);
         refresh_choices_list(&st);
+        if !st.draft.is_empty() {
+            SendMessageW(st.hwnd_choices, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
+
         ACTIVE_STATE.with(|cell| {
             *cell.borrow_mut() = Some(st);
         });
+        Some(hwnd)
+    }
+}
 
-        if owner.0 != std::ptr::null_mut() {
+/// Opens a sleek Obsidian + Antique Gold native Win32 modal dialog for Buff Monitor settings.
+pub fn open_buff_settings_dialog(
+    owner: HWND,
+    input: BuffSettingsInput,
+) -> Option<BuffSettingsResult> {
+    let hwnd = create_buff_settings_hwnd(owner, input)?;
+    unsafe {
+        if !owner.0.is_null() {
             let _ = EnableWindow(owner, false);
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while windows::Win32::UI::WindowsAndMessaging::GetMessageW(
+            &mut msg,
+            HWND::default(),
+            0,
+            0,
+        )
+        .as_bool()
+        {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        if owner.0 != std::ptr::null_mut() {
+        if !owner.0.is_null() {
             let _ = EnableWindow(owner, true);
         }
         let out = ACTIVE_STATE.with(|cell| cell.borrow_mut().take())?;
@@ -544,5 +1183,116 @@ pub fn open_buff_settings_dialog(
         } else {
             None
         }
+    }
+}
+
+/// Headlessly creates, paints, captures, and destroys the Buff Settings dialog to a PNG for visual verification.
+pub fn render_buff_settings_preview_png(out_path: &Path) -> Result<()> {
+    let sample = BuffSettingsInput {
+        catalog: vec![
+            BuffCatalogEntry {
+                key: "group:烁鼓".into(),
+                name: "烁鼓".into(),
+                ids: vec!["101".into(), "102".into(), "103".into(), "104".into()],
+            },
+            BuffCatalogEntry {
+                key: "group:崩解".into(),
+                name: "崩解".into(),
+                ids: vec!["201".into(), "202".into(), "203".into(), "204".into()],
+            },
+            BuffCatalogEntry {
+                key: "group:连中".into(),
+                name: "连中".into(),
+                ids: vec!["301".into(), "302".into(), "303".into()],
+            },
+            BuffCatalogEntry {
+                key: "group:增伤".into(),
+                name: "增伤".into(),
+                ids: (1..=69).map(|i| i.to_string()).collect(),
+            },
+            BuffCatalogEntry {
+                key: "group:易伤".into(),
+                name: "易伤".into(),
+                ids: (1..=60).map(|i| (1000 + i).to_string()).collect(),
+            },
+            BuffCatalogEntry {
+                key: "1161458".into(),
+                name: "被动词条-连中".into(),
+                ids: vec!["1161458".into()],
+            },
+        ],
+        // Intentionally pass duplicate legacy IDs for 连中 to verify automatic compaction!
+        selection: vec![
+            MonitorSelectionItem { key: "group:烁鼓".into(), target: "self".into() },
+            MonitorSelectionItem { key: "1161458".into(), target: "boss".into() },
+            MonitorSelectionItem { key: "301".into(), target: "boss".into() },
+            MonitorSelectionItem { key: "302".into(), target: "boss".into() },
+            MonitorSelectionItem { key: "303".into(), target: "boss".into() },
+            MonitorSelectionItem { key: "group:增伤".into(), target: "boss".into() },
+            MonitorSelectionItem { key: "group:易伤".into(), target: "boss".into() },
+        ],
+        subjects: vec![("aaaa1111bbbb2222".into(), "无名剑客".into())],
+        current_subject: None,
+        capture_folder: PathBuf::from(r"D:\yylogs123"),
+    };
+    let hwnd = create_buff_settings_hwnd(HWND::default(), sample)
+        .ok_or_else(|| anyhow::anyhow!("Failed to create buff settings preview window"))?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(hwnd);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let res = capture_hwnd_to_png(hwnd, out_path);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    ACTIVE_STATE.with(|cell| {
+        let _ = cell.borrow_mut().take();
+    });
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_and_deduplicates_legacy_multi_id_buff_selection() {
+        let catalog = vec![
+            BuffCatalogEntry {
+                key: "group:连中".into(),
+                name: "连中".into(),
+                ids: vec!["301".into(), "302".into(), "303".into()],
+            },
+            BuffCatalogEntry {
+                key: "group:增伤".into(),
+                name: "增伤".into(),
+                ids: vec!["401".into(), "402".into()],
+            },
+        ];
+        let raw = vec![
+            MonitorSelectionItem { key: "301".into(), target: "boss".into() },
+            MonitorSelectionItem { key: "302".into(), target: "boss".into() },
+            MonitorSelectionItem { key: "303".into(), target: "boss".into() },
+            MonitorSelectionItem { key: "301".into(), target: "self".into() },
+            MonitorSelectionItem { key: "group:增伤".into(), target: "boss".into() },
+        ];
+        let norm = normalize_selection_with_catalog(&raw, &catalog);
+        assert_eq!(norm.len(), 3);
+        assert_eq!(norm[0].key, "group:连中");
+        assert_eq!(norm[0].target, "boss");
+        assert_eq!(norm[1].key, "group:连中");
+        assert_eq!(norm[1].target, "self");
+        assert_eq!(norm[2].key, "group:增伤");
+        assert_eq!(norm[2].target, "boss");
     }
 }

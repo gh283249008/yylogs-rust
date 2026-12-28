@@ -138,6 +138,33 @@ impl D2dContext {
         }
     }
 
+    /// Writes a top-down 32-bit BGRA pixel buffer directly to a PNG file via WIC.
+    pub fn save_bgra_png(&self, width: u32, height: u32, bgra: &[u8], path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let path_w = to_wide(&path.to_string_lossy());
+        unsafe {
+            let stream = self.wic_factory.CreateStream()?;
+            stream.InitializeFromFilename(PCWSTR(path_w.as_ptr()), 0x40000000)?;
+            let encoder = self
+                .wic_factory
+                .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+            let frame = frame.ok_or_else(|| anyhow!("CreateNewFrame returned None"))?;
+            frame.Initialize(None)?;
+            frame.SetSize(width, height)?;
+            let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+            frame.SetPixelFormat(&mut fmt)?;
+            frame.WritePixels(height, width * 4, bgra)?;
+            frame.Commit()?;
+            encoder.Commit()?;
+        }
+        Ok(())
+    }
+
     pub fn create_surface(&self, width: u32, height: u32) -> Result<LayeredSurface> {
         LayeredSurface::new(self, width.max(1), height.max(1))
     }

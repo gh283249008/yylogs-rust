@@ -1346,7 +1346,14 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     );
     let _hotkeys = register_global_hotkeys(hwnd_main);
 
-    let sel_items = read_monitor_selection(&data_root, &bundle.overlay_buffs);
+    let raw_sel_items = read_monitor_selection(&data_root, &bundle.overlay_buffs);
+    let init_groups = build_buff_groups(
+        &bundle.overlay_buffs,
+        &bundle.monitor_buff_names,
+        Some(&bundle.rdps_v49_display),
+        true,
+    );
+    let sel_items = compact_monitor_selection(&raw_sel_items, &init_groups);
     let configured_count = sel_items.len();
     let selection = Arc::new(Mutex::new(sel_items));
     let manual_subject: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));

@@ -1,29 +1,46 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontW, GetStockObject, DEFAULT_GUI_FONT, HBRUSH};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, FillRect, InvalidateRect, SetBkColor, SetTextColor, DT_RIGHT, HDC,
+    PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD,
-    ES_READONLY, HMENU, IDC_ARROW, LBS_EXTENDEDSEL, LBS_MULTIPLESEL, LBS_NOTIFY, LB_ADDSTRING,
-    LB_GETCOUNT, LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETSEL, MSG, SW_SHOW, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PeekMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, UpdateWindow, BS_OWNERDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
+    ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, HMENU, IDC_ARROW, LBS_EXTENDEDSEL,
+    LBS_HASSTRINGS, LBS_MULTIPLESEL, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT,
+    LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETITEMHEIGHT, LB_SETSEL, MSG, PM_REMOVE,
+    SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use yysls_config::{AppConfigBundle, APP_VERSION};
+use yysls_overlay::dark_theme::{
+    apply_dark_control_theme, apply_dark_window_chrome, capture_hwnd_to_png,
+    center_window_on_owner, draw_dark_button, draw_dark_checkbox, draw_dark_list_row_bg,
+    draw_hline, draw_list_row_right_tag, draw_pill, draw_round_box, draw_text_line,
+    set_edit_placeholder, ButtonVariant, DarkGdiResources, COL_BG_CARD, COL_BG_HEADER,
+    COL_BG_INPUT, COL_BG_INSET, COL_BG_WINDOW, COL_BORDER_CARD, COL_BORDER_DIVIDER,
+    COL_BORDER_INPUT, COL_BOSS_BG, COL_BOSS_BORDER, COL_BOSS_TEXT, COL_GOLD, COL_GOLD_PILL_BG,
+    COL_GOLD_PILL_BORDER, COL_KILL_BG, COL_KILL_BORDER, COL_KILL_TEXT, COL_SELF_BG,
+    COL_SELF_BORDER, COL_SELF_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    COL_WIPE_BG, COL_WIPE_BORDER, COL_WIPE_TEXT,
+};
 use yysls_overlay::{
     msg_confirm, msg_error, msg_info, msg_warn, pick_folder, pick_yylogs_files, scale_px,
     shell_open_path_or_url, to_wide, window_dpi_scale,
@@ -101,15 +118,16 @@ struct UploaderState {
     rx: Receiver<WorkerMsg>,
     busy_generate: bool,
     busy_upload: bool,
+    dpi_scale: f32,
+    gdi: DarkGdiResources,
+    account_text: String,
+    update_btn_text: String,
     hwnd_main: HWND,
-    hwnd_source_lbl: HWND,
     hwnd_sessions: HWND,
     hwnd_fights: HWND,
-    hwnd_dest_lbl: HWND,
     hwnd_chk_local_pre: HWND,
     hwnd_gen_btn: HWND,
     hwnd_status_log: HWND,
-    hwnd_account_lbl: HWND,
     hwnd_username: HWND,
     hwnd_password: HWND,
     hwnd_login_btn: HWND,
@@ -150,16 +168,6 @@ fn set_text(hwnd: HWND, s: &str) {
     }
 }
 
-fn is_checked(hwnd: HWND) -> bool {
-    unsafe { SendMessageW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1 }
-}
-
-fn set_checked(hwnd: HWND, checked: bool) {
-    unsafe {
-        SendMessageW(hwnd, BM_SETCHECK, WPARAM(if checked { 1 } else { 0 }), LPARAM(0));
-    }
-}
-
 fn format_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
@@ -171,6 +179,12 @@ fn format_size(bytes: u64) -> String {
 }
 
 impl UploaderState {
+    fn repaint(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd_main, None, false);
+        }
+    }
+
     fn refresh_sessions(&mut self) {
         self.sessions = scan_sessions(&self.source_root, &self.bundle.schema_profiles);
         self.current_session_idx = None;
@@ -178,20 +192,7 @@ impl UploaderState {
             SendMessageW(self.hwnd_sessions, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
             SendMessageW(self.hwnd_fights, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
             for s in &self.sessions {
-                let battles = s
-                    .battle_count
-                    .map(|n| format!("{n} 场"))
-                    .unwrap_or_else(|| "待恢复".into());
-                let tag = if s.interrupted { " [采集中/未结束]" } else { "" };
-                let label = format!(
-                    "{} {} · {} · {}{}",
-                    s.date,
-                    s.time,
-                    battles,
-                    format_size(s.raw_bytes),
-                    tag
-                );
-                let w = to_wide(&label);
+                let w = to_wide(&s.id);
                 SendMessageW(
                     self.hwnd_sessions,
                     LB_ADDSTRING,
@@ -200,10 +201,7 @@ impl UploaderState {
                 );
             }
         }
-        set_text(
-            self.hwnd_source_lbl,
-            &format!("记录来源：{}（共 {} 个会话）", self.source_root.display(), self.sessions.len()),
-        );
+        self.repaint();
     }
 
     fn load_fights_for_session(&mut self, idx: usize) {
@@ -241,12 +239,7 @@ impl UploaderState {
             };
             let selected = self.selected_fight_paths.get(session_id);
             for (i, b) in battles.iter().enumerate() {
-                let res_lbl = if b.result == "kill" { "击杀" } else { "团灭" };
-                let label = format!(
-                    "#{} {} · {} · {:.0}秒 · 伤害 {:.0}",
-                    b.index, b.name, res_lbl, b.duration_sec, b.total_damage
-                );
-                let w = to_wide(&label);
+                let w = to_wide(&b.name);
                 SendMessageW(
                     self.hwnd_fights,
                     LB_ADDSTRING,
@@ -292,8 +285,7 @@ impl UploaderState {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| p.to_string_lossy().into_owned());
-                let size = fs::metadata(p).map(|m| format_size(m.len())).unwrap_or_default();
-                let w = to_wide(&format!("{name}  ({size})"));
+                let w = to_wide(&name);
                 SendMessageW(
                     self.hwnd_packages,
                     LB_ADDSTRING,
@@ -313,7 +305,7 @@ impl UploaderState {
         unsafe {
             SendMessageW(self.hwnd_tasks, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
             for t in &self.tasks {
-                let w = to_wide(&format!("{} · {} ({})", t.id, t.status, t.mode.as_deref().unwrap_or("raw")));
+                let w = to_wide(&t.id);
                 SendMessageW(
                     self.hwnd_tasks,
                     LB_ADDSTRING,
@@ -337,6 +329,21 @@ impl UploaderState {
             let _ = EnableWindow(self.hwnd_stop_btn, self.busy_upload);
             let _ = EnableWindow(self.hwnd_chk_clean_sess, self.settings.auto_clean_packages);
             let _ = EnableWindow(self.hwnd_open_report_btn, self.last_report_url.is_some());
+            for h in [
+                self.hwnd_gen_btn,
+                self.hwnd_login_btn,
+                self.hwnd_logout_btn,
+                self.hwnd_upload_btn,
+                self.hwnd_stop_btn,
+                self.hwnd_chk_local_pre,
+                self.hwnd_chk_up_pre,
+                self.hwnd_chk_clean_pkg,
+                self.hwnd_chk_clean_sess,
+                self.hwnd_open_report_btn,
+                self.hwnd_update_btn,
+            ] {
+                let _ = InvalidateRect(h, None, false);
+            }
         }
     }
 
@@ -349,7 +356,7 @@ impl UploaderState {
         let Some(sess) = self.sessions.get(idx).cloned() else {
             return;
         };
-        let local_preparse = is_checked(self.hwnd_chk_local_pre);
+        let local_preparse = self.settings.local_preparse;
         let selected_paths: Option<Vec<String>> = self.selected_fight_paths.get(&sess.id).map(|s| {
             let mut v: Vec<String> = s.iter().cloned().collect();
             v.sort();
@@ -501,7 +508,10 @@ impl UploaderState {
                 if settings.upload_preparse {
                     if let Ok(info) = yysls_storage::inspect_package(&pkg, &limits) {
                         if info.mode.is_none() {
-                            let tmp = pkg.with_extension(format!("preparse-{}.parsed.yylogs", std::process::id()));
+                            let tmp = pkg.with_extension(format!(
+                                "preparse-{}.parsed.yylogs",
+                                std::process::id()
+                            ));
                             let _ = fs::remove_file(&tmp);
                             let ctx = PreparserContext {
                                 schemas: &bundle.schema_profiles,
@@ -583,6 +593,820 @@ impl UploaderState {
     }
 }
 
+fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
+    let sx = |v: i32| scale_px(v, app.dpi_scale);
+    let mut cli = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut cli);
+        FillRect(hdc, &cli, app.gdi.br_window);
+    }
+
+    // ── Top Brand Header Bar ──
+    let header_rc = RECT {
+        left: 0,
+        top: 0,
+        right: cli.right,
+        bottom: sx(56),
+    };
+    unsafe {
+        FillRect(hdc, &header_rc, app.gdi.br_header);
+    }
+    draw_hline(hdc, 0, cli.right, sx(56), COL_BORDER_DIVIDER);
+
+    draw_round_box(
+        hdc,
+        RECT {
+            left: sx(18),
+            top: sx(14),
+            right: sx(22),
+            bottom: sx(42),
+        },
+        sx(2),
+        COL_GOLD,
+        COL_GOLD,
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_title,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: sx(32),
+            top: sx(12),
+            right: sx(150),
+            bottom: sx(36),
+        },
+        "燕云 LOGS",
+        0,
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_small,
+        COL_TEXT_MUTED,
+        RECT {
+            left: sx(32),
+            top: sx(34),
+            right: sx(620),
+            bottom: sx(50),
+        },
+        "记录工作台 · 场次自选 · 本地预解析 · 分片断点续传 · 纯原生 Rust 零依赖",
+        0,
+    );
+    // Version pill
+    let ver_pill = format!("v{APP_VERSION}-rust");
+    draw_pill(
+        hdc,
+        app.gdi.font_badge,
+        sx(828),
+        sx(16),
+        sx(24),
+        sx(10),
+        sx(12),
+        &ver_pill,
+        COL_GOLD_PILL_BG,
+        COL_GOLD_PILL_BORDER,
+        COL_GOLD,
+    );
+
+    let card_rad = sx(10);
+    let lx = sx(18);
+    let lr = sx(612);
+    let rx = sx(628);
+    let rr = cli.right - sx(18);
+
+    // ── Card 01: 选择战斗记录与场次 ──
+    draw_round_box(
+        hdc,
+        RECT {
+            left: lx,
+            top: sx(68),
+            right: lr,
+            bottom: sx(446),
+        },
+        card_rad,
+        COL_BG_CARD,
+        COL_BORDER_CARD,
+    );
+    let w01 = draw_pill(
+        hdc,
+        app.gdi.font_badge,
+        lx + sx(14),
+        sx(80),
+        sx(20),
+        sx(7),
+        sx(5),
+        "01",
+        COL_GOLD_PILL_BG,
+        COL_GOLD_PILL_BORDER,
+        COL_GOLD,
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_section,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: lx + sx(22) + w01,
+            top: sx(78),
+            right: sx(410),
+            bottom: sx(102),
+        },
+        "选择战斗记录与场次",
+        0,
+    );
+
+    // Source location inset pill
+    draw_round_box(
+        hdc,
+        RECT {
+            left: lx + sx(14),
+            top: sx(108),
+            right: lr - sx(14),
+            bottom: sx(134),
+        },
+        sx(6),
+        COL_BG_INSET,
+        COL_BORDER_DIVIDER,
+    );
+    let src_text = format!(
+        "记录来源：{}（共 {} 个会话）",
+        app.source_root.display(),
+        app.sessions.len()
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_small,
+        COL_TEXT_SECONDARY,
+        RECT {
+            left: lx + sx(24),
+            top: sx(108),
+            right: lr - sx(24),
+            bottom: sx(134),
+        },
+        &src_text,
+        0,
+    );
+
+    // Sessions listbox frame
+    draw_round_box(
+        hdc,
+        RECT {
+            left: lx + sx(13),
+            top: sx(141),
+            right: lr - sx(13),
+            bottom: sx(276),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        COL_BORDER_CARD,
+    );
+
+    // Fights sub-header
+    draw_text_line(
+        hdc,
+        app.gdi.font_small,
+        COL_TEXT_SECONDARY,
+        RECT {
+            left: lx + sx(14),
+            top: sx(284),
+            right: sx(420),
+            bottom: sx(304),
+        },
+        "会话内战斗场次（点击可多选精确勾选单场战斗）",
+        0,
+    );
+    // Fights listbox frame
+    draw_round_box(
+        hdc,
+        RECT {
+            left: lx + sx(13),
+            top: sx(309),
+            right: lr - sx(13),
+            bottom: sx(434),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        COL_BORDER_CARD,
+    );
+
+    // ── Card 02: 生成上传包 ──
+    draw_round_box(
+        hdc,
+        RECT {
+            left: lx,
+            top: sx(458),
+            right: lr,
+            bottom: sx(704),
+        },
+        card_rad,
+        COL_BG_CARD,
+        COL_BORDER_CARD,
+    );
+    let w02 = draw_pill(
+        hdc,
+        app.gdi.font_badge,
+        lx + sx(14),
+        sx(470),
+        sx(20),
+        sx(7),
+        sx(5),
+        "02",
+        COL_GOLD_PILL_BG,
+        COL_GOLD_PILL_BORDER,
+        COL_GOLD,
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_section,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: lx + sx(22) + w02,
+            top: sx(468),
+            right: sx(360),
+            bottom: sx(492),
+        },
+        "生成上传包",
+        0,
+    );
+    // Output folder inset
+    draw_round_box(
+        hdc,
+        RECT {
+            left: lx + sx(14),
+            top: sx(498),
+            right: lr - sx(14),
+            bottom: sx(524),
+        },
+        sx(6),
+        COL_BG_INSET,
+        COL_BORDER_DIVIDER,
+    );
+    let dst_text = format!("保存到：{}", app.output_dir.display());
+    draw_text_line(
+        hdc,
+        app.gdi.font_small,
+        COL_TEXT_SECONDARY,
+        RECT {
+            left: lx + sx(24),
+            top: sx(498),
+            right: lr - sx(24),
+            bottom: sx(524),
+        },
+        &dst_text,
+        0,
+    );
+    // Status log inset frame
+    draw_round_box(
+        hdc,
+        RECT {
+            left: lx + sx(13),
+            top: sx(597),
+            right: lr - sx(13),
+            bottom: sx(692),
+        },
+        sx(6),
+        COL_BG_INSET,
+        COL_BORDER_DIVIDER,
+    );
+
+    // ── Card 03: 同步到报告库 ──
+    draw_round_box(
+        hdc,
+        RECT {
+            left: rx,
+            top: sx(68),
+            right: rr,
+            bottom: sx(704),
+        },
+        card_rad,
+        COL_BG_CARD,
+        COL_BORDER_CARD,
+    );
+    let w03 = draw_pill(
+        hdc,
+        app.gdi.font_badge,
+        rx + sx(14),
+        sx(80),
+        sx(20),
+        sx(7),
+        sx(5),
+        "03",
+        COL_GOLD_PILL_BG,
+        COL_GOLD_PILL_BORDER,
+        COL_GOLD,
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_section,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: rx + sx(22) + w03,
+            top: sx(78),
+            right: rr - sx(80),
+            bottom: sx(102),
+        },
+        "同步到报告库",
+        0,
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_badge,
+        COL_TEXT_MUTED,
+        RECT {
+            left: rr - sx(100),
+            top: sx(80),
+            right: rr - sx(14),
+            bottom: sx(100),
+        },
+        "ONLINE",
+        DT_RIGHT.0,
+    );
+
+    // Account inset card
+    draw_round_box(
+        hdc,
+        RECT {
+            left: rx + sx(14),
+            top: sx(108),
+            right: rr - sx(14),
+            bottom: sx(222),
+        },
+        sx(8),
+        COL_BG_INSET,
+        COL_BORDER_DIVIDER,
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_body_bold,
+        COL_TEXT_PRIMARY,
+        RECT {
+            left: rx + sx(26),
+            top: sx(116),
+            right: rr - sx(110),
+            bottom: sx(136),
+        },
+        &app.account_text,
+        0,
+    );
+    draw_text_line(
+        hdc,
+        app.gdi.font_small,
+        COL_TEXT_MUTED,
+        RECT {
+            left: rx + sx(26),
+            top: sx(135),
+            right: rr - sx(110),
+            bottom: sx(150),
+        },
+        "yylogs.dreemurr.net · 密码不保存在本机",
+        0,
+    );
+
+    // Username & password input frames
+    let focus_hwnd = unsafe { GetFocus() };
+    draw_round_box(
+        hdc,
+        RECT {
+            left: rx + sx(26),
+            top: sx(154),
+            right: rx + sx(206),
+            bottom: sx(182),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        if focus_hwnd == app.hwnd_username {
+            COL_GOLD
+        } else {
+            COL_BORDER_INPUT
+        },
+    );
+    draw_round_box(
+        hdc,
+        RECT {
+            left: rx + sx(214),
+            top: sx(154),
+            right: rr - sx(26),
+            bottom: sx(182),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        if focus_hwnd == app.hwnd_password {
+            COL_GOLD
+        } else {
+            COL_BORDER_INPUT
+        },
+    );
+
+    // Packages header + listbox frame
+    draw_text_line(
+        hdc,
+        app.gdi.font_small,
+        COL_TEXT_SECONDARY,
+        RECT {
+            left: rx + sx(14),
+            top: sx(232),
+            right: rx + sx(200),
+            bottom: sx(252),
+        },
+        "待上传文件队列",
+        0,
+    );
+    draw_round_box(
+        hdc,
+        RECT {
+            left: rx + sx(13),
+            top: sx(257),
+            right: rr - sx(13),
+            bottom: sx(354),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        COL_BORDER_CARD,
+    );
+
+    // Upload options inset card
+    draw_round_box(
+        hdc,
+        RECT {
+            left: rx + sx(14),
+            top: sx(362),
+            right: rr - sx(14),
+            bottom: sx(442),
+        },
+        sx(8),
+        COL_BG_INSET,
+        COL_BORDER_DIVIDER,
+    );
+
+    // Upload status log frame
+    draw_round_box(
+        hdc,
+        RECT {
+            left: rx + sx(13),
+            top: sx(492),
+            right: rr - sx(13),
+            bottom: sx(576),
+        },
+        sx(6),
+        COL_BG_INSET,
+        COL_BORDER_DIVIDER,
+    );
+
+    // Server tasks header + listbox frame
+    draw_text_line(
+        hdc,
+        app.gdi.font_small,
+        COL_TEXT_SECONDARY,
+        RECT {
+            left: rx + sx(14),
+            top: sx(584),
+            right: rx + sx(200),
+            bottom: sx(604),
+        },
+        "账号云端解析任务",
+        0,
+    );
+    draw_round_box(
+        hdc,
+        RECT {
+            left: rx + sx(13),
+            top: sx(609),
+            right: rr - sx(13),
+            bottom: sx(692),
+        },
+        sx(6),
+        COL_BG_INPUT,
+        COL_BORDER_CARD,
+    );
+}
+
+fn draw_uploader_item(dis: &DRAWITEMSTRUCT, app: &UploaderState) -> bool {
+    let id = dis.CtlID as i32;
+    let sx = |v: i32| scale_px(v, app.dpi_scale);
+
+    match id {
+        ID_CHECK_UPDATE => {
+            draw_dark_button(dis, &app.update_btn_text, ButtonVariant::Quiet, app.gdi.font_small, COL_BG_HEADER, app.dpi_scale, false);
+            true
+        }
+        ID_REFRESH_SESSIONS => {
+            draw_dark_button(dis, "刷新列表", ButtonVariant::Quiet, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_CHANGE_SOURCE => {
+            draw_dark_button(dis, "更换目录", ButtonVariant::Secondary, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_SELECT_ALL_FIGHTS => {
+            draw_dark_button(dis, "全选场次", ButtonVariant::Quiet, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_CLEAR_FIGHTS => {
+            draw_dark_button(dis, "清空勾选", ButtonVariant::Quiet, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_CHANGE_DEST => {
+            draw_dark_button(dis, "更换目录", ButtonVariant::Quiet, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_OPEN_DEST => {
+            draw_dark_button(dis, "打开文件夹 ↗", ButtonVariant::Secondary, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_GENERATE => {
+            draw_dark_button(dis, "生成所选压缩包 →", ButtonVariant::Primary, app.gdi.font_body_bold, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_LOGOUT => {
+            draw_dark_button(dis, "退出", ButtonVariant::Danger, app.gdi.font_small, COL_BG_INSET, app.dpi_scale, false);
+            true
+        }
+        ID_LOGIN => {
+            draw_dark_button(dis, "登录账号", ButtonVariant::Secondary, app.gdi.font_body_bold, COL_BG_INSET, app.dpi_scale, false);
+            true
+        }
+        ID_SELECT_PACKAGES => {
+            draw_dark_button(dis, "选择已有包 +", ButtonVariant::Secondary, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_REMOVE_PACKAGE => {
+            draw_dark_button(dis, "移除", ButtonVariant::Danger, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_UPLOAD => {
+            draw_dark_button(dis, "上传所选包 ↑", ButtonVariant::Primary, app.gdi.font_body_bold, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_STOP_UPLOAD => {
+            draw_dark_button(dis, "停止上传", ButtonVariant::Danger, app.gdi.font_body, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_OPEN_REPORT => {
+            draw_dark_button(dis, "打开报告网页 ↗", ButtonVariant::Secondary, app.gdi.font_body, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_REFRESH_TASKS => {
+            draw_dark_button(dis, "刷新", ButtonVariant::Quiet, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_CANCEL_TASK => {
+            draw_dark_button(dis, "取消任务", ButtonVariant::Danger, app.gdi.font_small, COL_BG_CARD, app.dpi_scale, false);
+            true
+        }
+        ID_CHK_LOCAL_PREPARSE => {
+            draw_dark_checkbox(
+                dis,
+                "先在本地预解析为轻量报告包（推荐大文件，体积通常缩小 90%+）",
+                app.settings.local_preparse,
+                app.gdi.font_small,
+                COL_BG_CARD,
+                app.dpi_scale,
+            );
+            true
+        }
+        ID_CHK_UPLOAD_PREPARSE => {
+            draw_dark_checkbox(
+                dis,
+                "对未预解析的原始包先本地预解析再上传",
+                app.settings.upload_preparse,
+                app.gdi.font_small,
+                COL_BG_INSET,
+                app.dpi_scale,
+            );
+            true
+        }
+        ID_CHK_CLEAN_PKG => {
+            draw_dark_checkbox(
+                dis,
+                "上传完成后自动删除本地上传包 (.yylogs)",
+                app.settings.auto_clean_packages,
+                app.gdi.font_small,
+                COL_BG_INSET,
+                app.dpi_scale,
+            );
+            true
+        }
+        ID_CHK_CLEAN_SESS => {
+            draw_dark_checkbox(
+                dis,
+                "整段会话上传后清理原始记录（采集中自动保护）",
+                app.settings.auto_clean_sessions,
+                app.gdi.font_small,
+                COL_BG_INSET,
+                app.dpi_scale,
+            );
+            true
+        }
+        ID_SESSIONS_LIST => {
+            let idx = dis.itemID as usize;
+            if dis.itemID == u32::MAX || idx >= app.sessions.len() {
+                return true;
+            }
+            let s = &app.sessions[idx];
+            let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+            draw_dark_list_row_bg(dis.hDC, dis.rcItem, idx, selected, app.dpi_scale);
+
+            let mut x = dis.rcItem.left + sx(10);
+            let pill_h = sx(18);
+            let pill_y = dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top - pill_h) / 2);
+            let battles = s
+                .battle_count
+                .map(|n| format!("{n} 场"))
+                .unwrap_or_else(|| "待恢复".into());
+            let bw = draw_pill(
+                dis.hDC,
+                app.gdi.font_badge,
+                x,
+                pill_y,
+                pill_h,
+                sx(6),
+                sx(4),
+                &battles,
+                COL_SELF_BG,
+                COL_SELF_BORDER,
+                COL_SELF_TEXT,
+            );
+            x += bw + sx(8);
+
+            if s.interrupted {
+                let tw = draw_pill(
+                    dis.hDC,
+                    app.gdi.font_badge,
+                    x,
+                    pill_y,
+                    pill_h,
+                    sx(6),
+                    sx(4),
+                    "采集中",
+                    COL_BOSS_BG,
+                    COL_BOSS_BORDER,
+                    COL_BOSS_TEXT,
+                );
+                x += tw + sx(8);
+            }
+
+            let size_str = format_size(s.raw_bytes);
+            draw_list_row_right_tag(
+                dis.hDC,
+                app.gdi.font_small,
+                dis.rcItem,
+                sx(10),
+                &size_str,
+                if selected { COL_GOLD } else { COL_TEXT_MUTED },
+            );
+
+            let title = format!("{}  {}", s.date, s.time);
+            draw_text_line(
+                dis.hDC,
+                if selected { app.gdi.font_body_bold } else { app.gdi.font_body },
+                COL_TEXT_PRIMARY,
+                RECT {
+                    left: x,
+                    top: dis.rcItem.top,
+                    right: dis.rcItem.right - sx(85),
+                    bottom: dis.rcItem.bottom,
+                },
+                &title,
+                0,
+            );
+            true
+        }
+        ID_FIGHTS_LIST => {
+            let idx = dis.itemID as usize;
+            let battles = app
+                .current_session_idx
+                .and_then(|si| app.sessions.get(si))
+                .and_then(|s| app.session_battles.get(&s.id));
+            let Some(b) = battles.and_then(|v| v.get(idx)) else {
+                return true;
+            };
+            let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+            draw_dark_list_row_bg(dis.hDC, dis.rcItem, idx, selected, app.dpi_scale);
+
+            let mut x = dis.rcItem.left + sx(10);
+            let chk = if selected { "✓" } else { "○" };
+            draw_text_line(
+                dis.hDC,
+                app.gdi.font_body_bold,
+                if selected { COL_GOLD } else { COL_TEXT_MUTED },
+                RECT {
+                    left: x,
+                    top: dis.rcItem.top,
+                    right: x + sx(16),
+                    bottom: dis.rcItem.bottom,
+                },
+                chk,
+                0,
+            );
+            x += sx(20);
+
+            let pill_h = sx(18);
+            let pill_y = dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top - pill_h) / 2);
+            let (lbl, bg, bd, fg) = if b.result == "kill" {
+                ("击杀", COL_KILL_BG, COL_KILL_BORDER, COL_KILL_TEXT)
+            } else {
+                ("团灭", COL_WIPE_BG, COL_WIPE_BORDER, COL_WIPE_TEXT)
+            };
+            let pw = draw_pill(dis.hDC, app.gdi.font_badge, x, pill_y, pill_h, sx(6), sx(4), lbl, bg, bd, fg);
+            x += pw + sx(8);
+
+            let meta = format!("{:.0}s · 伤害 {:.0}", b.duration_sec, b.total_damage);
+            draw_list_row_right_tag(
+                dis.hDC,
+                app.gdi.font_small,
+                dis.rcItem,
+                sx(10),
+                &meta,
+                if selected { COL_TEXT_SECONDARY } else { COL_TEXT_MUTED },
+            );
+
+            let name = format!("#{} {}", b.index, b.name);
+            draw_text_line(
+                dis.hDC,
+                if selected { app.gdi.font_body_bold } else { app.gdi.font_body },
+                COL_TEXT_PRIMARY,
+                RECT {
+                    left: x,
+                    top: dis.rcItem.top,
+                    right: dis.rcItem.right - sx(155),
+                    bottom: dis.rcItem.bottom,
+                },
+                &name,
+                0,
+            );
+            true
+        }
+        ID_PACKAGES_LIST => {
+            let idx = dis.itemID as usize;
+            let Some(p) = app.packages.get(idx) else {
+                return true;
+            };
+            let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+            draw_dark_list_row_bg(dis.hDC, dis.rcItem, idx, selected, app.dpi_scale);
+
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            let size = fs::metadata(p).map(|m| format_size(m.len())).unwrap_or_default();
+            draw_list_row_right_tag(
+                dis.hDC,
+                app.gdi.font_small,
+                dis.rcItem,
+                sx(10),
+                &size,
+                if selected { COL_GOLD } else { COL_TEXT_MUTED },
+            );
+            let prefix = if selected { "✓ " } else { "○ " };
+            draw_text_line(
+                dis.hDC,
+                if selected { app.gdi.font_body_bold } else { app.gdi.font_body },
+                COL_TEXT_PRIMARY,
+                RECT {
+                    left: dis.rcItem.left + sx(10),
+                    top: dis.rcItem.top,
+                    right: dis.rcItem.right - sx(80),
+                    bottom: dis.rcItem.bottom,
+                },
+                &format!("{prefix}{name}"),
+                0,
+            );
+            true
+        }
+        ID_TASKS_LIST => {
+            let idx = dis.itemID as usize;
+            let Some(t) = app.tasks.get(idx) else {
+                return true;
+            };
+            let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+            draw_dark_list_row_bg(dis.hDC, dis.rcItem, idx, selected, app.dpi_scale);
+
+            let mode = t.mode.as_deref().unwrap_or("raw");
+            draw_list_row_right_tag(
+                dis.hDC,
+                app.gdi.font_small,
+                dis.rcItem,
+                sx(10),
+                &format!("{} ({mode})", t.status),
+                COL_GOLD,
+            );
+            draw_text_line(
+                dis.hDC,
+                app.gdi.font_small,
+                COL_TEXT_PRIMARY,
+                RECT {
+                    left: dis.rcItem.left + sx(10),
+                    top: dis.rcItem.top,
+                    right: dis.rcItem.right - sx(120),
+                    bottom: dis.rcItem.bottom,
+                },
+                &t.id,
+                0,
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 unsafe extern "system" fn uploader_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -590,6 +1414,98 @@ unsafe extern "system" fn uploader_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            UP_APP.with(|cell| {
+                if let Some(app) = cell.borrow().as_ref() {
+                    paint_uploader_window(hwnd, hdc, app);
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_MEASUREITEM => {
+            let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+            let scale = window_dpi_scale(hwnd);
+            let h = match mis.CtlID as i32 {
+                ID_SESSIONS_LIST | ID_FIGHTS_LIST => 30,
+                _ => 26,
+            };
+            mis.itemHeight = scale_px(h, scale) as u32;
+            return LRESULT(1);
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            let handled = UP_APP.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|app| draw_uploader_item(dis, app))
+                    .unwrap_or(false)
+            });
+            if handled {
+                return LRESULT(1);
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as _);
+            let ctrl_hwnd = HWND(lparam.0 as _);
+            let (bg, fg, is_inset) = UP_APP.with(|cell| {
+                if let Some(app) = cell.borrow().as_ref() {
+                    if ctrl_hwnd == app.hwnd_status_log || ctrl_hwnd == app.hwnd_upload_status {
+                        return (COL_BG_INSET, COL_TEXT_SECONDARY, true);
+                    }
+                }
+                (COL_BG_INPUT, COL_TEXT_PRIMARY, false)
+            });
+            SetTextColor(hdc, fg);
+            SetBkColor(hdc, bg);
+            let br = UP_APP.with(|cell| {
+                cell.borrow().as_ref().map(|app| {
+                    if is_inset {
+                        app.gdi.br_inset.0 as isize
+                    } else {
+                        app.gdi.br_input.0 as isize
+                    }
+                })
+            });
+            if let Some(b) = br {
+                return LRESULT(b);
+            }
+        }
+        WM_CTLCOLORLISTBOX => {
+            let hdc = HDC(wparam.0 as _);
+            SetTextColor(hdc, COL_TEXT_PRIMARY);
+            SetBkColor(hdc, COL_BG_INPUT);
+            let br = UP_APP.with(|cell| cell.borrow().as_ref().map(|app| app.gdi.br_input.0 as isize));
+            if let Some(b) = br {
+                return LRESULT(b);
+            }
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as _);
+            let ctrl_hwnd = HWND(lparam.0 as _);
+            let is_log = UP_APP.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .is_some_and(|app| ctrl_hwnd == app.hwnd_status_log || ctrl_hwnd == app.hwnd_upload_status)
+            });
+            SetTextColor(hdc, COL_TEXT_SECONDARY);
+            SetBkColor(hdc, if is_log { COL_BG_INSET } else { COL_BG_CARD });
+            let br = UP_APP.with(|cell| {
+                cell.borrow().as_ref().map(|app| {
+                    if is_log {
+                        app.gdi.br_inset.0 as isize
+                    } else {
+                        app.gdi.br_card.0 as isize
+                    }
+                })
+            });
+            if let Some(b) = br {
+                return LRESULT(b);
+            }
+        }
         WM_TIMER if wparam.0 == TIMER_UPLOADER_POLL => {
             UP_APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
@@ -617,8 +1533,9 @@ unsafe extern "system" fn uploader_wndproc(
                                         .clone()
                                         .or_else(|| u.username.clone())
                                         .unwrap_or_else(|| u.id_key());
-                                    set_text(app.hwnd_account_lbl, &format!("已登录：{name}"));
+                                    app.account_text = format!("已登录：{name}");
                                     set_text(app.hwnd_password, "");
+                                    app.repaint();
                                     app.update_button_states();
                                     let c = Arc::clone(&app.client);
                                     let tx = app.tx.clone();
@@ -633,9 +1550,10 @@ unsafe extern "system" fn uploader_wndproc(
                                 }
                             },
                             WorkerMsg::LogoutDone => {
-                                set_text(app.hwnd_account_lbl, "未登录");
+                                app.account_text = "燕云 LOGS 账号 · 未登录".into();
                                 app.tasks.clear();
                                 app.refresh_tasks_list();
+                                app.repaint();
                                 app.update_button_states();
                             }
                             WorkerMsg::TasksLoaded(res) => {
@@ -664,7 +1582,8 @@ unsafe extern "system" fn uploader_wndproc(
                             WorkerMsg::UpdateCheck(res) => match res {
                                 Ok(st) if st.status == "ready" => {
                                     let v = st.target_version.unwrap_or_default();
-                                    set_text(app.hwnd_update_btn, &format!("重启更新 v{v}"));
+                                    app.update_btn_text = format!("重启更新 v{v}");
+                                    app.update_button_states();
                                     if msg_confirm(
                                         app.hwnd_main,
                                         "发现新版本",
@@ -698,10 +1617,15 @@ unsafe extern "system" fn uploader_wndproc(
         WM_COMMAND => {
             let id = (wparam.0 & 0xffff) as i32;
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
+            if (id == ID_USERNAME || id == ID_PASSWORD)
+                && (code == EN_SETFOCUS || code == EN_KILLFOCUS)
+            {
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
             UP_APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     if id == ID_SESSIONS_LIST && code == 1 {
-                        // LBN_SELCHANGE
                         app.sync_current_fight_selection();
                         let sel = SendMessageW(app.hwnd_sessions, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                         if sel >= 0 {
@@ -734,28 +1658,37 @@ unsafe extern "system" fn uploader_wndproc(
                         ID_CHANGE_DEST => {
                             if let Some(dir) = pick_folder(hwnd, "选择上传包输出目录") {
                                 app.output_dir = dir;
-                                set_text(
-                                    app.hwnd_dest_lbl,
-                                    &format!("保存到：{}", app.output_dir.display()),
-                                );
+                                app.repaint();
                             }
                         }
                         ID_OPEN_DEST => {
                             let _ = fs::create_dir_all(&app.output_dir);
                             shell_open_path_or_url(&app.output_dir.to_string_lossy());
                         }
-                        ID_CHK_LOCAL_PREPARSE
-                        | ID_CHK_UPLOAD_PREPARSE
-                        | ID_CHK_CLEAN_PKG
-                        | ID_CHK_CLEAN_SESS => {
-                            app.settings.local_preparse = is_checked(app.hwnd_chk_local_pre);
-                            app.settings.upload_preparse = is_checked(app.hwnd_chk_up_pre);
-                            app.settings.auto_clean_packages = is_checked(app.hwnd_chk_clean_pkg);
-                            app.settings.auto_clean_sessions =
-                                app.settings.auto_clean_packages && is_checked(app.hwnd_chk_clean_sess);
-                            set_checked(app.hwnd_chk_clean_sess, app.settings.auto_clean_sessions);
+                        ID_CHK_LOCAL_PREPARSE => {
+                            app.settings.local_preparse = !app.settings.local_preparse;
                             let _ = app.settings.save(&app.user_data_dir);
                             app.update_button_states();
+                        }
+                        ID_CHK_UPLOAD_PREPARSE => {
+                            app.settings.upload_preparse = !app.settings.upload_preparse;
+                            let _ = app.settings.save(&app.user_data_dir);
+                            app.update_button_states();
+                        }
+                        ID_CHK_CLEAN_PKG => {
+                            app.settings.auto_clean_packages = !app.settings.auto_clean_packages;
+                            if !app.settings.auto_clean_packages {
+                                app.settings.auto_clean_sessions = false;
+                            }
+                            let _ = app.settings.save(&app.user_data_dir);
+                            app.update_button_states();
+                        }
+                        ID_CHK_CLEAN_SESS => {
+                            if app.settings.auto_clean_packages {
+                                app.settings.auto_clean_sessions = !app.settings.auto_clean_sessions;
+                                let _ = app.settings.save(&app.user_data_dir);
+                                app.update_button_states();
+                            }
                         }
                         ID_GENERATE => app.start_generate(),
                         ID_LOGIN => {
@@ -867,6 +1800,298 @@ unsafe extern "system" fn uploader_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn create_uploader_hwnd(
+    bundle: Arc<AppConfigBundle>,
+    resources_root: PathBuf,
+    data_root: PathBuf,
+    user_data_dir: PathBuf,
+    source_root: PathBuf,
+    output_dir: PathBuf,
+    settings: UploaderSettings,
+    client: Arc<UploadClient>,
+) -> Result<HWND> {
+    let hinst = unsafe { GetModuleHandleW(None)? };
+    let cls = to_wide("YyslsUploaderDarkCls");
+    unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(uploader_wndproc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let title = to_wide(&format!("燕云 LOGS 上传工作台 v{APP_VERSION}"));
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1068,
+            758,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|e| anyhow!("CreateWindowExW uploader failed: {e}"))?;
+
+        apply_dark_window_chrome(hwnd, COL_BG_HEADER);
+        let dpi_scale = window_dpi_scale(hwnd);
+        let sx = |v: i32| scale_px(v, dpi_scale);
+        if (dpi_scale - 1.0).abs() > 0.02 {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                sx(1068),
+                sx(758),
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
+        }
+        center_window_on_owner(hwnd, HWND::default());
+
+        let gdi = DarkGdiResources::new(dpi_scale);
+        let font_body_ptr = gdi.font_body.0 as usize;
+        let font_small_ptr = gdi.font_small.0 as usize;
+
+        let ctrl = |cls_s: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32, small: bool| -> HWND {
+            let cw = to_wide(cls_s);
+            let tw = to_wide(text);
+            let c = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cw.as_ptr()),
+                PCWSTR(tw.as_ptr()),
+                WINDOW_STYLE(style),
+                sx(x),
+                sx(y),
+                sx(w),
+                sx(h),
+                hwnd,
+                HMENU(id as _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(
+                c,
+                WM_SETFONT,
+                WPARAM(if small { font_small_ptr } else { font_body_ptr }),
+                LPARAM(1),
+            );
+            c
+        };
+
+        let base = WS_CHILD.0 | WS_VISIBLE.0;
+        let btn = base | BS_OWNERDRAW as u32 | WS_TABSTOP.0;
+
+        // Top header update button
+        let hwnd_update_btn = ctrl("BUTTON", "检查更新", btn, 938, 14, 96, 28, ID_CHECK_UPDATE, true);
+
+        // Card 01: Sessions & Fights
+        ctrl("BUTTON", "刷新列表", btn, 434, 76, 76, 26, ID_REFRESH_SESSIONS, true);
+        ctrl("BUTTON", "更换目录", btn, 516, 76, 80, 26, ID_CHANGE_SOURCE, true);
+        let hwnd_sessions = ctrl(
+            "LISTBOX",
+            "",
+            base | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32,
+            34,
+            144,
+            562,
+            128,
+            ID_SESSIONS_LIST,
+            false,
+        );
+        apply_dark_control_theme(hwnd_sessions, "DarkMode_Explorer");
+        SendMessageW(hwnd_sessions, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(30) as isize));
+
+        ctrl("BUTTON", "全选场次", btn, 434, 281, 76, 24, ID_SELECT_ALL_FIGHTS, true);
+        ctrl("BUTTON", "清空勾选", btn, 516, 281, 80, 24, ID_CLEAR_FIGHTS, true);
+        let hwnd_fights = ctrl(
+            "LISTBOX",
+            "",
+            base
+                | WS_VSCROLL.0
+                | LBS_MULTIPLESEL as u32
+                | LBS_EXTENDEDSEL as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32,
+            34,
+            312,
+            562,
+            118,
+            ID_FIGHTS_LIST,
+            false,
+        );
+        apply_dark_control_theme(hwnd_fights, "DarkMode_Explorer");
+        SendMessageW(hwnd_fights, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(30) as isize));
+
+        // Card 02: Generate
+        ctrl("BUTTON", "更换目录", btn, 412, 466, 82, 26, ID_CHANGE_DEST, true);
+        ctrl("BUTTON", "打开文件夹 ↗", btn, 500, 466, 96, 26, ID_OPEN_DEST, true);
+        let hwnd_chk_local_pre = ctrl("BUTTON", "", btn, 32, 532, 560, 22, ID_CHK_LOCAL_PREPARSE, true);
+        let hwnd_gen_btn = ctrl("BUTTON", "生成所选压缩包 →", btn, 32, 560, 190, 30, ID_GENERATE, false);
+        let hwnd_status_log = ctrl(
+            "EDIT",
+            "勾选上方会话与战斗场次后，点击「生成所选压缩包 →」。",
+            base | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32,
+            36,
+            602,
+            556,
+            84,
+            0,
+            true,
+        );
+        apply_dark_control_theme(hwnd_status_log, "DarkMode_Explorer");
+
+        // Card 03: Right column Sync & Upload
+        let rx = 628;
+        let hwnd_logout_btn = ctrl("BUTTON", "退出", btn, rx + 332, 118, 60, 24, ID_LOGOUT, true);
+        let hwnd_username = ctrl(
+            "EDIT",
+            "",
+            base | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0,
+            rx + 34,
+            160,
+            164,
+            18,
+            ID_USERNAME,
+            false,
+        );
+        apply_dark_control_theme(hwnd_username, "DarkMode_Explorer");
+        set_edit_placeholder(hwnd_username, "网站用户名");
+
+        let hwnd_password = ctrl(
+            "EDIT",
+            "",
+            base | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32 | WS_TABSTOP.0,
+            rx + 222,
+            160,
+            162,
+            18,
+            ID_PASSWORD,
+            false,
+        );
+        apply_dark_control_theme(hwnd_password, "DarkMode_Explorer");
+        set_edit_placeholder(hwnd_password, "登录密码");
+
+        let hwnd_login_btn = ctrl("BUTTON", "登录账号", btn, rx + 26, 188, 366, 26, ID_LOGIN, false);
+
+        ctrl("BUTTON", "选择已有包 +", btn, rx + 236, 229, 98, 24, ID_SELECT_PACKAGES, true);
+        ctrl("BUTTON", "移除", btn, rx + 340, 229, 64, 24, ID_REMOVE_PACKAGE, true);
+        let hwnd_packages = ctrl(
+            "LISTBOX",
+            "",
+            base
+                | WS_VSCROLL.0
+                | LBS_MULTIPLESEL as u32
+                | LBS_EXTENDEDSEL as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32,
+            rx + 16,
+            260,
+            386,
+            90,
+            ID_PACKAGES_LIST,
+            false,
+        );
+        apply_dark_control_theme(hwnd_packages, "DarkMode_Explorer");
+        SendMessageW(hwnd_packages, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(26) as isize));
+
+        let hwnd_chk_up_pre = ctrl("BUTTON", "", btn, rx + 24, 368, 372, 22, ID_CHK_UPLOAD_PREPARSE, true);
+        let hwnd_chk_clean_pkg = ctrl("BUTTON", "", btn, rx + 24, 392, 372, 22, ID_CHK_CLEAN_PKG, true);
+        let hwnd_chk_clean_sess = ctrl("BUTTON", "", btn, rx + 40, 416, 356, 22, ID_CHK_CLEAN_SESS, true);
+
+        let hwnd_upload_btn = ctrl("BUTTON", "上传所选包 ↑", btn, rx + 14, 452, 136, 32, ID_UPLOAD, false);
+        let hwnd_stop_btn = ctrl("BUTTON", "停止上传", btn, rx + 158, 452, 102, 32, ID_STOP_UPLOAD, false);
+        let hwnd_open_report_btn = ctrl("BUTTON", "打开报告网页 ↗", btn, rx + 268, 452, 136, 32, ID_OPEN_REPORT, false);
+
+        let hwnd_upload_status = ctrl(
+            "EDIT",
+            "登录后手动上传。断线后可重新选择同一个包断点续传。",
+            base | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32,
+            rx + 18,
+            497,
+            380,
+            74,
+            0,
+            true,
+        );
+        apply_dark_control_theme(hwnd_upload_status, "DarkMode_Explorer");
+
+        ctrl("BUTTON", "刷新", btn, rx + 266, 581, 56, 24, ID_REFRESH_TASKS, true);
+        ctrl("BUTTON", "取消任务", btn, rx + 328, 581, 76, 24, ID_CANCEL_TASK, true);
+        let hwnd_tasks = ctrl(
+            "LISTBOX",
+            "",
+            base | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32,
+            rx + 16,
+            612,
+            386,
+            76,
+            ID_TASKS_LIST,
+            true,
+        );
+        apply_dark_control_theme(hwnd_tasks, "DarkMode_Explorer");
+        SendMessageW(hwnd_tasks, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(sx(26) as isize));
+
+        let (tx, rx_chan) = unbounded();
+        let st = UploaderState {
+            bundle,
+            resources_root,
+            data_root,
+            user_data_dir,
+            source_root,
+            output_dir,
+            settings,
+            sessions: Vec::new(),
+            current_session_idx: None,
+            session_battles: HashMap::new(),
+            selected_fight_paths: HashMap::new(),
+            packages: Vec::new(),
+            tasks: Vec::new(),
+            client,
+            tx,
+            rx: rx_chan,
+            busy_generate: false,
+            busy_upload: false,
+            dpi_scale,
+            gdi,
+            account_text: "燕云 LOGS 账号 · 未登录".into(),
+            update_btn_text: "检查更新".into(),
+            hwnd_main: hwnd,
+            hwnd_sessions,
+            hwnd_fights,
+            hwnd_chk_local_pre,
+            hwnd_gen_btn,
+            hwnd_status_log,
+            hwnd_username,
+            hwnd_password,
+            hwnd_login_btn,
+            hwnd_logout_btn,
+            hwnd_packages,
+            hwnd_chk_up_pre,
+            hwnd_chk_clean_pkg,
+            hwnd_chk_clean_sess,
+            hwnd_upload_btn,
+            hwnd_stop_btn,
+            hwnd_upload_status,
+            hwnd_tasks,
+            hwnd_update_btn,
+            hwnd_open_report_btn,
+            last_report_url: None,
+        };
+        UP_APP.with(|cell| {
+            *cell.borrow_mut() = Some(st);
+        });
+        Ok(hwnd)
+    }
+}
+
 pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<()> {
     fs::create_dir_all(&data_root)?;
     let bundle = Arc::new(AppConfigBundle::load(&resources_root)?);
@@ -897,365 +2122,27 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
         user_data_dir.join("upload-state.json"),
     ));
 
-    let hinst = unsafe { GetModuleHandleW(None)? };
-    let cls = to_wide("YyslsUploaderMainCls");
-    unsafe {
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(uploader_wndproc),
-            hInstance: hinst.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH(16 as _),
-            lpszClassName: PCWSTR(cls.as_ptr()),
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
+    let hwnd = create_uploader_hwnd(
+        bundle,
+        resources_root,
+        data_root,
+        user_data_dir,
+        source_root,
+        output_dir,
+        settings,
+        client,
+    )?;
 
-        let title = to_wide(&format!("燕云 LOGS 上传工作台 v{APP_VERSION}（纯原生 Rust）"));
-        let hwnd = CreateWindowExW(
-            Default::default(),
-            PCWSTR(cls.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1060,
-            720,
-            HWND::default(),
-            None,
-            hinst,
-            None,
-        )
-        .map_err(|e| anyhow!("CreateWindowExW uploader failed: {e}"))?;
-
-        let dpi_scale = window_dpi_scale(hwnd);
-        let sx = |v: i32| scale_px(v, dpi_scale);
-        if (dpi_scale - 1.0).abs() > 0.02 {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                hwnd,
-                HWND::default(),
-                0,
-                0,
-                sx(1060),
-                sx(720),
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-            );
+    UP_APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.refresh_sessions();
+            st.update_button_states();
         }
+    });
 
-        let font_name = to_wide("Microsoft YaHei UI");
-        let hfont = CreateFontW(
-            -sx(13),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            PCWSTR(font_name.as_ptr()),
-        );
-        let font_ptr = if hfont.is_invalid() {
-            GetStockObject(DEFAULT_GUI_FONT).0 as usize
-        } else {
-            hfont.0 as usize
-        };
-
-        let ctrl = |cls_s: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: i32| -> HWND {
-            let cw = to_wide(cls_s);
-            let tw = to_wide(text);
-            let c = CreateWindowExW(
-                Default::default(),
-                PCWSTR(cw.as_ptr()),
-                PCWSTR(tw.as_ptr()),
-                WINDOW_STYLE(style),
-                sx(x),
-                sx(y),
-                sx(w),
-                sx(h),
-                hwnd,
-                HMENU(id as _),
-                hinst,
-                None,
-            )
-            .unwrap_or_default();
-            SendMessageW(c, WM_SETFONT, WPARAM(font_ptr), LPARAM(1));
-            c
-        };
-
-        let base = WS_CHILD.0 | WS_VISIBLE.0;
-
-        // Top header bar
-        ctrl(
-            "STATIC",
-            "燕云 LOGS 记录工作台 · 场次自选 · 本地预解析 · 分片断点续传 · Ed25519 增量更新",
-            base,
-            16,
-            12,
-            740,
-            22,
-            0,
-        );
-        let hwnd_update_btn = ctrl(
-            "BUTTON",
-            "检查更新",
-            base | WS_TABSTOP.0,
-            920,
-            8,
-            110,
-            26,
-            ID_CHECK_UPDATE,
-        );
-
-        // Left column: 01 Sessions & Fights + 02 Generate Package
-        ctrl("STATIC", "01 选择战斗记录与场次", base, 16, 44, 220, 20, 0);
-        ctrl("BUTTON", "刷新列表", base | WS_TABSTOP.0, 420, 40, 80, 24, ID_REFRESH_SESSIONS);
-        ctrl("BUTTON", "更换目录", base | WS_TABSTOP.0, 508, 40, 80, 24, ID_CHANGE_SOURCE);
-        let hwnd_source_lbl = ctrl(
-            "STATIC",
-            &format!("记录来源：{}", source_root.display()),
-            base,
-            16,
-            68,
-            572,
-            20,
-            0,
-        );
-        let hwnd_sessions = ctrl(
-            "LISTBOX",
-            "",
-            base | WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32,
-            16,
-            92,
-            572,
-            165,
-            ID_SESSIONS_LIST,
-        );
-        ctrl("STATIC", "会话内战斗场次（可多选精确勾选单场战斗）：", base, 16, 264, 340, 20, 0);
-        ctrl("BUTTON", "全选场次", base | WS_TABSTOP.0, 420, 260, 80, 24, ID_SELECT_ALL_FIGHTS);
-        ctrl("BUTTON", "清空勾选", base | WS_TABSTOP.0, 508, 260, 80, 24, ID_CLEAR_FIGHTS);
-        let hwnd_fights = ctrl(
-            "LISTBOX",
-            "",
-            base | WS_BORDER.0 | WS_VSCROLL.0 | LBS_MULTIPLESEL as u32 | LBS_EXTENDEDSEL as u32,
-            16,
-            288,
-            572,
-            135,
-            ID_FIGHTS_LIST,
-        );
-
-        // 02 Generate
-        ctrl("STATIC", "02 生成上传包", base, 16, 434, 180, 20, 0);
-        ctrl("BUTTON", "更换输出目录", base | WS_TABSTOP.0, 390, 430, 100, 24, ID_CHANGE_DEST);
-        ctrl("BUTTON", "打开文件夹", base | WS_TABSTOP.0, 498, 430, 90, 24, ID_OPEN_DEST);
-        let hwnd_dest_lbl = ctrl(
-            "STATIC",
-            &format!("保存到：{}", output_dir.display()),
-            base,
-            16,
-            458,
-            572,
-            20,
-            0,
-        );
-        let hwnd_chk_local_pre = ctrl(
-            "BUTTON",
-            "先在本地预解析为轻量报告包（推荐大文件，体积通常缩小 90% 以上）",
-            base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-            16,
-            482,
-            572,
-            22,
-            ID_CHK_LOCAL_PREPARSE,
-        );
-        set_checked(hwnd_chk_local_pre, settings.local_preparse);
-        let hwnd_gen_btn = ctrl(
-            "BUTTON",
-            "生成所选压缩包 →",
-            base | WS_TABSTOP.0,
-            16,
-            512,
-            210,
-            32,
-            ID_GENERATE,
-        );
-        let hwnd_status_log = ctrl(
-            "EDIT",
-            "勾选上方会话与战斗场次后，点击「生成所选压缩包」。",
-            base | WS_BORDER.0 | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32,
-            16,
-            552,
-            572,
-            116,
-            0,
-        );
-
-        // Right column: 03 Sync & Upload
-        let rx = 612;
-        ctrl("STATIC", "03 同步到报告库 (yylogs.dreemurr.net)", base, rx, 44, 340, 20, 0);
-        let hwnd_account_lbl = ctrl("STATIC", "未登录（密码不保存在本机）", base, rx, 68, 320, 20, 0);
-        let hwnd_logout_btn = ctrl("BUTTON", "退出登录", base | WS_TABSTOP.0, rx + 334, 64, 84, 24, ID_LOGOUT);
-        ctrl("STATIC", "用户名：", base, rx, 98, 60, 20, 0);
-        let hwnd_username = ctrl(
-            "EDIT",
-            "",
-            base | WS_BORDER.0 | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0,
-            rx + 62,
-            95,
-            140,
-            24,
-            ID_USERNAME,
-        );
-        ctrl("STATIC", "密码：", base, rx + 210, 98, 46, 20, 0);
-        let hwnd_password = ctrl(
-            "EDIT",
-            "",
-            base | WS_BORDER.0 | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32 | WS_TABSTOP.0,
-            rx + 258,
-            95,
-            160,
-            24,
-            ID_PASSWORD,
-        );
-        let hwnd_login_btn = ctrl("BUTTON", "登录账号", base | WS_TABSTOP.0, rx, 126, 418, 28, ID_LOGIN);
-
-        ctrl("STATIC", "待上传文件队列：", base, rx, 166, 160, 20, 0);
-        ctrl("BUTTON", "选择已有包 ＋", base | WS_TABSTOP.0, rx + 216, 162, 110, 24, ID_SELECT_PACKAGES);
-        ctrl("BUTTON", "移除所选", base | WS_TABSTOP.0, rx + 332, 162, 86, 24, ID_REMOVE_PACKAGE);
-        let hwnd_packages = ctrl(
-            "LISTBOX",
-            "",
-            base | WS_BORDER.0 | WS_VSCROLL.0 | LBS_MULTIPLESEL as u32 | LBS_EXTENDEDSEL as u32,
-            rx,
-            190,
-            418,
-            115,
-            ID_PACKAGES_LIST,
-        );
-
-        let hwnd_chk_up_pre = ctrl(
-            "BUTTON",
-            "对未预解析的原始包先本地预解析再上传",
-            base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-            rx,
-            312,
-            418,
-            22,
-            ID_CHK_UPLOAD_PREPARSE,
-        );
-        set_checked(hwnd_chk_up_pre, settings.upload_preparse);
-
-        let hwnd_chk_clean_pkg = ctrl(
-            "BUTTON",
-            "上传完成后自动删除本地上传包 (.yylogs)",
-            base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-            rx,
-            336,
-            418,
-            22,
-            ID_CHK_CLEAN_PKG,
-        );
-        set_checked(hwnd_chk_clean_pkg, settings.auto_clean_packages);
-
-        let hwnd_chk_clean_sess = ctrl(
-            "BUTTON",
-            "整段会话上传后同时清理原始记录（采集中自动保护）",
-            base | BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-            rx + 16,
-            360,
-            402,
-            22,
-            ID_CHK_CLEAN_SESS,
-        );
-        set_checked(hwnd_chk_clean_sess, settings.auto_clean_sessions);
-
-        let hwnd_upload_btn = ctrl("BUTTON", "上传所选包 ↑", base | WS_TABSTOP.0, rx, 390, 146, 32, ID_UPLOAD);
-        let hwnd_stop_btn = ctrl("BUTTON", "停止上传", base | WS_TABSTOP.0, rx + 154, 390, 114, 32, ID_STOP_UPLOAD);
-        let hwnd_open_report_btn = ctrl("BUTTON", "打开报告网页 ↗", base | WS_TABSTOP.0, rx + 276, 390, 142, 32, ID_OPEN_REPORT);
-
-        let hwnd_upload_status = ctrl(
-            "EDIT",
-            "登录后手动上传。断线后可重新选择同一个包断点续传。",
-            base | WS_BORDER.0 | WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32,
-            rx,
-            430,
-            418,
-            105,
-            0,
-        );
-
-        ctrl("STATIC", "账号上传任务：", base, rx, 544, 140, 20, 0);
-        ctrl("BUTTON", "刷新任务", base | WS_TABSTOP.0, rx + 244, 540, 82, 24, ID_REFRESH_TASKS);
-        ctrl("BUTTON", "取消任务", base | WS_TABSTOP.0, rx + 334, 540, 84, 24, ID_CANCEL_TASK);
-        let hwnd_tasks = ctrl(
-            "LISTBOX",
-            "",
-            base | WS_BORDER.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32,
-            rx,
-            568,
-            418,
-            100,
-            ID_TASKS_LIST,
-        );
-
-        let (tx, rx_chan) = unbounded();
-        let mut st = UploaderState {
-            bundle,
-            resources_root,
-            data_root,
-            user_data_dir,
-            source_root,
-            output_dir,
-            settings,
-            sessions: Vec::new(),
-            current_session_idx: None,
-            session_battles: HashMap::new(),
-            selected_fight_paths: HashMap::new(),
-            packages: Vec::new(),
-            tasks: Vec::new(),
-            client,
-            tx,
-            rx: rx_chan,
-            busy_generate: false,
-            busy_upload: false,
-            hwnd_main: hwnd,
-            hwnd_source_lbl,
-            hwnd_sessions,
-            hwnd_fights,
-            hwnd_dest_lbl,
-            hwnd_chk_local_pre,
-            hwnd_gen_btn,
-            hwnd_status_log,
-            hwnd_account_lbl,
-            hwnd_username,
-            hwnd_password,
-            hwnd_login_btn,
-            hwnd_logout_btn,
-            hwnd_packages,
-            hwnd_chk_up_pre,
-            hwnd_chk_clean_pkg,
-            hwnd_chk_clean_sess,
-            hwnd_upload_btn,
-            hwnd_stop_btn,
-            hwnd_upload_status,
-            hwnd_tasks,
-            hwnd_update_btn,
-            hwnd_open_report_btn,
-            last_report_url: None,
-        };
-        st.refresh_sessions();
-        st.update_button_states();
-
-        UP_APP.with(|cell| {
-            *cell.borrow_mut() = Some(st);
-        });
-
+    unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
         SetTimer(hwnd, TIMER_UPLOADER_POLL, 150, None);
 
         let mut msg = MSG::default();
@@ -1270,4 +2157,144 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
     });
     unregister_process_pid(&install_ctx.updates_root, "uploader");
     Ok(())
+}
+
+/// Renders a real painted snapshot of the dark Uploader workbench to a PNG for visual CI inspection.
+pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Result<()> {
+    let bundle = Arc::new(AppConfigBundle::load(resources_root)?);
+    let tmp = std::env::temp_dir().join(format!("yysls-up-preview-{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let mut settings = UploaderSettings::default();
+    settings.local_preparse = true;
+    settings.upload_preparse = true;
+    settings.auto_clean_packages = true;
+    let client = Arc::new(UploadClient::new(
+        UploadClientConfig {
+            schema_version: 1,
+            origin: bundle.upload_client.origin.clone(),
+            concurrency: 2,
+            attempts: 2,
+            request_timeout_ms: 5000,
+            poll_ms: 1000,
+        },
+        UploadFormatLimits::default(),
+        tmp.join("state.json"),
+    ));
+    let hwnd = create_uploader_hwnd(
+        bundle,
+        resources_root.to_path_buf(),
+        tmp.clone(),
+        tmp.clone(),
+        PathBuf::from(r"D:\yylogs123"),
+        PathBuf::from(r"D:\yylogs123\exports"),
+        settings,
+        client,
+    )?;
+
+    UP_APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.sessions = vec![
+                ScannedSession {
+                    id: "2026-12-28T19-30-00-000Z-8120".into(),
+                    date: "2026-12-28".into(),
+                    time: "19:30:00".into(),
+                    session_dir: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120"),
+                    capture: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120\capture"),
+                    original_capture: PathBuf::from(r"D:\yylogs123\2026-12-28T19-30-00-000Z-8120\capture"),
+                    statistics_only: false,
+                    needs_recovery: false,
+                    raw_bytes: 18_400_000,
+                    battle_count: Some(3),
+                    interrupted: true,
+                    requires_schema_repair: false,
+                },
+                ScannedSession {
+                    id: "2026-12-28T15-10-12-400Z-5510".into(),
+                    date: "2026-12-28".into(),
+                    time: "15:10:12".into(),
+                    session_dir: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510"),
+                    capture: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510\capture"),
+                    original_capture: PathBuf::from(r"D:\yylogs123\2026-12-28T15-10-12-400Z-5510\capture"),
+                    statistics_only: false,
+                    needs_recovery: false,
+                    raw_bytes: 42_600_000,
+                    battle_count: Some(5),
+                    interrupted: false,
+                    requires_schema_repair: false,
+                },
+            ];
+            let sid = st.sessions[0].id.clone();
+            st.current_session_idx = Some(0);
+            st.session_battles.insert(
+                sid.clone(),
+                vec![
+                    BattleSummary {
+                        index: 1,
+                        id: "b1".into(),
+                        path: "battles/001.json".into(),
+                        name: "愁铃客（挑战模式）".into(),
+                        difficulty_mode: "challenge".into(),
+                        result: "kill".into(),
+                        start_observed_at: Some("2026-12-28T19:31:00Z".into()),
+                        duration_sec: 194.0,
+                        player_count: 10,
+                        total_damage: 34_820_500.0,
+                        status: "completed".into(),
+                    },
+                    BattleSummary {
+                        index: 2,
+                        id: "b2".into(),
+                        path: "battles/002.json".into(),
+                        name: "虚妄身（竞速挑战）".into(),
+                        difficulty_mode: "challenge".into(),
+                        result: "wipe".into(),
+                        start_observed_at: Some("2026-12-28T19:36:00Z".into()),
+                        duration_sec: 88.0,
+                        player_count: 10,
+                        total_damage: 14_210_900.0,
+                        status: "completed".into(),
+                    },
+                ],
+            );
+            st.selected_fight_paths.insert(
+                sid.clone(),
+                ["battles/001.json".to_string()].into_iter().collect(),
+            );
+            unsafe {
+                for s in &st.sessions {
+                    let w = to_wide(&s.id);
+                    SendMessageW(st.hwnd_sessions, LB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+                }
+                SendMessageW(st.hwnd_sessions, windows::Win32::UI::WindowsAndMessaging::LB_SETCURSEL, WPARAM(0), LPARAM(0));
+            }
+            st.redraw_fights_list(&sid);
+            st.packages.push(PathBuf::from(r"D:\yylogs123\exports\2026-12-28T19-30-00.parsed.yylogs"));
+            st.refresh_packages_list();
+            st.update_button_states();
+        }
+    });
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(hwnd);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let res = capture_hwnd_to_png(hwnd, out_path);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    UP_APP.with(|cell| {
+        let _ = cell.borrow_mut().take();
+    });
+    let _ = fs::remove_dir_all(&tmp);
+    res
 }
