@@ -13,11 +13,12 @@ use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GetBestInterface, GetExtendedTcpTable, GetExtendedUdpTable,
-    GetTcpStatistics, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH, MIB_TCPROW_OWNER_PID,
-    MIB_TCPSTATS_LH, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_ESTAB, MIB_UDPROW_OWNER_PID,
-    MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    GetTcpStatistics, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH, MIB_TCP6ROW_OWNER_PID,
+    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPSTATS_LH, MIB_TCPTABLE_OWNER_PID,
+    MIB_TCP_STATE_ESTAB, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    UDP_TABLE_OWNER_PID,
 };
-use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
@@ -339,6 +340,54 @@ pub fn list_process_tcp_v4_flows(pid: u32) -> Result<Vec<TcpFlow>> {
     bail!("TCP table changed during bounded read")
 }
 
+pub fn count_process_tcp_v6_established(pid: u32) -> usize {
+    let mut size: u32 = 0;
+    unsafe {
+        let _ = GetExtendedTcpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET6.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+    }
+    if size == 0 {
+        return 0;
+    }
+    for _ in 0..3 {
+        let mut buf = vec![0u8; size as usize];
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut size,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if rc == 122 {
+            continue;
+        }
+        if rc != 0 {
+            return 0;
+        }
+        let table = unsafe { &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID) };
+        let count = table.dwNumEntries as usize;
+        let rows_ptr = table.table.as_ptr();
+        let mut estab = 0usize;
+        for i in 0..count {
+            let row: MIB_TCP6ROW_OWNER_PID = unsafe { *rows_ptr.add(i) };
+            if row.dwOwningPid == pid && row.dwState == MIB_TCP_STATE_ESTAB.0 as u32 {
+                estab += 1;
+            }
+        }
+        return estab;
+    }
+    0
+}
+
 pub fn list_process_udp_v4_endpoints(pid: u32) -> Result<Vec<UdpEndpoint>> {
     let mut size: u32 = 0;
     unsafe {
@@ -394,9 +443,69 @@ pub fn list_process_udp_v4_endpoints(pid: u32) -> Result<Vec<UdpEndpoint>> {
 struct AdapterInfo {
     if_index: u32,
     guid_name: String,
+    description: String,
+    friendly_name: String,
     if_type: u32,
+    tunnel_type: u32,
+    phys_addr_len: u32,
     oper_up: bool,
     ipv4_addrs: Vec<Ipv4Addr>,
+}
+
+pub fn is_virtual_adapter_name(description: &str, friendly_name: &str) -> bool {
+    let combined = format!(
+        "{} {}",
+        description.to_ascii_lowercase(),
+        friendly_name.to_ascii_lowercase()
+    );
+    const VIRTUAL_TOKENS: &[&str] = &[
+        "hyper-v",
+        "vethernet",
+        "vmware",
+        "virtualbox",
+        "virtual",
+        "tap-windows",
+        "tap-",
+        "wintun",
+        "wireguard",
+        "npcap",
+        "loopback",
+        "tailscale",
+        "zerotier",
+        "hamachi",
+        "radmin",
+        "bluetooth",
+        "wan miniport",
+        "ras async",
+        "microsoft wi-fi direct",
+        "ndiswan",
+        "clash",
+        "sing-box",
+        "mihomo",
+        "uu",
+    ];
+    VIRTUAL_TOKENS.iter().any(|tok| combined.contains(tok))
+}
+
+impl AdapterInfo {
+    fn is_hardware_ethernet(&self) -> bool {
+        self.oper_up
+            && self.if_type == 6
+            && self.tunnel_type == 0
+            && self.phys_addr_len == 6
+            && !is_virtual_adapter_name(&self.description, &self.friendly_name)
+    }
+}
+
+unsafe fn pwstr_to_string(p: PWSTR) -> String {
+    if p.0.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *p.0.add(len) != 0 && len < 1024 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
 }
 
 fn list_ipv4_adapters() -> Result<Vec<AdapterInfo>> {
@@ -452,10 +561,16 @@ fn list_ipv4_adapters() -> Result<Vec<AdapterInfo>> {
             }
             ua = u.Next;
         }
+        let description = unsafe { pwstr_to_string(a.Description) };
+        let friendly_name = unsafe { pwstr_to_string(a.FriendlyName) };
         out.push(AdapterInfo {
             if_index,
             guid_name,
+            description,
+            friendly_name,
             if_type: a.IfType,
+            tunnel_type: a.TunnelType.0 as u32,
+            phys_addr_len: a.PhysicalAddressLength,
             oper_up: a.OperStatus.0 == 1, // IfOperStatusUp
             ipv4_addrs,
         });
@@ -501,13 +616,17 @@ fn select_interface_for_flow(
     }
 
     // PPPoE fallback: if the route points to a PPP interface (ifType == 23) and there is a
-    // unique active Ethernet interface (ifType == 6), capture PPPoE frames on that Ethernet NIC.
+    // unique active physical Ethernet interface (ifType == 6, HardwareInterface), capture PPPoE frames on it.
     let is_ppp_route = route_ok
         && adapters
             .iter()
             .any(|a| a.if_index == best_if && a.if_type == 23);
     if (matched.is_empty() || (matched.len() == 1 && matched[0].if_type == 23)) && is_ppp_route {
-        let eths: Vec<&AdapterInfo> = up.iter().copied().filter(|a| a.if_type == 6).collect();
+        let eths: Vec<&AdapterInfo> = up
+            .iter()
+            .copied()
+            .filter(|a| a.is_hardware_ethernet())
+            .collect();
         if eths.len() == 1 {
             matched = eths;
             method = "pppoe-ethernet";
@@ -602,6 +721,7 @@ pub fn discover_game(
     }
 
     let loopback_count = flows.iter().filter(|f| f.loopback).count();
+    let ipv6_count = count_process_tcp_v6_established(pid);
     DiscoveryStatus::Running(DiscoveredGame {
         pid,
         process_start_utc: filetime_to_iso_utc(start_ft),
@@ -609,9 +729,9 @@ pub fn discover_game(
         image_base,
         module_path,
         connection_counts: ConnectionCounts {
-            established: flows.len(),
+            established: flows.len() + ipv6_count,
             ipv4: flows.len(),
-            ipv6: 0,
+            ipv6: ipv6_count,
             loopback: loopback_count,
         },
         flows,

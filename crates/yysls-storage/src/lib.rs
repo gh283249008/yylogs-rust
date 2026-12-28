@@ -20,8 +20,10 @@ pub use session_scan::{
     ScannedSession,
 };
 pub use updater::{
-    apply_verified_stage, check_and_stage_update, compute_local_diff, is_allowed_update_path,
-    verify_update_envelope, InstallContext, UpdateEnvelope, UpdateManifest, UpdateState,
+    apply_verified_stage, check_and_stage_update, cleanup_stale_old_binaries, compute_local_diff,
+    is_allowed_update_path, is_rust_binary_path, verify_update_envelope, AppliedUpdate,
+    InstallContext, UpdateEnvelope, UpdateManifest, UpdateState, ALLOWED_RUST_CHANNEL,
+    UPDATE_DOMAIN,
 };
 pub use upload_client::{
     cleanup_after_completed_upload, is_pid_alive, is_session_active_in_collector,
@@ -157,13 +159,174 @@ mod tests {
     }
 
     #[test]
-    fn updater_path_whitelist_enforces_security_rules() {
-        assert!(is_allowed_update_path("resources/app/package.json"));
-        assert!(is_allowed_update_path("resources/config/rdps-simple-v1.json"));
+    fn updater_path_whitelist_enforces_rust_dedicated_security_rules() {
+        // Allowed Rust standard-line targets
+        assert!(is_allowed_update_path("燕云 Logs.exe"));
+        assert!(is_allowed_update_path("yylogs上传器.exe"));
         assert!(is_allowed_update_path("VERSION.txt"));
-        assert!(!is_allowed_update_path("resources/app/evil.exe"));
-        assert!(!is_allowed_update_path("resources/app/secret.private.json"));
+        assert!(is_allowed_update_path("build-manifest.json"));
+        assert!(is_allowed_update_path("resources/logo.ico"));
+        assert!(is_allowed_update_path("resources/config/rdps-simple-v1.json"));
+        assert!(is_allowed_update_path("resources/config/rust-update-channel.json"));
+        assert!(is_allowed_update_path("resources/evidence/p1/encounter-retest/scoped-catalog.json"));
+        assert!(is_rust_binary_path("燕云 Logs.exe"));
+        assert!(!is_rust_binary_path("resources/config/rdps-simple-v1.json"));
+
+        // Rejected Electron / arbitrary executables / secrets / path traversal
+        assert!(!is_allowed_update_path("evil.exe"));
+        assert!(!is_allowed_update_path("resources/app/package.json"));
+        assert!(!is_allowed_update_path("resources/tools/p2-runtime.cjs"));
+        assert!(!is_allowed_update_path("resources/config/evil.exe"));
+        assert!(!is_allowed_update_path("resources/config/evil.dll"));
+        assert!(!is_allowed_update_path("resources/config/secret.private.json"));
         assert!(!is_allowed_update_path("../escape.txt"));
         assert!(!is_allowed_update_path("resources/runtime/python/python.exe"));
+    }
+
+    #[test]
+    fn rust_incremental_updater_signed_stage_apply_exe_swap_and_isolation() {
+        use crate::updater::{PendingReadyRecord, UpdateFileSpec};
+        use yysls_config::crypto::{ed25519_spki_pem_from_seed, sha256_hex, sign_ed25519_seed};
+
+        let seed = [0x42u8; 32];
+        let pub_pem = ed25519_spki_pem_from_seed(seed);
+
+        let sign_manifest = |domain: &str, manifest: &UpdateManifest| -> UpdateEnvelope {
+            let payload = serde_json::to_string(manifest).unwrap();
+            let mut msg = Vec::new();
+            msg.extend_from_slice(domain.as_bytes());
+            msg.push(b'\n');
+            msg.extend_from_slice(payload.as_bytes());
+            let signature = sign_ed25519_seed(seed, &msg);
+            UpdateEnvelope {
+                schema_version: 1,
+                domain: domain.to_string(),
+                payload,
+                signature,
+            }
+        };
+
+        let tmp = std::env::temp_dir().join(format!("yysls-rust-upd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let prod = tmp.join("product");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(prod.join("resources/config")).unwrap();
+        std::fs::write(prod.join("燕云 Logs.exe"), b"OLD_RUST_EXE_V060").unwrap();
+        std::fs::write(prod.join("resources/config/test.json"), b"{\"v\":1}").unwrap();
+        std::fs::write(prod.join("resources/config/obsolete.json"), b"old").unwrap();
+
+        let new_exe = b"NEW_RUST_EXE_V061_STRIPPED_MSVC";
+        let new_cfg = b"{\"v\":2}";
+        let base_manifest = UpdateManifest {
+            schema_version: 1,
+            channel: Some(ALLOWED_RUST_CHANNEL.to_string()),
+            version: "0.6.1".to_string(),
+            published_at: "2026-12-28T18:00:00Z".to_string(),
+            title: "Rust 0.6.1 增量更新".to_string(),
+            notes: vec!["测试增量更新".to_string()],
+            files: vec![
+                UpdateFileSpec {
+                    path: "燕云 Logs.exe".to_string(),
+                    bytes: new_exe.len() as u64,
+                    sha256: sha256_hex(new_exe),
+                    gz_bytes: 64,
+                    gz_sha256: sha256_hex(b"gz1"),
+                    url: None,
+                },
+                UpdateFileSpec {
+                    path: "resources/config/test.json".to_string(),
+                    bytes: new_cfg.len() as u64,
+                    sha256: sha256_hex(new_cfg),
+                    gz_bytes: 32,
+                    gz_sha256: sha256_hex(b"gz2"),
+                    url: None,
+                },
+            ],
+            removed_paths: vec!["resources/config/obsolete.json".to_string()],
+            required_runtime_files: Vec::new(),
+            full_download_url: None,
+            file_base_url: None,
+        };
+
+        // 1. Electron domain MUST be rejected even with a valid signature!
+        let electron_env = sign_manifest("yysls-client-update-v1", &base_manifest);
+        assert!(verify_update_envelope(&electron_env, &pub_pem).is_err());
+
+        // 2. Non-standard channel MUST be rejected!
+        let mut wrong_channel_manifest = base_manifest.clone();
+        wrong_channel_manifest.channel = Some("experimental-other".to_string());
+        let wrong_channel_env = sign_manifest(UPDATE_DOMAIN, &wrong_channel_manifest);
+        assert!(verify_update_envelope(&wrong_channel_env, &pub_pem).is_err());
+
+        // 3. Valid Rust standard-line manifest passes verification & applies cleanly via .old-<pid> swap!
+        let env = sign_manifest(UPDATE_DOMAIN, &base_manifest);
+        assert!(verify_update_envelope(&env, &pub_pem).is_ok());
+
+        let ctx = InstallContext::resolve(prod.clone(), data.clone());
+        let stage_dir = ctx.updates_root.join("stage-0.6.1");
+        std::fs::create_dir_all(stage_dir.join("files/resources/config")).unwrap();
+        atomic_write_json(&stage_dir.join("envelope.json"), &env, false).unwrap();
+        std::fs::write(stage_dir.join("files/燕云 Logs.exe"), new_exe).unwrap();
+        std::fs::write(stage_dir.join("files/resources/config/test.json"), new_cfg).unwrap();
+
+        let pending = PendingReadyRecord {
+            target_version: "0.6.1".to_string(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            changed_files: 2,
+            downloaded_bytes: 96,
+            title: base_manifest.title.clone(),
+            notes: base_manifest.notes.clone(),
+            published_at: base_manifest.published_at.clone(),
+            full_download_url: None,
+        };
+        atomic_write_json(&ctx.updates_root.join("pending-ready.json"), &pending, true).unwrap();
+
+        let applied = apply_verified_stage(&ctx, "0.6.0", &pub_pem)
+            .unwrap()
+            .expect("applied update");
+        assert_eq!(applied.version, "0.6.1");
+        assert!(applied.binaries_updated);
+        assert_eq!(applied.changed_files, 2);
+        assert_eq!(applied.removed_files, 1);
+        assert_eq!(std::fs::read(prod.join("燕云 Logs.exe")).unwrap(), new_exe);
+        assert_eq!(
+            std::fs::read(prod.join("resources/config/test.json")).unwrap(),
+            new_cfg
+        );
+        assert!(!prod.join("resources/config/obsolete.json").exists());
+
+        // Verify .old-<pid> renamed binary exists and gets cleaned cleanly on next boot!
+        let old_exe = prod.join(format!("燕云 Logs.exe.old-{}", std::process::id()));
+        assert!(old_exe.is_file());
+        assert_eq!(std::fs::read(&old_exe).unwrap(), b"OLD_RUST_EXE_V060");
+        assert_eq!(cleanup_stale_old_binaries(&prod), 1);
+        assert!(!old_exe.exists());
+
+        // 4. Tampered staged binary MUST fail before touching product files!
+        let stage_dir_2 = ctx.updates_root.join("stage-0.6.2");
+        let mut m2 = base_manifest.clone();
+        m2.version = "0.6.2".to_string();
+        m2.removed_paths.clear();
+        let env2 = sign_manifest(UPDATE_DOMAIN, &m2);
+        std::fs::create_dir_all(stage_dir_2.join("files/resources/config")).unwrap();
+        atomic_write_json(&stage_dir_2.join("envelope.json"), &env2, false).unwrap();
+        std::fs::write(stage_dir_2.join("files/燕云 Logs.exe"), b"TAMPERED_BYTES").unwrap();
+        std::fs::write(stage_dir_2.join("files/resources/config/test.json"), new_cfg).unwrap();
+        let pending2 = PendingReadyRecord {
+            target_version: "0.6.2".to_string(),
+            stage_dir: stage_dir_2.to_string_lossy().into_owned(),
+            changed_files: 1,
+            downloaded_bytes: 64,
+            title: "tamper".into(),
+            notes: Vec::new(),
+            published_at: "2026-12-28T18:05:00Z".into(),
+            full_download_url: None,
+        };
+        atomic_write_json(&ctx.updates_root.join("pending-ready.json"), &pending2, true).unwrap();
+        assert!(apply_verified_stage(&ctx, "0.6.1", &pub_pem).is_err());
+        // Original binary remains intact!
+        assert_eq!(std::fs::read(prod.join("燕云 Logs.exe")).unwrap(), new_exe);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

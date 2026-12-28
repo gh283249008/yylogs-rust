@@ -31,8 +31,8 @@ pub use tray::{
 pub use window_util::{
     init_dpi_and_com, lparam_point, msg_confirm, msg_error, msg_info, msg_warn, overlay_ex_style,
     pick_folder, pick_save_yylogs, pick_yylogs_files, primary_monitor_bounds, primary_work_area,
-    set_click_through, shell_open_path_or_url, shell_restart_elevated, to_wide, work_area_near,
-    WindowBounds,
+    scale_px, set_click_through, shell_open_path_or_url, shell_restart_elevated, to_wide,
+    window_dpi_scale, work_area_near, WindowBounds,
 };
 
 #[cfg(test)]
@@ -57,6 +57,7 @@ mod tests {
             tab: MainOverlayTab::Damage,
             show_given: false,
             show_taken: false,
+            scroll_offset: 0,
             service_message: "实时采集中".into(),
             service_detail: String::new(),
             view: Some(OverlayEncounterView {
@@ -127,6 +128,11 @@ mod tests {
         let main_gt_png = tmp.join("main-gt.png");
         surf.save_png(&main_gt_png).unwrap();
         assert!(std::fs::metadata(&main_gt_png).unwrap().len() > 2000);
+
+        // Verify scrolling with scrollbar renders cleanly when window is shorter than actor list
+        main_state.scroll_offset = 1;
+        render_main_overlay(&ctx, &mut surf, 730, 120, &main_state).unwrap();
+        main_state.scroll_offset = 0;
         assert_eq!(
             hit_test_main_overlay(515, 306, 730, 320, false, MainOverlayTab::Damage),
             MainOverlayHit::ToggleGiven

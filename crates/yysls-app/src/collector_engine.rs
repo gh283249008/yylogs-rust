@@ -32,17 +32,18 @@ use yysls_capture::rc4::Rc4State;
 use yysls_config::crypto::sha256_hex;
 use yysls_config::AppConfigBundle;
 use yysls_domain::attribution_stream::{
-    AttributionEstimateSnapshot, CumulativeCounterActor, CumulativeCounterSnapshot,
-    SimpleRdpsStream,
+    parse_rfc3339_ms, AttributionEstimateSnapshot, CumulativeCounterActor,
+    CumulativeCounterSnapshot, SimpleRdpsStream,
 };
 use yysls_domain::boss_hp::{BossHpFeed, BossHpSnapshot};
 use yysls_domain::buff_monitor::{
-    build_monitor_definitions, read_monitor_selection, BuffMonitorFeed, BuffMonitorSnapshot,
-    MonitorSelectionItem,
+    build_grouped_monitor_definitions, read_monitor_selection, BuffMonitorFeed,
+    BuffMonitorSnapshot, MonitorSelectionItem,
 };
 use yysls_domain::combat_model::{
     CombatModel, EncounterClock, OverlayEncounterView, SchoolDisplayTracker,
 };
+use yysls_domain::encounter_meta::resolve_encounter_display_identity;
 use yysls_domain::personal_buffs::PersonalBuffEngine;
 use yysls_domain::recorded::RecordedDamageTracker;
 use yysls_memory::auto_adapt::{auto_adapt_from_reader, AutoAdaptOutcome};
@@ -52,7 +53,9 @@ use yysls_memory::local_cache::{
 };
 use yysls_memory::lua53::StateReader;
 use yysls_memory::pe64::parse_pe_section_layout;
-use yysls_memory::win_process::{discover_game, DiscoveryStatus, ReadOnlyProcessMemory};
+use yysls_memory::win_process::{
+    collect_passive_os_diagnostics, discover_game, DiscoveryStatus, ReadOnlyProcessMemory,
+};
 use yysls_proto::attribute_stream::AttrProvenance;
 use yysls_proto::decoder::LiveProtoDecoder;
 use yysls_proto::msgpack_dec::{
@@ -288,7 +291,7 @@ impl LivePipelineState {
             active_bundle,
         );
         let recorded = RecordedDamageTracker::new(active_bundle.policy.recorded_damage.clone());
-        let defs = build_monitor_definitions(
+        let defs = build_grouped_monitor_definitions(
             monitor_selection,
             &bundle.overlay_buffs,
             &bundle.monitor_buff_names,
@@ -641,6 +644,12 @@ impl LivePipelineState {
                         let _ = ledger
                             .battle_archive
                             .update(&snap_val, est_val.as_ref(), &id_arr);
+                        let school_map = self.schools.export_primary_map();
+                        if !school_map.is_empty() {
+                            if let Ok(sv) = serde_json::to_value(&school_map) {
+                                let _ = ledger.battle_archive.write_schools(&sv);
+                            }
+                        }
                     }
                     changed = true;
                 }
@@ -689,6 +698,59 @@ impl LivePipelineState {
             &self.bundle.encounter_display_names,
             &self.bundle.schema_profiles,
         )
+    }
+
+    pub fn sync_boss_to_buff_feed(&mut self, boss_hp: &BossHpSnapshot) {
+        let mut next_boss: Option<(String, String, f64, String)> = None;
+
+        if let Some(ref clk) = self.active_clock {
+            if clk.end_observed_at.is_none() && clk.session_id == self.session_id {
+                let start_ms = parse_rfc3339_ms(&clk.start_observed_at).unwrap_or(0.0);
+                if let (Some(ref ctx), Some(npc_no)) = (&clk.identity_context, clk.npc_no.or(self.last_npc_no)) {
+                    if let Some(disp) = resolve_encounter_display_identity(
+                        &self.bundle.scoped_catalog,
+                        &self.bundle.encounter_display_names,
+                        &self.bundle.schema_profiles,
+                        ctx,
+                        npc_no,
+                        self.game_data_sha.as_deref(),
+                    ) {
+                        if let Some(actor) = disp.boss_actor_hash.or(disp.display_actor_hash) {
+                            let key = format!(
+                                "{}:{}:{}:{}",
+                                self.session_id, clk.space_hash, clk.start_observed_at, actor
+                            );
+                            next_boss = Some((actor, disp.boss_name, start_ms, key));
+                        }
+                    }
+                }
+            }
+        }
+
+        if next_boss.is_none() && boss_hp.active && boss_hp.status == "in-battle" {
+            if let Some(ref actor) = boss_hp.boss_actor_hash {
+                let (space_hash, start_str, start_ms) = self
+                    .active_clock
+                    .as_ref()
+                    .filter(|c| c.end_observed_at.is_none())
+                    .map(|c| {
+                        (
+                            c.space_hash.clone(),
+                            c.start_observed_at.clone(),
+                            parse_rfc3339_ms(&c.start_observed_at).unwrap_or(0.0),
+                        )
+                    })
+                    .unwrap_or_else(|| ("active".to_string(), "live".to_string(), 0.0));
+                let name = boss_hp
+                    .boss_name
+                    .clone()
+                    .unwrap_or_else(|| "首领".to_string());
+                let key = format!("{}:{}:{}:{}", self.session_id, space_hash, start_str, actor);
+                next_boss = Some((actor.clone(), name, start_ms, key));
+            }
+        }
+
+        self.buff_feed.set_boss(next_boss);
     }
 
     pub fn poll_buffs(&mut self, disconnected: bool) -> BuffMonitorSnapshot {
@@ -756,6 +818,7 @@ pub fn run_live_capture_service(
     resources_root: PathBuf,
     data_root: PathBuf,
     selection: Arc<std::sync::Mutex<Vec<MonitorSelectionItem>>>,
+    manual_subject: Arc<std::sync::Mutex<Option<String>>>,
 ) {
     let send_status = |status: &str, message: &str, detail: &str, active: bool| {
         let _ = tx.send(CollectorUiEvent::Status {
@@ -783,8 +846,18 @@ pub fn run_live_capture_service(
         let _ = svc.write(&data_root);
     };
 
-    let env = check_capture_environment();
-    if !env.npcap_present || env.device_count == 0 {
+    // Wait dynamically for Npcap driver & permissions so installing Npcap mid-run recovers automatically.
+    let npcap = loop {
+        if stop.load(Ordering::Relaxed) {
+            send_status("stopped", "采集服务已停止", "", false);
+            return;
+        }
+        let env = check_capture_environment();
+        if env.npcap_present && env.device_count > 0 {
+            if let Ok(lib) = NpcapLibrary::load() {
+                break lib;
+            }
+        }
         send_status(
             "waiting-driver",
             if !env.npcap_present {
@@ -795,15 +868,7 @@ pub fn run_live_capture_service(
             &env.detail,
             false,
         );
-        while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        return;
-    }
-
-    let Ok(npcap) = NpcapLibrary::load() else {
-        send_status("error", "无法加载 Npcap 驱动", "请重新安装 Npcap。", false);
-        return;
+        sleep_interruptible(&stop, Duration::from_secs(3));
     };
 
     let mut id_cache = IdentityCache::load(&data_root.join("identity-cache.json"));
@@ -1009,9 +1074,24 @@ pub fn run_live_capture_service(
 
         // 2. Open single passive Npcap session FIRST and keep it open continuously through
         //    pre-snapshot buffering -> live RC4 memory snapshot -> midstream alignment -> live handoff!
-        let Ok(cap_sess) = npcap.open_live_filtered(cand.interface(), &bpf) else {
-            sleep_interruptible(&stop, Duration::from_millis(500));
-            continue;
+        let cap_sess = match npcap.open_live_filtered(cand.interface(), &bpf) {
+            Ok(s) => s,
+            Err(e) => {
+                let is_loopback = cand
+                    .interface()
+                    .to_ascii_lowercase()
+                    .contains("loopback");
+                let detail = if is_loopback {
+                    format!(
+                        "无法打开 Npcap Loopback 网卡（UU 等加速模式需要）。请确认安装 Npcap 时勾选了 Loopback 支持，并以管理员权限运行。详情：{e}"
+                    )
+                } else {
+                    format!("打开抓包网卡失败（{}）：{e}。如权限不足请以管理员运行。", cand.interface())
+                };
+                send_status("waiting-capture-open", "打开抓包网卡失败", &detail, false);
+                sleep_interruptible(&stop, Duration::from_secs(2));
+                continue;
+            }
         };
 
         let cap_stop = Arc::new(AtomicBool::new(false));
@@ -1232,6 +1312,11 @@ pub fn run_live_capture_service(
         });
         let ledger = SessionLedger::open(&session_dir, source).ok();
         let mut last_sel_snapshot = selection.lock().unwrap().clone();
+        // Manual subject selection is per-session only; clear stale value from prior session.
+        if let Ok(mut g) = manual_subject.lock() {
+            *g = None;
+        }
+        let mut last_subject_snapshot: Option<String> = None;
         let Ok(mut pipe) = LivePipelineState::new(
             Arc::clone(&bundle),
             &resources_root,
@@ -1413,6 +1498,7 @@ pub fn run_live_capture_service(
         let mut last_ui_tick = std::time::Instant::now();
         let mut last_gap_tick = std::time::Instant::now();
         let mut last_bind_check = std::time::Instant::now();
+        let mut last_diag_tick = std::time::Instant::now();
 
         while !stop.load(Ordering::Relaxed) {
             match pkt_rx.recv_timeout(Duration::from_millis(50)) {
@@ -1554,13 +1640,13 @@ pub fn run_live_capture_service(
                 }
             }
 
-            // Dynamically apply Buff monitor selection updates without restarting capture!
+            // Dynamically apply Buff monitor selection & manual subject updates without restarting capture!
             if last_ui_tick.elapsed() >= Duration::from_millis(120) {
                 last_ui_tick = std::time::Instant::now();
                 if let Ok(guard) = selection.try_lock() {
                     if *guard != last_sel_snapshot {
                         last_sel_snapshot = guard.clone();
-                        if let Ok(defs) = build_monitor_definitions(
+                        if let Ok(defs) = build_grouped_monitor_definitions(
                             &last_sel_snapshot,
                             &bundle.overlay_buffs,
                             &bundle.monitor_buff_names,
@@ -1571,10 +1657,20 @@ pub fn run_live_capture_service(
                         }
                     }
                 }
+                if let Ok(guard) = manual_subject.try_lock() {
+                    if *guard != last_subject_snapshot {
+                        last_subject_snapshot = guard.clone();
+                        pipe.buff_feed
+                            .set_manual_subject(last_subject_snapshot.clone());
+                    }
+                }
                 let view = pipe.current_main_view(true);
+                let boss_snap = pipe.poll_boss_hp(false);
+                pipe.sync_boss_to_buff_feed(&boss_snap);
+                let buff_snap = pipe.poll_buffs(false);
                 let _ = tx.send(CollectorUiEvent::MainView(view));
-                let _ = tx.send(CollectorUiEvent::BuffSnapshot(pipe.poll_buffs(false)));
-                let _ = tx.send(CollectorUiEvent::BossHpSnapshot(pipe.poll_boss_hp(false)));
+                let _ = tx.send(CollectorUiEvent::BossHpSnapshot(boss_snap));
+                let _ = tx.send(CollectorUiEvent::BuffSnapshot(buff_snap));
                 if !pipe.identities.is_empty() {
                     let mut subs: Vec<(String, String)> = pipe
                         .identities
@@ -1583,6 +1679,17 @@ pub fn run_live_capture_service(
                         .collect();
                     subs.sort_by(|a, b| a.1.cmp(&b.1));
                     let _ = tx.send(CollectorUiEvent::SubjectsUpdated(subs));
+                }
+            }
+
+            // Passive OS diagnostic snapshot every 5s (zero network probing, purely local counters)
+            if last_diag_tick.elapsed() >= Duration::from_secs(5) {
+                last_diag_tick = std::time::Instant::now();
+                if let Some(ref mut ledger) = pipe.ledger {
+                    let diag = collect_passive_os_diagnostics(cand.interface(), game.pid);
+                    if let Ok(val) = serde_json::to_value(&diag) {
+                        let _ = ledger.diagnostics_writer.write_value(&val);
+                    }
                 }
             }
 

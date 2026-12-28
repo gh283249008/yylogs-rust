@@ -16,22 +16,18 @@ use crate::http_win::WinHttpClient;
 use crate::ledger::{atomic_write_json, now_iso, read_json_value};
 use crate::upload_client::is_pid_alive;
 
-pub const UPDATE_DOMAIN: &str = "yysls-client-update-v1";
+pub const UPDATE_DOMAIN: &str = "yysls-rust-update-v1";
+pub const ALLOWED_RUST_CHANNEL: &str = "rust-standard";
 const MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-const ALLOWED_RESOURCE_DIRS: &[&str] = &[
-    "app",
-    "modules",
-    "tools",
-    "config",
-    "scripts",
-    "evidence",
-    "package-generator",
-    "vendor",
-];
-const FORBIDDEN_SUFFIXES: &[&str] = &[
-    ".exe", ".dll", ".sys", ".sqlite", ".pcap", ".pcapng", ".yylogs", ".key", ".pem",
+const ALLOWED_TOP_LEVEL_BINARIES: &[&str] = &["燕云 Logs.exe", "yylogs上传器.exe"];
+const ALLOWED_TOP_LEVEL_META: &[&str] = &["VERSION.txt", "build-manifest.json"];
+const ALLOWED_RESOURCE_DIRS: &[&str] = &["config", "evidence", "sample"];
+const ALLOWED_RESOURCE_ROOT_FILES: &[&str] = &["logo.ico"];
+const FORBIDDEN_RESOURCE_SUFFIXES: &[&str] = &[
+    ".exe", ".dll", ".sys", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".cjs", ".mjs", ".py",
+    ".sqlite", ".pcap", ".pcapng", ".yylogs", ".key", ".pem",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +62,8 @@ pub struct RequiredRuntimeFile {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateManifest {
     pub schema_version: u32,
+    #[serde(default)]
+    pub channel: Option<String>,
     pub version: String,
     pub published_at: String,
     pub title: String,
@@ -79,6 +77,14 @@ pub struct UpdateManifest {
     pub full_download_url: Option<String>,
     #[serde(default)]
     pub file_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedUpdate {
+    pub version: String,
+    pub changed_files: usize,
+    pub removed_files: usize,
+    pub binaries_updated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +132,14 @@ pub fn compare_semver(a: &str, b: &str) -> Result<std::cmp::Ordering> {
     Ok(pa.cmp(&pb))
 }
 
+pub fn is_rust_binary_path(rel_path: &str) -> bool {
+    ALLOWED_TOP_LEVEL_BINARIES.contains(&rel_path)
+}
+
+/// Strict Rust-edition incremental update path allowlist:
+/// - Product root: ONLY `燕云 Logs.exe`, `yylogs上传器.exe`, `VERSION.txt`, `build-manifest.json`.
+/// - `resources/`: ONLY `resources/logo.ico` and non-executable config/evidence/sample data files.
+/// - Explicitly rejects Electron `resources/app`, `resources/tools`, `resources/modules`, scripts, DLLs, and secrets.
 pub fn is_allowed_update_path(rel_path: &str) -> bool {
     if rel_path.is_empty()
         || rel_path.len() > 240
@@ -144,15 +158,22 @@ pub fn is_allowed_update_path(rel_path: &str) -> bool {
     if base.contains(".private.") {
         return false;
     }
-    let lower_base = base.to_ascii_lowercase();
-    if FORBIDDEN_SUFFIXES.iter().any(|s| lower_base.ends_with(s)) {
-        return false;
-    }
     if parts.len() == 1 {
-        return lower_base.ends_with(".txt");
+        return ALLOWED_TOP_LEVEL_BINARIES.contains(&base)
+            || ALLOWED_TOP_LEVEL_META.contains(&base);
     }
-    if parts[0] != "resources" || parts.len() < 3 {
+    if parts[0] != "resources" {
         return false;
+    }
+    let lower_base = base.to_ascii_lowercase();
+    if FORBIDDEN_RESOURCE_SUFFIXES
+        .iter()
+        .any(|s| lower_base.ends_with(s))
+    {
+        return false;
+    }
+    if parts.len() == 2 {
+        return ALLOWED_RESOURCE_ROOT_FILES.contains(&lower_base.as_str());
     }
     if !ALLOWED_RESOURCE_DIRS.contains(&parts[1]) {
         return false;
@@ -164,6 +185,24 @@ pub fn is_allowed_update_path(rel_path: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Removes stale `<binary>.old-*` files left behind after a previous live Windows `.exe` self-swap.
+pub fn cleanup_stale_old_binaries(product_dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(product_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_old_bin = ALLOWED_TOP_LEVEL_BINARIES
+            .iter()
+            .any(|b| name.starts_with(&format!("{b}.old-")));
+        if is_old_bin && entry.path().is_file() && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub fn safe_resolve_inside(root_dir: &Path, rel_posix: &str) -> Result<PathBuf> {
@@ -205,6 +244,11 @@ pub fn verify_update_envelope(
         serde_json::from_str(&envelope.payload).map_err(|_| anyhow!("更新清单 JSON 无效"))?;
     if manifest.schema_version != 1 {
         bail!("更新清单版本不支持");
+    }
+    if let Some(ref ch) = manifest.channel {
+        if ch != ALLOWED_RUST_CHANNEL {
+            bail!("更新通道不匹配（期望 {ALLOWED_RUST_CHANNEL}，实际 {ch}）");
+        }
     }
     if parse_semver(&manifest.version).is_none() {
         bail!("更新清单目标版本号无效");
@@ -349,7 +393,17 @@ pub fn check_and_stage_update(
     current_version: &str,
     channel: &UpdateChannelConfig,
 ) -> Result<UpdateState> {
-    let http = WinHttpClient::new("YyslsLogs-Updater/0.6.0", 30_000);
+    if let Some(ref dom) = channel.domain {
+        if dom != UPDATE_DOMAIN {
+            bail!("更新配置域不匹配（仅允许 Rust 专用通道 {UPDATE_DOMAIN}）");
+        }
+    }
+    if let Some(ref ch) = channel.channel {
+        if ch != ALLOWED_RUST_CHANNEL {
+            bail!("更新配置通道不匹配（仅允许 {ALLOWED_RUST_CHANNEL}）");
+        }
+    }
+    let http = WinHttpClient::new("YyslsLogs-Rust-Updater/0.6.0", 30_000);
     let resp = http.request("GET", &channel.manifest_url, &[], None, MAX_PAYLOAD_BYTES, None)?;
     if resp.status < 200 || resp.status >= 300 {
         bail!("更新请求返回 HTTP {}", resp.status);
@@ -438,12 +492,12 @@ pub fn check_and_stage_update(
     })
 }
 
-/// Apply a verified staged update atomically with full backup and rollback.
+/// Apply a verified staged Rust update atomically with safe live-EXE rename-and-swap + full rollback.
 pub fn apply_verified_stage(
     ctx: &InstallContext,
     current_version: &str,
     public_key_pem: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<AppliedUpdate>> {
     let pending_path = ctx.updates_root.join("pending-ready.json");
     if !pending_path.is_file() {
         return Ok(None);
@@ -479,16 +533,22 @@ pub fn apply_verified_stage(
     }
     let mut plan_remove: Vec<(String, PathBuf)> = Vec::new();
     for rp in &manifest.removed_paths {
+        if is_rust_binary_path(rp) {
+            bail!("拒绝通过清理列表移除核心程序文件: {rp}");
+        }
         let dest = safe_resolve_inside(&ctx.product_dir, rp)?;
         if dest.exists() {
             plan_remove.push((rp.clone(), dest));
         }
     }
 
+    let binaries_updated = plan_write.iter().any(|(rel, _, _)| is_rust_binary_path(rel));
+    let pid = std::process::id();
+
     // Create rollback backup
     let backup_dir = ctx
         .updates_root
-        .join(format!("backup-{current_version}-{}", std::process::id()));
+        .join(format!("backup-{current_version}-{pid}"));
     fs::create_dir_all(&backup_dir)?;
     let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for (rel, dest, _) in &plan_write {
@@ -512,16 +572,46 @@ pub fn apply_verified_stage(
         backups.push((dest.clone(), Some(b)));
     }
 
+    let mut displaced_binaries: Vec<(PathBuf, PathBuf)> = Vec::new();
     let apply_res: Result<()> = (|| {
-        for (_, dest, data) in &plan_write {
+        for (rel, dest, data) in &plan_write {
             if let Some(p) = dest.parent() {
                 fs::create_dir_all(p)?;
             }
-            let tmp = dest.with_extension(format!("upd-{}.tmp", std::process::id()));
+            let tmp_name = format!(
+                "{}.upd-{pid}.tmp",
+                dest.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into())
+            );
+            let tmp = dest.with_file_name(tmp_name);
             fs::write(&tmp, data)?;
-            if fs::rename(&tmp, dest).is_err() {
+
+            if is_rust_binary_path(rel) {
+                // On Windows, a running .exe cannot be overwritten or deleted,
+                // but CAN be atomically renamed aside (`<name>.old-<pid>`) before swapping in the new binary.
+                if dest.exists() {
+                    let old_name = format!(
+                        "{}.old-{pid}",
+                        dest.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "bin.exe".into())
+                    );
+                    let old_path = dest.with_file_name(old_name);
+                    let _ = fs::remove_file(&old_path);
+                    fs::rename(dest, &old_path)?;
+                    displaced_binaries.push((dest.clone(), old_path));
+                }
+                if let Err(e) = fs::rename(&tmp, dest) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+            } else if fs::rename(&tmp, dest).is_err() {
                 let _ = fs::remove_file(dest);
-                fs::rename(&tmp, dest)?;
+                if let Err(e) = fs::rename(&tmp, dest) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
             }
         }
         for (_, dest) in &plan_remove {
@@ -531,7 +621,25 @@ pub fn apply_verified_stage(
     })();
 
     if let Err(err) = apply_res {
+        for (dest, old_path) in displaced_binaries.into_iter().rev() {
+            if dest.exists() {
+                let failed = dest.with_file_name(format!(
+                    "{}.failed-{pid}",
+                    dest.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "bin".into())
+                ));
+                let _ = fs::rename(&dest, &failed);
+                let _ = fs::remove_file(&failed);
+            }
+            if old_path.exists() {
+                let _ = fs::rename(&old_path, &dest);
+            }
+        }
         for (dest, backup_opt) in backups.into_iter().rev() {
+            if dest.extension().and_then(|e| e.to_str()).eq_ignore_ascii_case("exe") && dest.exists() {
+                continue;
+            }
             if let Some(b) = backup_opt {
                 let _ = fs::copy(&b, &dest);
             } else {
@@ -546,15 +654,23 @@ pub fn apply_verified_stage(
     let _ = atomic_write_json(
         &ctx.updates_root.join("last-applied.json"),
         &json!({
+            "domain": UPDATE_DOMAIN,
+            "channel": ALLOWED_RUST_CHANNEL,
             "fromVersion": current_version,
             "version": manifest.version,
             "changedFiles": plan_write.len(),
             "removedFiles": plan_remove.len(),
+            "binariesUpdated": binaries_updated,
             "appliedAt": now_iso(),
         }),
         true,
     );
-    Ok(Some(manifest.version))
+    Ok(Some(AppliedUpdate {
+        version: manifest.version,
+        changed_files: plan_write.len(),
+        removed_files: plan_remove.len(),
+        binaries_updated,
+    }))
 }
 
 pub fn sha256_of_bytes(data: &[u8]) -> String {

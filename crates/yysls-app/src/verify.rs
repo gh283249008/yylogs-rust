@@ -137,6 +137,7 @@ pub fn run_verify_ui(out_dir: &Path) -> Result<()> {
         tab: MainOverlayTab::Damage,
         show_given: false,
         show_taken: false,
+        scroll_offset: 0,
         service_message: "实时采集中".into(),
         service_detail: String::new(),
         view: Some(sample_view),

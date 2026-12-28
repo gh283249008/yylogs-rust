@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 /// Full lowercase hex SHA-256 digest.
@@ -66,6 +66,23 @@ pub fn verify_ed25519_spki_pem(pem: &str, message: &[u8], signature_b64: &str) -
     let sig = Signature::from_bytes(&sig_arr);
     key.verify(message, &sig)
         .map_err(|_| anyhow!("Ed25519 signature verification failed"))
+}
+
+/// Builds an Ed25519 SPKI PEM public key from a 32-byte seed (used for deterministic signing tests).
+pub fn ed25519_spki_pem_from_seed(seed: [u8; 32]) -> String {
+    let signing = SigningKey::from_bytes(&seed);
+    let mut der = Vec::with_capacity(44);
+    der.extend_from_slice(&ED25519_SPKI_PREFIX);
+    der.extend_from_slice(signing.verifying_key().as_bytes());
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+    format!("-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n")
+}
+
+/// Signs `message` with a 32-byte Ed25519 seed and returns base64 signature.
+pub fn sign_ed25519_seed(seed: [u8; 32], message: &[u8]) -> String {
+    let signing = SigningKey::from_bytes(&seed);
+    let sig = signing.sign(message);
+    base64::engine::general_purpose::STANDARD.encode(sig.to_bytes())
 }
 
 #[cfg(test)]

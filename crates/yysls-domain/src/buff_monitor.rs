@@ -189,6 +189,194 @@ pub fn build_monitor_definitions(
     Ok(result)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuffGroupEntry {
+    pub key: String,
+    pub name: String,
+    pub ids: Vec<String>,
+}
+
+/// Builds display-name folded buff groups matching `0.5.12/resources/app/buff-groups.cjs`:
+/// - Built-in slots (`group:shuogu`, `group:lin`, `group:bengjie`, `group:xueji`) keep their canonical group keys.
+/// - All buff IDs sharing the same display name (including v49 `monitorExtras` & `buffNames`) are folded under one group.
+pub fn build_buff_groups(
+    overlay_buffs: &OverlayBuffsConfig,
+    buff_names: &MonitorBuffNamesConfig,
+    v49_display: Option<&RdpsDisplayConfig>,
+    is_current_v49: bool,
+) -> Vec<BuffGroupEntry> {
+    let mut by_name: HashMap<String, BuffGroupEntry> = HashMap::new();
+    for slot in &overlay_buffs.slots {
+        if let Some(spec) = overlay_buffs.buffs.values().find(|s| &s.slot == slot) {
+            by_name.entry(spec.name.clone()).or_insert_with(|| BuffGroupEntry {
+                key: format!("group:{slot}"),
+                name: spec.name.clone(),
+                ids: Vec::new(),
+            });
+        }
+    }
+
+    let mut merged_names: HashMap<String, String> = buff_names.names.clone();
+    if is_current_v49 {
+        if let Some(disp) = v49_display {
+            for (id, name) in &disp.buff_names {
+                merged_names.insert(id.clone(), name.clone());
+            }
+        }
+    }
+
+    let mut buff_label: HashMap<String, String> = HashMap::new();
+    for (id, spec) in &overlay_buffs.buffs {
+        buff_label.insert(id.clone(), spec.name.clone());
+    }
+    if is_current_v49 {
+        if let Some(disp) = v49_display {
+            for (id, spec) in &disp.monitor_extras {
+                buff_label.insert(id.clone(), spec.name.clone());
+            }
+        }
+    }
+
+    let mut all_ids: Vec<String> = merged_names
+        .keys()
+        .chain(buff_label.keys())
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    all_ids.sort();
+
+    for id in all_ids {
+        let Some(name) = buff_label.get(&id).or_else(|| merged_names.get(&id)) else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let entry = by_name
+            .entry(name.clone())
+            .or_insert_with(|| BuffGroupEntry {
+                key: id.clone(),
+                name: name.clone(),
+                ids: Vec::new(),
+            });
+        if !entry.ids.contains(&id) {
+            entry.ids.push(id);
+        }
+    }
+
+    let mut list: Vec<BuffGroupEntry> = by_name.into_values().collect();
+    for g in &mut list {
+        g.ids.sort();
+    }
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list
+}
+
+/// Compacts a user selection to canonical group keys (e.g. `200216` -> `group:shuogu`) and
+/// deduplicates per `(target, canonical_key)` matching `buff-groups.cjs::compact`.
+pub fn compact_monitor_selection(
+    selection: &[MonitorSelectionItem],
+    groups: &[BuffGroupEntry],
+) -> Vec<MonitorSelectionItem> {
+    let mut by_key: HashMap<&str, &str> = HashMap::new();
+    for g in groups {
+        by_key.insert(g.key.as_str(), g.key.as_str());
+        for id in &g.ids {
+            by_key.insert(id.as_str(), g.key.as_str());
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for item in selection {
+        let canonical_key = by_key
+            .get(item.key.as_str())
+            .copied()
+            .unwrap_or(item.key.as_str())
+            .to_string();
+        let target = if item.target == "boss" { "boss" } else { "self" }.to_string();
+        let encoded = if target == "boss" {
+            format!("boss:{canonical_key}")
+        } else {
+            canonical_key.clone()
+        };
+        if seen.insert(encoded) {
+            out.push(MonitorSelectionItem {
+                key: canonical_key,
+                target,
+            });
+        }
+    }
+    out
+}
+
+/// Expands display-name grouped selections to all member buff IDs while preserving a single shared
+/// `monitor_key` and `order` per selected group, matching `0.5.12/resources/app/buff-groups.cjs::definitions`.
+pub fn build_grouped_monitor_definitions(
+    selection: &[MonitorSelectionItem],
+    overlay_buffs: &OverlayBuffsConfig,
+    buff_names: &MonitorBuffNamesConfig,
+    v49_display: Option<&RdpsDisplayConfig>,
+    is_current_v49: bool,
+) -> Result<HashMap<i64, Vec<ResolvedMonitorSpec>>> {
+    let groups = build_buff_groups(overlay_buffs, buff_names, v49_display, is_current_v49);
+    let mut by_key: HashMap<&str, &BuffGroupEntry> = HashMap::new();
+    for g in &groups {
+        by_key.insert(g.key.as_str(), g);
+        for id in &g.ids {
+            by_key.insert(id.as_str(), g);
+        }
+    }
+    let compacted = compact_monitor_selection(selection, &groups);
+    let mut expanded: Vec<MonitorSelectionItem> = Vec::new();
+    let mut display_map: HashMap<String, (String, usize)> = HashMap::new();
+    let mut seen_expanded: HashSet<String> = HashSet::new();
+
+    for (order, item) in compacted.iter().enumerate() {
+        let monitor_key = if item.target == "boss" {
+            format!("boss:{}", item.key)
+        } else {
+            item.key.clone()
+        };
+        let member_ids: Vec<String> = by_key
+            .get(item.key.as_str())
+            .map(|g| g.ids.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![item.key.clone()]);
+        for id in member_ids {
+            let exact_mk = if item.target == "boss" {
+                format!("boss:{id}")
+            } else {
+                id.clone()
+            };
+            if seen_expanded.insert(exact_mk.clone()) {
+                expanded.push(MonitorSelectionItem {
+                    key: id,
+                    target: item.target.clone(),
+                });
+                display_map.insert(exact_mk, (monitor_key.clone(), order));
+            }
+        }
+    }
+
+    let mut result = build_monitor_definitions(
+        &expanded,
+        overlay_buffs,
+        buff_names,
+        v49_display,
+        is_current_v49,
+    )?;
+    for specs in result.values_mut() {
+        for spec in specs.iter_mut() {
+            if let Some((mk, ord)) = display_map.get(&spec.monitor_key) {
+                spec.monitor_key = mk.clone();
+                spec.order = *ord;
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Reads user's persisted buff monitor selection (supports schema v1/v2/v3 identically to 0.5.12).
 pub fn read_monitor_selection(
     data_dir: &Path,

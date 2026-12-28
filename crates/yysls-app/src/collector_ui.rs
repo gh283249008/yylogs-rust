@@ -20,17 +20,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, LoadCursorW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_POPUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 use yysls_config::{AppConfigBundle, APP_VERSION};
+use yysls_domain::attribution_stream::AttributionEstimateSnapshot;
 use yysls_domain::boss_hp::{
     normalize_markers, read_boss_hp_markers, round_marker_percent, save_boss_hp_markers,
     BossHpMarker, MAX_MARKERS,
 };
 use yysls_domain::buff_monitor::{
-    read_monitor_selection, save_monitor_selection, MonitorSelectionItem,
+    build_buff_groups, compact_monitor_selection, read_monitor_selection, save_monitor_selection,
+    MonitorSelectionItem,
 };
 use yysls_domain::combat_model::{CombatModel, SchoolDisplayTracker};
 use yysls_domain::encounter_meta::resolve_encounter_display_identity;
@@ -88,8 +90,8 @@ struct CollectorAppState {
     buff_state: BuffOverlayState,
     boss_state: BossHpOverlayState,
     selection: Arc<Mutex<Vec<MonitorSelectionItem>>>,
+    manual_subject: Arc<Mutex<Option<String>>>,
     subjects: Vec<(String, String)>,
-    current_subject: Option<String>,
     tray: Option<TrayHost>,
     rx: Receiver<CollectorUiEvent>,
     rx_update: Receiver<UpdateState>,
@@ -201,26 +203,19 @@ impl CollectorAppState {
     }
 
     fn build_buff_catalog(&self) -> Vec<BuffCatalogEntry> {
-        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-        for (id, name) in &self.bundle.monitor_buff_names.names {
-            by_name.entry(name.clone()).or_default().push(id.clone());
-        }
-        for (id, spec) in &self.bundle.overlay_buffs.buffs {
-            let e = by_name.entry(spec.name.clone()).or_default();
-            if !e.contains(id) {
-                e.push(id.clone());
-            }
-        }
-        let mut list: Vec<BuffCatalogEntry> = by_name
-            .into_iter()
-            .map(|(name, mut ids)| {
-                ids.sort();
-                let key = ids.first().cloned().unwrap_or_else(|| name.clone());
-                BuffCatalogEntry { key, name, ids }
-            })
-            .collect();
-        list.sort_by(|a, b| a.name.cmp(&b.name));
-        list
+        build_buff_groups(
+            &self.bundle.overlay_buffs,
+            &self.bundle.monitor_buff_names,
+            Some(&self.bundle.rdps_v49_display),
+            true,
+        )
+        .into_iter()
+        .map(|g| BuffCatalogEntry {
+            key: g.key,
+            name: g.name,
+            ids: g.ids,
+        })
+        .collect()
     }
 
     fn build_history_menu(&self) -> Vec<HistoryMenuItem> {
@@ -302,8 +297,9 @@ impl CollectorAppState {
             return;
         };
         let mut model = CombatModel::default();
-        let schools = SchoolDisplayTracker::default();
+        let mut schools = SchoolDisplayTracker::default();
         let mut ids = HashMap::new();
+        let mut estimate: Option<AttributionEstimateSnapshot> = None;
         if let Some(parent) = file.parent() {
             if let Ok(iraw) = fs::read_to_string(parent.join("identities.json")) {
                 if let Ok(iv) = serde_json::from_str::<Value>(&iraw) {
@@ -319,12 +315,37 @@ impl CollectorAppState {
                     }
                 }
             }
+            if let Ok(araw) = fs::read_to_string(parent.join("attribution-estimate.json")) {
+                estimate = serde_json::from_str::<AttributionEstimateSnapshot>(&araw).ok();
+            }
+            if estimate.is_none() {
+                if let Ok(braw) = fs::read_to_string(parent.join("battle.json")) {
+                    if let Ok(bv) = serde_json::from_str::<Value>(&braw) {
+                        if let Some(attr) = bv.get("attribution") {
+                            estimate = serde_json::from_value::<AttributionEstimateSnapshot>(
+                                attr.clone(),
+                            )
+                            .ok();
+                        }
+                    }
+                }
+            }
+            if let Ok(sraw) = fs::read_to_string(parent.join("schools.json")) {
+                if let Ok(smap) = serde_json::from_str(&sraw) {
+                    schools.load_primary_map(smap);
+                }
+            }
         }
         let sid = val
             .get("source")
             .and_then(|s| s.get("sessionId"))
             .and_then(Value::as_str)
             .unwrap_or("saved");
+        let gd_sha = val
+            .get("source")
+            .and_then(|s| s.get("gameData"))
+            .and_then(|g| g.get("manifestSha256"))
+            .and_then(Value::as_str);
         let obs = val.get("observedAt").and_then(Value::as_str).unwrap_or("");
         let npc = val.get("npcNo").and_then(Value::as_i64).unwrap_or(0);
         let tc = val.get("timeCostSeconds").and_then(Value::as_f64).unwrap_or(0.0);
@@ -347,15 +368,27 @@ impl CollectorAppState {
         let clk = val
             .get("encounterClock")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        model.ingest_statistic(sid, "replay", obs, npc, tc, &actors, &ids, clk.as_ref(), None);
+        model.ingest_statistic(
+            sid,
+            "replay",
+            obs,
+            npc,
+            tc,
+            &actors,
+            &ids,
+            clk.as_ref(),
+            gd_sha,
+        );
+        let active_bundle = self.bundle.bundle_for_game_data(gd_sha);
         self.main_state.mode = "replay".to_string();
+        self.main_state.scroll_offset = 0;
         self.main_state.view = model.build_overlay_view(
             0.0,
             false,
             &ids,
             &schools,
-            None,
-            &self.bundle.rdps_legacy,
+            estimate.as_ref(),
+            active_bundle,
             &self.bundle.scoped_catalog,
             &self.bundle.encounter_display_names,
             &self.bundle.schema_profiles,
@@ -497,7 +530,9 @@ impl CollectorAppState {
                         ) {
                             self.stop_flag.store(true, Ordering::SeqCst);
                             if let Ok(exe) = std::env::current_exe() {
-                                let _ = std::process::Command::new(exe).spawn();
+                                let _ = std::process::Command::new(exe)
+                                    .args(["--wait-pid", &std::process::id().to_string()])
+                                    .spawn();
                             }
                             unsafe { PostQuitMessage(0) };
                         }
@@ -526,7 +561,9 @@ impl CollectorAppState {
                 ) {
                     self.stop_flag.store(true, Ordering::SeqCst);
                     if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).spawn();
+                        let _ = std::process::Command::new(exe)
+                            .args(["--wait-pid", &std::process::id().to_string()])
+                            .spawn();
                     }
                     unsafe { PostQuitMessage(0) };
                 }
@@ -736,10 +773,12 @@ unsafe extern "system" fn main_overlay_wndproc(
                     match hit {
                         MainOverlayHit::TabDamage => {
                             app.main_state.tab = MainOverlayTab::Damage;
+                            app.main_state.scroll_offset = 0;
                             app.redraw_main();
                         }
                         MainOverlayHit::TabQi => {
                             app.main_state.tab = MainOverlayTab::Qi;
+                            app.main_state.scroll_offset = 0;
                             app.redraw_main();
                         }
                         MainOverlayHit::ToggleLock => app.toggle_main_lock(),
@@ -819,6 +858,43 @@ unsafe extern "system" fn main_overlay_wndproc(
             });
             return LRESULT(0);
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if app.main_state.locked {
+                        return;
+                    }
+                    let total_rows = app
+                        .main_state
+                        .view
+                        .as_ref()
+                        .map(|v| {
+                            v.actors
+                                .iter()
+                                .filter(|a| !(app.main_state.tab == MainOverlayTab::Qi && a.is_mechanic))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    let body_h = (app.bounds_main.height as f32 - 60.0 - 30.0).max(27.0);
+                    let visible = ((body_h + 2.0) / 29.0).floor().max(1.0) as usize;
+                    let max_scroll = total_rows.saturating_sub(visible);
+                    let prev = app.main_state.scroll_offset;
+                    let next = if delta > 0 {
+                        prev.saturating_sub(1)
+                    } else if delta < 0 {
+                        (prev + 1).min(max_scroll)
+                    } else {
+                        prev
+                    };
+                    if next != prev {
+                        app.main_state.scroll_offset = next;
+                        app.redraw_main();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_RBUTTONUP => {
             let menu_action = APP.with(|cell| {
                 let guard = cell.borrow();
@@ -882,7 +958,7 @@ unsafe extern "system" fn buff_overlay_wndproc(
                                 catalog: app.build_buff_catalog(),
                                 selection: app.selection.lock().unwrap().clone(),
                                 subjects: app.subjects.clone(),
-                                current_subject: app.current_subject.clone(),
+                                current_subject: app.manual_subject.lock().unwrap().clone(),
                                 capture_folder: resolve_capture_root(&app.data_root),
                             });
                         }
@@ -905,10 +981,17 @@ unsafe extern "system" fn buff_overlay_wndproc(
                 if let Some(res) = open_buff_settings_dialog(hwnd, input) {
                     APP.with(|cell| {
                         if let Some(app) = cell.borrow_mut().as_mut() {
-                            let _ = save_monitor_selection(&app.data_root, &res.selection);
-                            app.buff_state.configured_count = res.selection.len();
-                            *app.selection.lock().unwrap() = res.selection;
-                            app.current_subject = res.subject;
+                            let groups = build_buff_groups(
+                                &app.bundle.overlay_buffs,
+                                &app.bundle.monitor_buff_names,
+                                Some(&app.bundle.rdps_v49_display),
+                                true,
+                            );
+                            let compacted = compact_monitor_selection(&res.selection, &groups);
+                            let _ = save_monitor_selection(&app.data_root, &compacted);
+                            app.buff_state.configured_count = compacted.len();
+                            *app.selection.lock().unwrap() = compacted;
+                            *app.manual_subject.lock().unwrap() = res.subject;
                             if let Some(dir) = res.new_capture_folder {
                                 let _ = CaptureLocationConfig::save(&app.data_root, &dir);
                             }
@@ -1117,6 +1200,43 @@ unsafe extern "system" fn boss_hp_wndproc(
             });
             return LRESULT(0);
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if app.main_state.locked {
+                        return;
+                    }
+                    let total_rows = app
+                        .main_state
+                        .view
+                        .as_ref()
+                        .map(|v| {
+                            v.actors
+                                .iter()
+                                .filter(|a| !(app.main_state.tab == MainOverlayTab::Qi && a.is_mechanic))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    let body_h = (app.bounds_main.height as f32 - 60.0 - 30.0).max(27.0);
+                    let visible = ((body_h + 2.0) / 29.0).floor().max(1.0) as usize;
+                    let max_scroll = total_rows.saturating_sub(visible);
+                    let prev = app.main_state.scroll_offset;
+                    let next = if delta > 0 {
+                        prev.saturating_sub(1)
+                    } else if delta < 0 {
+                        (prev + 1).min(max_scroll)
+                    } else {
+                        prev
+                    };
+                    if next != prev {
+                        app.main_state.scroll_offset = next;
+                        app.redraw_main();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_RBUTTONUP => {
             let (x, y) = lparam_point(lparam);
             let menu_action = APP.with(|cell| {
@@ -1266,6 +1386,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     let sel_items = read_monitor_selection(&data_root, &bundle.overlay_buffs);
     let configured_count = sel_items.len();
     let selection = Arc::new(Mutex::new(sel_items));
+    let manual_subject: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let markers = read_boss_hp_markers(&data_root);
 
     let (tx, rx) = unbounded();
@@ -1279,8 +1400,9 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         let res_c = resources_root.clone();
         let data_c = data_root.clone();
         let sel_c = Arc::clone(&selection);
+        let subj_c = Arc::clone(&manual_subject);
         std::thread::spawn(move || {
-            run_live_capture_service(stop, tx, bundle_c, res_c, data_c, sel_c);
+            run_live_capture_service(stop, tx, bundle_c, res_c, data_c, sel_c, subj_c);
         });
     }
 
@@ -1329,8 +1451,8 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
             ..Default::default()
         },
         selection,
+        manual_subject,
         subjects: Vec::new(),
-        current_subject: None,
         tray: Some(tray),
         rx,
         rx_update: rx_up,

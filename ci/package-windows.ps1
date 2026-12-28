@@ -39,6 +39,10 @@ $uploaderExe  = Join-Path $stage 'yylogs上传器.exe'
 Copy-Item -Force -LiteralPath $BinaryPath -Destination $collectorExe
 Copy-Item -Force -LiteralPath $BinaryPath -Destination $uploaderExe
 Copy-Item -Recurse -Force -LiteralPath (Join-Path $Workspace 'resources') -Destination (Join-Path $stage 'resources')
+$rustChannelSrc = Join-Path $Workspace 'ci\rust-update-channel.json'
+if (Test-Path -LiteralPath $rustChannelSrc) {
+    Copy-Item -Force -LiteralPath $rustChannelSrc -Destination (Join-Path $stage 'resources\config\rust-update-channel.json')
+}
 Set-Content -Path (Join-Path $stage 'VERSION.txt') -Value $Version -Encoding UTF8
 
 # Generate build-manifest.json with exact file hashes
@@ -85,6 +89,21 @@ function Invoke-GuiVerify {
         throw "$Tag failed with exit code $($proc.ExitCode)"
     }
 }
+
+# Verify embedded application icon resource exists in EXE (pure Win32 shell32, works in pwsh 7+)
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class PeIconProbe {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+}
+"@
+$iconCount = [PeIconProbe]::ExtractIconExW($collectorExe, -1, $null, $null, 0)
+if ($iconCount -lt 1) {
+    throw "Embedded application icon missing in $collectorExe (ExtractIconExW returned $iconCount)"
+}
+Write-Host "Embedded EXE icon verified (group icon count=$iconCount)."
 
 # Self-contained config and Direct2D headless UI verification
 Invoke-GuiVerify -ExePath $collectorExe -ArgList @('--verify-configs') -Tag 'verify-configs'

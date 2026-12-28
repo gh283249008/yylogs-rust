@@ -353,6 +353,15 @@ impl BattleArchive {
         atomic_write_json(&dir.join("battle.json"), &data, false)?;
         Ok(())
     }
+
+    pub fn write_schools(&self, schools: &Value) -> Result<()> {
+        let Some(ref id) = self.current else {
+            return Ok(());
+        };
+        let dir = self.battles_dir.join(id);
+        fs::create_dir_all(&dir)?;
+        atomic_write_json(&dir.join("schools.json"), schools, false)
+    }
 }
 
 /// Persistent identity cache (`%APPDATA%\YyslsLogs\identity-cache.json`).
@@ -505,6 +514,7 @@ pub struct SessionLedger {
     pub outcome_writer: JsonlWriter,
     pub monitor_writer: JsonlWriter,
     pub hit_estimate_writer: JsonlWriter,
+    pub diagnostics_writer: JsonlWriter,
 }
 
 impl SessionLedger {
@@ -527,6 +537,10 @@ impl SessionLedger {
             hit_estimate_writer: JsonlWriter::open_append(
                 capture_dir.join("attribution-hit-estimates.jsonl"),
                 64,
+            )?,
+            diagnostics_writer: JsonlWriter::open_append(
+                capture_dir.join("network-diagnostics.jsonl"),
+                1,
             )?,
             capture_dir,
             battle_archive,
@@ -561,6 +575,7 @@ impl SessionLedger {
         self.outcome_writer.flush()?;
         self.monitor_writer.flush()?;
         self.hit_estimate_writer.flush()?;
+        self.diagnostics_writer.flush()?;
         Ok(())
     }
 }

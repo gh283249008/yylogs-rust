@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "channel": "rust-standard",
+  "domain": "yysls-rust-update-v1",
+  "manifestUrl": "https://yylogs.dreemurr.net/api/rust-updates/manifest.json",
+  "blobsBaseUrl": "https://yylogs.dreemurr.net/api/rust-updates/blobs/",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAUNsDIDsZjw6GP/vnmFGZzQVemOorlGUdbCJTc1qYSBI=\n-----END PUBLIC KEY-----\n",
+  "checkIntervalMs": 1800000
+}

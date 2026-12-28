@@ -12,7 +12,7 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
@@ -36,6 +36,22 @@ pub fn init_dpi_and_com() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+}
+
+pub fn window_dpi_scale(hwnd: HWND) -> f32 {
+    if hwnd.0.is_null() {
+        return 1.0;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        (dpi as f32 / 96.0).clamp(0.75, 3.0)
+    }
+}
+
+pub fn scale_px(px: i32, scale: f32) -> i32 {
+    ((px as f32) * scale).round() as i32
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

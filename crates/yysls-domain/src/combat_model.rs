@@ -163,6 +163,27 @@ impl SchoolDisplayTracker {
             })
             .map(|(info, _, _)| info)
     }
+
+    pub fn export_primary_map(&self) -> HashMap<String, OverlaySchoolEntry> {
+        let mut out = HashMap::new();
+        for actor_id in self.totals.keys() {
+            if let Some(primary) = self.primary_for(actor_id) {
+                out.insert(actor_id.clone(), primary.clone());
+            }
+        }
+        out
+    }
+
+    pub fn load_primary_map(&mut self, map: HashMap<String, OverlaySchoolEntry>) {
+        self.totals.clear();
+        for (actor_id, entry) in map {
+            let sid = entry.id;
+            self.totals
+                .entry(actor_id)
+                .or_default()
+                .insert(sid, (entry, 1.0, 1));
+        }
+    }
 }
 
 #[derive(Default)]

@@ -26,6 +26,35 @@ fn main() {
     }
 }
 
+fn wait_for_parent_exit(args: &[String]) {
+    if let Some(pos) = args.iter().position(|a| a == "--wait-pid") {
+        if let Some(pid_str) = args.get(pos + 1) {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                if pid != 0 && pid != std::process::id() {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while std::time::Instant::now() < deadline && yysls_storage::is_pid_alive(pid) {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn strip_wait_pid_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == "--wait-pid" {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
 fn dispatch() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -49,24 +78,43 @@ fn dispatch() -> Result<()> {
         return verify::run_verify_saved_capture(&cap_dir, &out_dir);
     }
 
-    // Boot-time staged update application (zero PowerShell, pure native)
+    // If respawned by an updating prior instance, wait for it to exit cleanly before applying update & taking mutex
+    wait_for_parent_exit(&args);
+
+    // Boot-time Rust-dedicated staged update application (pure native, safe live-EXE rename-and-swap)
     let resources_root = collector_engine::resolve_resources_root();
     let data_root = collector_engine::default_data_root();
+    let product_dir = resources_root
+        .parent()
+        .unwrap_or(&resources_root)
+        .to_path_buf();
+    let _ = yysls_storage::cleanup_stale_old_binaries(&product_dir);
+
     if std::env::var("YYSLS_BOOT_UPDATED").as_deref() != Ok("1") {
         if let Ok(bundle) = yysls_config::AppConfigBundle::load(&resources_root) {
-            let product_dir = resources_root
-                .parent()
-                .unwrap_or(&resources_root)
-                .to_path_buf();
             let ctx = yysls_storage::InstallContext::resolve(product_dir, data_root.clone());
             let (sibling_alive, _) =
                 yysls_storage::updater::has_active_sibling_or_capture(&ctx, std::process::id());
             if !sibling_alive {
-                let _ = yysls_storage::apply_verified_stage(
+                if let Ok(Some(applied)) = yysls_storage::apply_verified_stage(
                     &ctx,
                     yysls_config::APP_VERSION,
                     &bundle.update_channel.public_key,
-                );
+                ) {
+                    if applied.binaries_updated {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let fwd_args = strip_wait_pid_args(&args);
+                            if std::process::Command::new(exe)
+                                .args(fwd_args)
+                                .env("YYSLS_BOOT_UPDATED", "1")
+                                .spawn()
+                                .is_ok()
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -14,6 +14,10 @@ pub struct DecoderChannelConfig {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateChannelConfig {
     pub schema_version: u32,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
     pub manifest_url: String,
     pub blobs_base_url: String,
     pub public_key: String,

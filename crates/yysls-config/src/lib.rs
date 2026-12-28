@@ -82,8 +82,12 @@ impl AppConfigBundle {
             ActivityLeadInsConfig::load(&resources_root.join("config/activity-lead-ins.json"))?;
         let decoder_channel =
             DecoderChannelConfig::load(&resources_root.join("config/decoder-channel.json"))?;
-        let update_channel =
-            UpdateChannelConfig::load(&resources_root.join("config/update-channel.json"))?;
+        let update_channel_path = if resources_root.join("config/rust-update-channel.json").is_file() {
+            resources_root.join("config/rust-update-channel.json")
+        } else {
+            resources_root.join("config/update-channel.json")
+        };
+        let update_channel = UpdateChannelConfig::load(&update_channel_path)?;
         let upload_format =
             UploadFormatLimits::load(&resources_root.join("config/upload-format.json"))?;
         let upload_client_path = if resources_root.join("config/upload-client.json").exists() {

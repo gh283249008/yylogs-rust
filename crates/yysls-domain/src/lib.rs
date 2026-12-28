@@ -239,4 +239,119 @@ mod tests {
         assert!(hp_snap.active);
         assert!((hp_snap.percent.unwrap() - 75.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn grouped_buffs_expand_all_ids_and_boss_debuff_and_manual_subject_work() {
+        use crate::buff_monitor::{build_buff_groups, build_grouped_monitor_definitions};
+
+        let Some(root_buf) = resolve_test_resources() else {
+            return;
+        };
+        let cfg = AppConfigBundle::load(root_buf.as_path()).unwrap();
+        let groups = build_buff_groups(
+            &cfg.overlay_buffs,
+            &cfg.monitor_buff_names,
+            Some(&cfg.rdps_v49_display),
+            true,
+        );
+        let shuogu = groups.iter().find(|g| g.name == "烁鼓").expect("shuogu group");
+        assert_eq!(shuogu.key, "group:shuogu");
+        assert!(shuogu.ids.len() >= 4);
+        let bengjie = groups.iter().find(|g| g.name == "崩解").expect("bengjie group");
+        assert_eq!(bengjie.key, "group:bengjie");
+        assert!(bengjie.ids.len() >= 4);
+
+        // Selecting a single raw ID ("200216") or canonical group ("group:bengjie") expands to ALL variant IDs!
+        let defs = build_grouped_monitor_definitions(
+            &[
+                MonitorSelectionItem {
+                    key: "200216".into(),
+                    target: "self".into(),
+                },
+                MonitorSelectionItem {
+                    key: "group:bengjie".into(),
+                    target: "boss".into(),
+                },
+            ],
+            &cfg.overlay_buffs,
+            &cfg.monitor_buff_names,
+            Some(&cfg.rdps_v49_display),
+            true,
+        )
+        .unwrap();
+        assert!(defs.contains_key(&200216));
+        assert!(defs.contains_key(&200230));
+        assert_eq!(defs[&200216][0].monitor_key, defs[&200230][0].monitor_key);
+        assert!(defs.contains_key(&10245311));
+        assert!(defs.contains_key(&10245332));
+        assert_eq!(defs[&10245332][0].target, "boss");
+
+        let mut feed = BuffMonitorFeed::new(defs, cfg.overlay_buffs.cooldown_estimates.clone());
+        let start_ms = chrono::DateTime::parse_from_rfc3339("2026-12-28T00:00:00.000Z")
+            .unwrap()
+            .timestamp_millis() as f64;
+        // Trigger identity conflict between two self actors, then resolve via set_manual_subject
+        feed.consume(
+            &json!({"kind": "monitor_identity", "targetActorHash": "actor_a", "identityBasis": "buffs_data.oc_buffs"}),
+            Some("sess_g"),
+            start_ms,
+        );
+        feed.consume(
+            &json!({"kind": "monitor_identity", "targetActorHash": "actor_b", "identityBasis": "buffs_data.oc_buffs"}),
+            Some("sess_g"),
+            start_ms,
+        );
+        feed.set_manual_subject(Some("actor_b".into()));
+        feed.set_boss(Some((
+            "boss_hash".into(),
+            "无相皇".into(),
+            start_ms,
+            "sess_g:sp1:boss_hash".into(),
+        )));
+
+        // Self receives variant 200230 (NOT 200216!) and Boss receives 10245332 (5 stacks)
+        feed.consume(
+            &json!({
+                "kind": "apply_candidate",
+                "bag": "oc_buffs",
+                "targetActorHash": "actor_b",
+                "buffInstanceHash": "i_self",
+                "buffNo": 200230,
+                "durationSeconds": 12.0,
+                "completeFields": true,
+                "observedAt": "2026-12-28T00:00:05.000Z"
+            }),
+            Some("sess_g"),
+            start_ms + 5_000.0,
+        );
+        feed.consume(
+            &json!({
+                "kind": "apply_candidate",
+                "bag": "ac_buffs",
+                "targetActorHash": "boss_hash",
+                "buffInstanceHash": "i_boss",
+                "buffNo": 10245332,
+                "charge_level": 5,
+                "durationSeconds": 8.0,
+                "completeFields": true,
+                "observedAt": "2026-12-28T00:00:06.000Z"
+            }),
+            Some("sess_g"),
+            start_ms + 6_000.0,
+        );
+
+        let snap = feed.poll(false, start_ms + 7_000.0);
+        assert_eq!(snap.status, "observing");
+        assert!(snap.manual_subject);
+        assert_eq!(snap.subject.as_deref(), Some("actor_b"));
+        assert_eq!(snap.boss_name.as_deref(), Some("无相皇"));
+        assert_eq!(snap.buffs.len(), 2);
+        assert_eq!(snap.buffs[0].name, "烁鼓");
+        assert_eq!(snap.buffs[0].id, "200230");
+        assert!((snap.buffs[0].remaining_seconds.unwrap() - 10.0).abs() < 0.05);
+        assert_eq!(snap.buffs[1].target, "boss");
+        assert_eq!(snap.buffs[1].name, "崩解");
+        assert_eq!(snap.buffs[1].stacks, Some(5));
+        assert!((snap.buffs[1].remaining_seconds.unwrap() - 7.0).abs() < 0.05);
+    }
 }

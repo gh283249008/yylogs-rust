@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use yysls_domain::buff_monitor::MonitorSelectionItem;
 
-use crate::window_util::{msg_warn, pick_folder, to_wide};
+use crate::window_util::{msg_warn, pick_folder, scale_px, to_wide, window_dpi_scale};
 
 #[derive(Debug, Clone)]
 pub struct BuffCatalogEntry {
@@ -343,6 +343,7 @@ pub fn open_buff_settings_dialog(
         let _ = RegisterClassW(&wc);
 
         let title = to_wide("自选 Buff / Debuff 与记录目录设置");
+        let init_scale = window_dpi_scale(owner);
         let hwnd = CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
@@ -350,18 +351,20 @@ pub fn open_buff_settings_dialog(
             WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            520,
-            490,
+            scale_px(520, init_scale),
+            scale_px(490, init_scale),
             owner,
             None,
             hinst,
             None,
         )
         .ok()?;
+        let dpi_scale = window_dpi_scale(hwnd);
+        let sx = |v: i32| scale_px(v, dpi_scale);
 
         let font_name = to_wide("Microsoft YaHei UI");
         let hfont = CreateFontW(
-            -13,
+            -sx(13),
             0,
             0,
             0,
@@ -390,10 +393,10 @@ pub fn open_buff_settings_dialog(
                 PCWSTR(cw.as_ptr()),
                 PCWSTR(tw.as_ptr()),
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style),
-                x,
-                y,
-                w,
-                h,
+                sx(x),
+                sx(y),
+                sx(w),
+                sx(h),
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::HMENU(id as _),
                 hinst,

@@ -198,4 +198,29 @@ mod tests {
         assert_eq!(rec.transport_protocol.as_deref(), Some("TCP"));
         assert_eq!(rec.rc4_object.as_ref().unwrap().len(), 1040);
     }
+
+    #[test]
+    fn hardware_ethernet_filter_excludes_virtual_adapters() {
+        use crate::win_process::is_virtual_adapter_name;
+        assert!(!is_virtual_adapter_name(
+            "Intel(R) Ethernet Controller (3) I225-V",
+            "以太网"
+        ));
+        assert!(!is_virtual_adapter_name(
+            "Realtek PCIe 2.5GbE Family Controller",
+            "Ethernet"
+        ));
+        assert!(is_virtual_adapter_name(
+            "Hyper-V Virtual Ethernet Adapter",
+            "vEthernet (WSL)"
+        ));
+        assert!(is_virtual_adapter_name(
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "VMware Network Adapter VMnet8"
+        ));
+        assert!(is_virtual_adapter_name(
+            "Wintun Userspace Tunnel",
+            "Clash"
+        ));
+    }
 }

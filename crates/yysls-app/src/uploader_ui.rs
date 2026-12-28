@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use yysls_config::{AppConfigBundle, APP_VERSION};
 use yysls_overlay::{
-    msg_confirm, msg_error, msg_info, msg_warn, pick_folder, pick_yylogs_files,
-    shell_open_path_or_url, to_wide,
+    msg_confirm, msg_error, msg_info, msg_warn, pick_folder, pick_yylogs_files, scale_px,
+    shell_open_path_or_url, to_wide, window_dpi_scale,
 };
 use yysls_storage::updater::{register_process_pid, unregister_process_pid};
 use yysls_storage::{
@@ -67,6 +67,7 @@ const ID_TASKS_LIST: i32 = 223;
 const ID_REFRESH_TASKS: i32 = 224;
 const ID_CANCEL_TASK: i32 = 225;
 const ID_CHECK_UPDATE: i32 = 226;
+const ID_OPEN_REPORT: i32 = 227;
 
 #[derive(Debug, Clone)]
 enum WorkerMsg {
@@ -77,7 +78,7 @@ enum WorkerMsg {
     LogoutDone,
     TasksLoaded(Result<Vec<ServerImportTask>, String>),
     UploadProgress(String),
-    UploadDone(Result<String, String>),
+    UploadDone(Result<(String, Option<String>), String>),
     UpdateCheck(Result<UpdateState, String>),
 }
 
@@ -122,6 +123,8 @@ struct UploaderState {
     hwnd_upload_status: HWND,
     hwnd_tasks: HWND,
     hwnd_update_btn: HWND,
+    hwnd_open_report_btn: HWND,
+    last_report_url: Option<String>,
 }
 
 thread_local! {
@@ -333,6 +336,7 @@ impl UploaderState {
             );
             let _ = EnableWindow(self.hwnd_stop_btn, self.busy_upload);
             let _ = EnableWindow(self.hwnd_chk_clean_sess, self.settings.auto_clean_packages);
+            let _ = EnableWindow(self.hwnd_open_report_btn, self.last_report_url.is_some());
         }
     }
 
@@ -490,6 +494,7 @@ impl UploaderState {
         std::thread::spawn(move || {
             let limits = UploadFormatLimits::default();
             let mut results = Vec::new();
+            let mut last_url: Option<String> = None;
             for pkg in chosen {
                 let mut target_file = pkg.clone();
                 let mut temp_parsed: Option<PathBuf> = None;
@@ -544,6 +549,9 @@ impl UploaderState {
 
                 match up_res {
                     Ok(done) => {
+                        if !done.url.trim().is_empty() {
+                            last_url = Some(done.url.clone());
+                        }
                         let clean = cleanup_after_completed_upload(
                             &pkg,
                             false,
@@ -570,7 +578,7 @@ impl UploaderState {
                     }
                 }
             }
-            let _ = tx.send(WorkerMsg::UploadDone(Ok(results.join("\r\n"))));
+            let _ = tx.send(WorkerMsg::UploadDone(Ok((results.join("\r\n"), last_url))));
         });
     }
 }
@@ -639,9 +647,11 @@ unsafe extern "system" fn uploader_wndproc(
                             WorkerMsg::UploadProgress(s) => set_text(app.hwnd_upload_status, &s),
                             WorkerMsg::UploadDone(res) => {
                                 app.busy_upload = false;
-                                app.update_button_states();
                                 match res {
-                                    Ok(summary) => {
+                                    Ok((summary, url)) => {
+                                        if url.is_some() {
+                                            app.last_report_url = url;
+                                        }
                                         set_text(app.hwnd_upload_status, &summary);
                                         app.packages.retain(|p| p.exists());
                                         app.refresh_packages_list();
@@ -649,6 +659,7 @@ unsafe extern "system" fn uploader_wndproc(
                                     }
                                     Err(e) => set_text(app.hwnd_upload_status, &e),
                                 }
+                                app.update_button_states();
                             }
                             WorkerMsg::UpdateCheck(res) => match res {
                                 Ok(st) if st.status == "ready" => {
@@ -661,7 +672,11 @@ unsafe extern "system" fn uploader_wndproc(
                                     ) {
                                         if let Ok(exe) = std::env::current_exe() {
                                             let _ = std::process::Command::new(exe)
-                                                .arg("--generate-yylogs")
+                                                .args([
+                                                    "--wait-pid",
+                                                    &std::process::id().to_string(),
+                                                    "--generate-yylogs",
+                                                ])
                                                 .spawn();
                                         }
                                         PostQuitMessage(0);
@@ -813,6 +828,11 @@ unsafe extern "system" fn uploader_wndproc(
                                 });
                             }
                         }
+                        ID_OPEN_REPORT => {
+                            if let Some(ref url) = app.last_report_url {
+                                shell_open_path_or_url(url);
+                            }
+                        }
                         ID_CHECK_UPDATE => {
                             let product_dir = app
                                 .resources_root
@@ -907,9 +927,24 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
         )
         .map_err(|e| anyhow!("CreateWindowExW uploader failed: {e}"))?;
 
+        let dpi_scale = window_dpi_scale(hwnd);
+        let sx = |v: i32| scale_px(v, dpi_scale);
+        if (dpi_scale - 1.0).abs() > 0.02 {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                sx(1060),
+                sx(720),
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+        }
+
         let font_name = to_wide("Microsoft YaHei UI");
         let hfont = CreateFontW(
-            -13,
+            -sx(13),
             0,
             0,
             0,
@@ -938,10 +973,10 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
                 PCWSTR(cw.as_ptr()),
                 PCWSTR(tw.as_ptr()),
                 WINDOW_STYLE(style),
-                x,
-                y,
-                w,
-                h,
+                sx(x),
+                sx(y),
+                sx(w),
+                sx(h),
                 hwnd,
                 HMENU(id as _),
                 hinst,
@@ -1139,8 +1174,9 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
         );
         set_checked(hwnd_chk_clean_sess, settings.auto_clean_sessions);
 
-        let hwnd_upload_btn = ctrl("BUTTON", "上传所选包 ↑", base | WS_TABSTOP.0, rx, 390, 204, 32, ID_UPLOAD);
-        let hwnd_stop_btn = ctrl("BUTTON", "停止上传并清理", base | WS_TABSTOP.0, rx + 214, 390, 204, 32, ID_STOP_UPLOAD);
+        let hwnd_upload_btn = ctrl("BUTTON", "上传所选包 ↑", base | WS_TABSTOP.0, rx, 390, 146, 32, ID_UPLOAD);
+        let hwnd_stop_btn = ctrl("BUTTON", "停止上传", base | WS_TABSTOP.0, rx + 154, 390, 114, 32, ID_STOP_UPLOAD);
+        let hwnd_open_report_btn = ctrl("BUTTON", "打开报告网页 ↗", base | WS_TABSTOP.0, rx + 276, 390, 142, 32, ID_OPEN_REPORT);
 
         let hwnd_upload_status = ctrl(
             "EDIT",
@@ -1209,6 +1245,8 @@ pub fn run_uploader_app(resources_root: PathBuf, data_root: PathBuf) -> Result<(
             hwnd_upload_status,
             hwnd_tasks,
             hwnd_update_btn,
+            hwnd_open_report_btn,
+            last_report_url: None,
         };
         st.refresh_sessions();
         st.update_button_states();

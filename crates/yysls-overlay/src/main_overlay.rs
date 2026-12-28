@@ -108,6 +108,7 @@ pub struct MainOverlayState {
     pub tab: MainOverlayTab,
     pub show_given: bool,
     pub show_taken: bool,
+    pub scroll_offset: usize,
     pub service_message: String,
     pub service_detail: String,
     pub view: Option<OverlayEncounterView>,
@@ -121,6 +122,7 @@ impl Default for MainOverlayState {
             tab: MainOverlayTab::Damage,
             show_given: false,
             show_taken: false,
+            scroll_offset: 0,
             service_message: "等待采集服务启动".to_string(),
             service_detail: String::new(),
             view: None,
@@ -612,16 +614,25 @@ pub fn render_main_overlay(
                 .max(1.0)
         };
         let total_qi: f64 = rows.iter().filter_map(|a| a.qi_damage).sum();
+        let total_rows = rows.len();
+        let visible_rows = (((body_bottom - body_top) + row_gap) / (row_h + row_gap))
+            .floor()
+            .max(1.0) as usize;
+        let max_scroll = total_rows.saturating_sub(visible_rows);
+        let start_idx = state.scroll_offset.min(max_scroll);
+        let end_idx = (start_idx + visible_rows).min(total_rows);
+        let has_scrollbar = total_rows > visible_rows;
+        let row_right_margin = if has_scrollbar { 11.0 } else { 6.0 };
 
         let mut y = body_top;
-        for row in rows {
+        for row in &rows[start_idx..end_idx] {
             if y + row_h > body_bottom {
                 break;
             }
             let bar_rect = D2D_RECT_F {
                 left: 6.0,
                 top: y,
-                right: w - 6.0,
+                right: w - row_right_margin,
                 bottom: y + row_h,
             };
             surface.fill_rounded(bar_rect, 3.0, rgba(22, 30, 44, 0.55));
@@ -631,7 +642,7 @@ pub fn render_main_overlay(
             } else {
                 (row.qi_damage.unwrap_or(0.0) / max_metric).clamp(0.0, 1.0)
             };
-            let gauge_w = ((w - 12.0) * ratio as f32).max(2.0);
+            let gauge_w = ((w - 6.0 - row_right_margin) * ratio as f32).max(2.0);
             let gauge_color = if state.tab == MainOverlayTab::Qi {
                 rgba(58, 146, 178, 0.62)
             } else {
@@ -821,6 +832,36 @@ pub fn render_main_overlay(
             }
 
             y += row_h + row_gap;
+        }
+        if has_scrollbar {
+            let track_h = (body_bottom - body_top).max(16.0);
+            surface.fill_rounded(
+                D2D_RECT_F {
+                    left: w - 7.5,
+                    top: body_top + 1.0,
+                    right: w - 3.5,
+                    bottom: body_bottom - 1.0,
+                },
+                2.0,
+                rgba(255, 255, 255, 0.08),
+            );
+            let thumb_h = ((visible_rows as f32 / total_rows as f32) * track_h).clamp(18.0, track_h);
+            let frac = if max_scroll > 0 {
+                start_idx as f32 / max_scroll as f32
+            } else {
+                0.0
+            };
+            let thumb_y = body_top + frac * (track_h - thumb_h);
+            surface.fill_rounded(
+                D2D_RECT_F {
+                    left: w - 7.5,
+                    top: thumb_y,
+                    right: w - 3.5,
+                    bottom: thumb_y + thumb_h,
+                },
+                2.0,
+                rgba(232, 189, 105, 0.65),
+            );
         }
     } else {
         let hint = if state.service_detail.is_empty() {
