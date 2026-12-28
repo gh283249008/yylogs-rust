@@ -33,8 +33,11 @@ impl EncounterClock {
     pub fn from_record(value: &JsonValue, session_id: &str) -> Option<Self> {
         let nested = value.pointer("/source/sessionId").and_then(JsonValue::as_str);
         let direct = value.get("sessionId").and_then(JsonValue::as_str);
-        if session_id.is_empty() || direct.or(nested) != Some(session_id)
-            || nested.is_some_and(|id| id != session_id)
+        // Some pre-native rows only carry the session on the enclosing snapshot.
+        // Reject an explicit mismatch, malformed identifier or unbound parent.
+        if session_id.is_empty() || !value.is_object()
+            || (value.get("sessionId").is_some() && direct != Some(session_id))
+            || (value.pointer("/source/sessionId").is_some() && nested != Some(session_id))
         {
             return None;
         }
@@ -352,6 +355,11 @@ impl CombatModel {
                 return false;
             }
         }
+        let outside_ended_clock = self.current.as_ref().is_some_and(|c| {
+            clock.is_none() && c.encounter_clock.as_ref().and_then(|v| v.end_observed_at.as_deref())
+                .and_then(parse_rfc3339_ms).zip(parse_rfc3339_ms(observed_at))
+                .is_some_and(|(end, now)| now > end + 2500.0)
+        });
         let should_archive = self.current.as_ref().is_some_and(|c| {
             let new_pull = clock.is_some_and(|clk| match &c.encounter_clock {
                 Some(prev) => !clk.matches(prev),
@@ -359,7 +367,7 @@ impl CombatModel {
                     .zip(parse_rfc3339_ms(&c.first_observed_at))
                     .is_some_and(|(s, first)| s > first + 1000.0),
             });
-            new_pull || c.npc_no != npc_no
+            outside_ended_clock || new_pull || c.npc_no != npc_no
                 || actors.iter().any(|a| {
                     c.actors
                         .get(&a.id_hash)
@@ -762,6 +770,7 @@ mod tests {
         let mut old = json!({"source":{"sessionId":"s"}, "spaceHash":"space", "npcNo":1,
             "startObservedAt":"2020-01-01T00:00:00Z"});
         assert!(EncounterClock::from_record(&old, "s").is_some());
+        assert!(EncounterClock::from_record(&JsonValue::Null, "s").is_none());
         assert!(EncounterClock::from_record(&old, "other").is_none());
         old["sessionId"] = json!("other");
         assert!(EncounterClock::from_record(&old, "other").is_none());

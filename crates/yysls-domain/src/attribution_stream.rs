@@ -987,7 +987,14 @@ impl SimpleRdpsStream {
             .unwrap_or("")
             .to_string();
 
-        if active && !initial && prev_active == Some(false) {
+        if initial && self.current.as_ref().is_some_and(|cur| cur.space_hash != sh) {
+            self.current = None;
+            self.pending.clear();
+        }
+        if active && !initial && prev_active == Some(false) && !sh.is_empty()
+            && e.get("stateChanged").and_then(|v| v.as_bool()) != Some(false)
+            && !self.current.as_ref().is_some_and(|c| c.space_hash == sh && c.start_observed_at == obs_at)
+        {
             let mut hits = Vec::new();
             for h in self.pending.drain(..) {
                 if h.timestamp_ms >= t - 1000.0 && self.npcs.contains(&h.target_actor_hash) {
@@ -1018,7 +1025,7 @@ impl SimpleRdpsStream {
             self.error = None;
         } else if !active && !initial {
             if let Some(ref mut cur) = self.current {
-                if cur.space_hash == sh {
+                if cur.space_hash == sh && cur.end_ms.is_none() && t >= cur.start_ms {
                     cur.end_ms = Some(t);
                 }
             }
@@ -1195,6 +1202,14 @@ impl SimpleRdpsStream {
         let Some(ref mut cur) = self.current else {
             return;
         };
+        let Some(t) = parse_rfc3339_ms(&snap.observed_at) else { return };
+        if snap.npc_no <= 0 || snap.actors.is_empty() || t < cur.start_ms
+            || cur.end_ms.is_some_and(|end| t > end + 2500.0)
+            || cur.counters.as_ref().and_then(|s| parse_rfc3339_ms(&s.observed_at))
+                .is_some_and(|last| t < last)
+        {
+            return;
+        }
         if let Some(npc_no) = cur.npc_no {
             if npc_no != snap.npc_no {
                 return;
@@ -1228,9 +1243,6 @@ impl SimpleRdpsStream {
             actors: merged_vec.clone(),
         });
 
-        let Some(t) = parse_rfc3339_ms(&snap.observed_at) else {
-            return;
-        };
         // Mark confirmed Boss actor via scoped identity tuple only
         if let Some(ref ctx) = self.identity_context {
             if let Some(id_match) = resolve_scoped_identity(scoped, valid_presets, ctx, snap.npc_no) {

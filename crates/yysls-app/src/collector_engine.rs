@@ -60,7 +60,7 @@ use yysls_proto::attribute_stream::AttrProvenance;
 use yysls_proto::decoder::{DecodedRpcOutput, LiveProtoDecoder};
 use yysls_proto::msgpack_dec::{
     damage_events_from_area_sync, decode_statistic, hp_text_evidence_from_area_sync,
-    names_from_match_wrapper, DecodedStatistic, BATCH_SYNC_METHOD, MATCH_ROSTER_METHOD,
+    names_from_match_wrapper, CumulativeStatistic, DecodedStatistic, BATCH_SYNC_METHOD, MATCH_ROSTER_METHOD,
     SINGLE_SYNC_METHOD,
 };
 use yysls_proto::wire::verify_rpc_bodies_offline;
@@ -378,6 +378,87 @@ impl LivePipelineState {
         })
     }
 
+    fn clock_record(clk: &EncounterClock, source: &Value) -> Value {
+        json!({
+            "sessionId": clk.session_id, "source": source, "spaceHash": clk.space_hash,
+            "startObservedAt": clk.start_observed_at, "endObservedAt": clk.end_observed_at,
+            "npcNo": clk.npc_no, "identityContext": clk.identity_context,
+        })
+    }
+
+    fn observe_clock(&mut self, event: &Value, observed_at: &str) {
+        let kind = event.get("kind").and_then(Value::as_str);
+        let Some(sh) = event.get("spaceHash").and_then(Value::as_str).filter(|s| !s.is_empty())
+            else { return };
+        if kind == Some("boss-battle-state") {
+            if event.get("initial").and_then(Value::as_bool) == Some(true) {
+                // An initial snapshot is not evidence of when a fight began.
+                if self.active_clock.as_ref().is_some_and(|c| c.space_hash != sh) {
+                    self.active_clock = None;
+                    self.last_npc_no = None;
+                    self.model.archive();
+                    self.schools.reset();
+                }
+                return;
+            }
+            if event.get("active").and_then(Value::as_bool) == Some(true) {
+                if event.get("previousActive").and_then(Value::as_bool) != Some(false)
+                    || event.get("stateChanged").and_then(Value::as_bool) == Some(false)
+                    || self.active_clock.as_ref().is_some_and(|c| c.space_hash == sh
+                        && c.start_observed_at == observed_at)
+                {
+                    return;
+                }
+                let early = self.model.current.as_ref().is_some_and(|c| {
+                    c.encounter_clock.is_none() && !c.ended()
+                        && parse_rfc3339_ms(observed_at).zip(parse_rfc3339_ms(&c.first_observed_at))
+                            .is_some_and(|(now, first)| (0.0..=1000.0).contains(&(now - first)))
+                });
+                if !early {
+                    if self.model.current.is_some() || self.active_clock.is_some() {
+                        self.schools.reset();
+                    }
+                    self.model.archive();
+                    self.last_npc_no = None;
+                }
+                self.active_clock = Some(EncounterClock {
+                    session_id: self.session_id.clone(), space_hash: sh.into(),
+                    start_observed_at: observed_at.into(), end_observed_at: None,
+                    npc_no: self.last_npc_no, identity_context: event.get("identityContext").cloned(),
+                });
+                if early {
+                    if let Some(cur) = &mut self.model.current {
+                        cur.encounter_clock = self.active_clock.clone();
+                    }
+                }
+                return;
+            }
+        }
+        let Some(clk) = self.active_clock.as_mut()
+            .filter(|c| c.space_hash == sh && c.end_observed_at.is_none()) else { return };
+        if kind == Some("encounter-identity") {
+            clk.identity_context = Some(event.clone());
+        } else if kind == Some("boss-battle-state")
+            && event.get("active").and_then(Value::as_bool) == Some(false)
+            && parse_rfc3339_ms(observed_at).zip(parse_rfc3339_ms(&clk.start_observed_at))
+                .is_some_and(|(now, start)| now >= start)
+        {
+            clk.end_observed_at = Some(observed_at.to_string());
+            if event.get("identityContext").is_some_and(Value::is_object) {
+                clk.identity_context = event.get("identityContext").cloned();
+            }
+        } else {
+            return;
+        }
+        self.model.refresh_clock(clk);
+        if clk.npc_no.is_some() && clk.end_observed_at.is_some() {
+            if let Some(ledger) = &mut self.ledger {
+                let row = Self::clock_record(clk, &event["source"]);
+                ledger.record(|l| l.battle_archive.refresh_clock(&row));
+            }
+        }
+    }
+
     fn consume_decoded(&mut self, out: DecodedRpcOutput, observed_at: &str, ord: u64) -> Result<bool> {
         let mut changed = false;
 
@@ -421,41 +502,7 @@ impl LivePipelineState {
                 );
             }
             let kind = ev_full.get("kind").and_then(Value::as_str).unwrap_or("");
-            if kind == "boss-battle-state" {
-                let active = ev_full
-                    .get("active")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let sh = ev_full
-                    .get("spaceHash")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if active {
-                    self.active_clock = Some(EncounterClock {
-                        session_id: self.session_id.clone(),
-                        space_hash: sh,
-                        start_observed_at: observed_at.to_string(),
-                        end_observed_at: None,
-                        npc_no: self.last_npc_no,
-                        identity_context: ev_full.get("identityContext").cloned(),
-                    });
-                } else if let Some(ref mut clk) = self.active_clock {
-                    if clk.space_hash == sh && clk.end_observed_at.is_none() {
-                        clk.end_observed_at = Some(observed_at.to_string());
-                    }
-                }
-            } else if kind == "encounter-identity" {
-                if let Some(ref mut clk) = self.active_clock {
-                    let sh = ev_full
-                        .get("spaceHash")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !sh.is_empty() && clk.space_hash == sh && clk.end_observed_at.is_none() {
-                        clk.identity_context = Some(ev_full.clone());
-                    }
-                }
-            }
+            self.observe_clock(&ev_full, observed_at);
             self.rdps.observe_encounter(&ev_full);
             self.boss_hp_feed
                 .consume_encounter(&ev_full, Some(&self.session_id));
@@ -633,141 +680,10 @@ impl LivePipelineState {
         if out.statistics_payloads.is_empty() {
             return Ok(changed);
         }
-        let valid_presets = self.bundle.schema_profiles.valid_presets();
         for payload in &out.statistics_payloads {
             match decode_statistic(payload) {
                 Ok(DecodedStatistic::Cumulative(stat)) => {
-                    self.stats_seq += 1;
-                    self.last_npc_no = Some(stat.npc_no);
-                    if let Some(ref mut clk) = self.active_clock {
-                        clk.npc_no = Some(stat.npc_no);
-                    }
-                    let actors: Vec<CumulativeCounterActor> = stat
-                        .actors
-                        .iter()
-                        .map(|a| CumulativeCounterActor {
-                            id_hash: a.id_hash.clone(),
-                            damage: a.damage,
-                            heal: a.heal,
-                            absorb_dmg: a.absorb_dmg,
-                        })
-                        .collect();
-                    let snap = CumulativeCounterSnapshot {
-                        observed_at: observed_at.to_string(),
-                        transport_record_ordinal: Some(ord),
-                        npc_no: stat.npc_no,
-                        time_cost_seconds: stat.time_cost_seconds,
-                        actors: actors.clone(),
-                    };
-                    self.rdps
-                        .observe_statistic(&snap, &self.bundle.scoped_catalog, &valid_presets);
-                    let est = self.rdps.snapshot(
-                        active_bundle,
-                        &self.bundle.baseline,
-                        &self.personal_engine,
-                    );
-                    let applied = self.recorded.apply(
-                        &self.rdps,
-                        est,
-                        active_bundle,
-                        &self.bundle.baseline,
-                        &self.personal_engine,
-                    );
-
-                    self.model.ingest_statistic(
-                        &self.session_id,
-                        &self.mode,
-                        observed_at,
-                        stat.npc_no,
-                        stat.time_cost_seconds,
-                        &actors,
-                        &self.identities,
-                        self.active_clock.as_ref(),
-                        self.game_data_sha.as_deref(),
-                    );
-                    if let Some(ref cur) = self.model.current {
-                        self.schools.ensure_encounter(&cur.id);
-                    }
-
-                    if let Some(ref mut ledger) = self.ledger {
-                        let source_obj = json!({
-                            "mode": self.mode,
-                            "sessionId": self.session_id,
-                            "gameData": { "manifestSha256": self.game_data_sha },
-                        });
-                        let clock_val = self.active_clock.as_ref().map(|clk| {
-                            json!({
-                                "sessionId": clk.session_id,
-                                "source": source_obj,
-                                "spaceHash": clk.space_hash,
-                                "startObservedAt": clk.start_observed_at,
-                                "endObservedAt": clk.end_observed_at,
-                                "npcNo": clk.npc_no,
-                                "identityContext": clk.identity_context,
-                            })
-                        });
-                        let mut snap_val = json!({
-                            "schemaVersion": 1,
-                            "observedAt": observed_at,
-                            "publishedAt": now_iso(),
-                            "transportRecordOrdinal": ord,
-                            "sequence": self.stats_seq,
-                            "npcNo": stat.npc_no,
-                            "timeCostSeconds": stat.time_cost_seconds,
-                            "source": source_obj,
-                            "health": { "status": "healthy", "session": "valid", "gap": false, "stale": false },
-                            "encounterClock": clock_val,
-                            "actors": stat.actors.iter().map(|a| {
-                                let mut ao = json!({
-                                    "idHash": a.id_hash,
-                                    "damage": a.damage,
-                                    "heal": a.heal,
-                                    "absorbDmg": a.absorb_dmg,
-                                });
-                                if let Some(name) = self.identities.get(&a.id_hash) {
-                                    if let Some(m) = ao.as_object_mut() {
-                                        m.insert("name".into(), json!(name));
-                                        if let Some(ns) = self.identity_sources.get(&a.id_hash) {
-                                            m.insert("nameSource".into(), json!(ns));
-                                        }
-                                    }
-                                }
-                                ao
-                            }).collect::<Vec<_>>(),
-                        });
-                        let gaps = self.rdps.current.as_ref().map(|pull| pull.transport_gaps);
-                        let estimate = applied.to_record(active_bundle, &self.bundle.baseline, &now_iso(), gaps)?;
-                        if gaps.is_some_and(|n| n > 0) {
-                            snap_val["health"]["recoveredGaps"] = json!(gaps);
-                        }
-                        if estimate.get("throughObservedAt") == snap_val.get("observedAt")
-                            && estimate.get("npcNo") == snap_val.get("npcNo")
-                        {
-                            snap_val["attributionEstimate"] = estimate.clone();
-                        }
-                        let id_arr: Vec<Value> = self
-                            .identities
-                            .iter()
-                            .map(|(k, v)| {
-                                let mut row = json!({ "idHash": k, "name": v, "observedAt": observed_at });
-                                if let Some(ns) = self.identity_sources.get(k) {
-                                    if let Some(m) = row.as_object_mut() {
-                                        m.insert("nameSource".into(), json!(ns));
-                                    }
-                                }
-                                row
-                            })
-                            .collect();
-                        ledger.record_snapshot(&snap_val, &estimate, &id_arr);
-                        let school_map = self.schools.export_primary_map();
-                        if !school_map.is_empty() {
-                            if let Ok(sv) = serde_json::to_value(&school_map) {
-                                ledger.record(|l| l.battle_archive.write_schools(&sv));
-                            }
-                        }
-                    }
-                    self.last_estimate = Some(applied);
-                    changed = true;
+                    changed |= self.consume_statistic(&stat, observed_at, ord)?;
                 }
                 Ok(DecodedStatistic::DetailedSettlement(mut det)) => {
                     if let Some(o) = det.as_object_mut() {
@@ -797,6 +713,131 @@ impl LivePipelineState {
         }
 
         Ok(changed)
+    }
+
+    fn consume_statistic(&mut self, stat: &CumulativeStatistic, observed_at: &str, ord: u64) -> Result<bool> {
+        self.stats_seq += 1;
+        let actors: Vec<_> = stat.actors.iter().map(|a| CumulativeCounterActor {
+            id_hash: a.id_hash.clone(), damage: a.damage, heal: a.heal, absorb_dmg: a.absorb_dmg,
+        }).collect();
+        let positive = stat.npc_no > 0 && actors.iter().any(|a| a.damage > 0.0);
+        let clock = self.active_clock.as_ref().filter(|clk| {
+            let expired = clk.end_observed_at.as_deref().and_then(parse_rfc3339_ms)
+                .zip(parse_rfc3339_ms(observed_at)).is_some_and(|(end, now)| now > end + 2500.0);
+            !expired && positive && clk.npc_no.is_none_or(|npc| npc == stat.npc_no)
+        }).map(|clk| {
+            let mut c = clk.clone();
+            c.npc_no = Some(stat.npc_no);
+            c
+        });
+        let regresses = self.model.current.as_ref().is_some_and(|cur| {
+            cur.encounter_clock.as_ref().zip(clock.as_ref()).is_some_and(|(a,b)| a.matches(b))
+                && actors.iter().any(|a| cur.actors.get(&a.id_hash).is_some_and(|old| a.damage < old.damage))
+        });
+        let accepted = !regresses && self.model.ingest_statistic(
+            &self.session_id, &self.mode, observed_at, stat.npc_no, stat.time_cost_seconds,
+            &actors, &self.identities, clock.as_ref(), self.game_data_sha.as_deref(),
+        );
+        let source_obj = self.event_source();
+        let clock_val = clock.as_ref().filter(|_| accepted).map(|c| Self::clock_record(c, &source_obj));
+        let mut snap_val = json!({
+            "schemaVersion": 1,
+            "observedAt": observed_at,
+            "publishedAt": now_iso(),
+            "transportRecordOrdinal": ord,
+            "sequence": self.stats_seq,
+            "statType": stat.stat_type,
+            "npcNo": stat.npc_no,
+            "timeCostSeconds": stat.time_cost_seconds,
+            "source": source_obj,
+            "health": { "status": "healthy", "session": "valid", "gap": false, "stale": false },
+            "encounterClock": clock_val,
+            "actors": stat.actors.iter().map(|a| {
+                let mut ao = json!({
+                    "idHash": a.id_hash,
+                    "damage": a.damage,
+                    "heal": a.heal,
+                    "absorbDmg": a.absorb_dmg,
+                });
+                if let Some(name) = self.identities.get(&a.id_hash) {
+                    if let Some(m) = ao.as_object_mut() {
+                        m.insert("name".into(), json!(name));
+                        if let Some(ns) = self.identity_sources.get(&a.id_hash) {
+                            m.insert("nameSource".into(), json!(ns));
+                        }
+                    }
+                }
+                ao
+            }).collect::<Vec<_>>(),
+        });
+        if !accepted {
+            // Keep heartbeats and counter resets as evidence without making them
+            // the terminal state of the most recent real battle.
+            if let Some(ledger) = &mut self.ledger {
+                ledger.record(|l| l.statistics_writer.write_value(&snap_val));
+            }
+            if !positive && self.active_clock.as_ref().is_some_and(|clk| clk.npc_no.is_some()) {
+                self.active_clock = None;
+                self.last_npc_no = None;
+                self.rdps.current = None;
+            }
+            return Ok(false);
+        }
+
+        if let Some(cur) = &self.model.current {
+            self.schools.ensure_encounter(&cur.id);
+        }
+        self.last_npc_no = Some(stat.npc_no);
+        self.active_clock = clock;
+        if self.active_clock.is_none() {
+            self.rdps.current = None;
+        }
+        let snap = CumulativeCounterSnapshot {
+            observed_at: observed_at.to_string(), transport_record_ordinal: Some(ord),
+            npc_no: stat.npc_no, time_cost_seconds: stat.time_cost_seconds, actors,
+        };
+        self.rdps.observe_statistic(&snap, &self.bundle.scoped_catalog, &self.bundle.schema_profiles.valid_presets());
+        let active_bundle = self.bundle.bundle_for_game_data(self.game_data_sha.as_deref());
+        let estimate = self.rdps.snapshot(active_bundle, &self.bundle.baseline, &self.personal_engine);
+        let applied = self.recorded.apply(
+            &self.rdps, estimate, active_bundle, &self.bundle.baseline, &self.personal_engine,
+        );
+        if let Some(ledger) = &mut self.ledger {
+            let gaps = self.rdps.current.as_ref().map(|pull| pull.transport_gaps);
+            let estimate = applied.to_record(active_bundle, &self.bundle.baseline, &now_iso(), gaps)?;
+            if gaps.is_some_and(|n| n > 0) {
+                snap_val["health"]["recoveredGaps"] = json!(gaps);
+            }
+            if estimate.get("throughObservedAt") == snap_val.get("observedAt")
+                && estimate.get("npcNo") == snap_val.get("npcNo")
+                && estimate.get("encounterAnchor") == snap_val.pointer("/encounterClock/startObservedAt")
+            {
+                snap_val["attributionEstimate"] = estimate.clone();
+            }
+            let id_arr: Vec<Value> = self
+                .identities
+                .iter()
+                .map(|(k, v)| {
+                    let mut row = json!({ "idHash": k, "name": v, "observedAt": observed_at });
+                    if let Some(ns) = self.identity_sources.get(k) {
+                        if let Some(m) = row.as_object_mut() {
+                            m.insert("nameSource".into(), json!(ns));
+                        }
+                    }
+                    row
+                })
+                .collect();
+            ledger.record_snapshot(&snap_val, &estimate, &id_arr);
+            if self.active_clock.is_some() {
+                let school_map = self.schools.export_primary_map();
+                if !school_map.is_empty() {
+                    let schools = serde_json::to_value(&school_map)?;
+                    ledger.record(|l| l.battle_archive.write_schools(&schools));
+                }
+            }
+        }
+        self.last_estimate = Some(applied);
+        Ok(true)
     }
 
     pub fn current_main_view(&mut self, is_live_healthy: bool) -> Option<OverlayEncounterView> {
@@ -2246,6 +2287,69 @@ mod pipeline_tests {
         LivePipelineState::new(
             cfg, &root, "offline".into(), "replay".into(), None, None, None, &[], None,
         ).unwrap()
+    }
+
+    fn state(pipe: &mut LivePipelineState, initial: bool, active: bool, second: u64) {
+        let mut frame = DecodedRpcOutput::default();
+        frame.encounter_events.push(json!({
+            "kind":"boss-battle-state", "spaceHash":"space", "initial":initial,
+            "previousActive":!active, "stateChanged":!initial, "active":active
+        }));
+        let when = format!("2026-01-01T00:00:{second:02}Z");
+        pipe.consume_decoded(frame, &when, second).unwrap();
+    }
+
+    fn counters(npc_no: i64, damage: f64) -> CumulativeStatistic {
+        CumulativeStatistic {
+            npc_no, stat_type: 1, time_cost_seconds: 0.0,
+            actors: vec![yysls_proto::msgpack_dec::StatisticActor {
+                id_hash:"a".into(), damage, heal: 0.0, absorb_dmg: 0.0,
+            }],
+        }
+    }
+
+    #[test]
+    fn confirmed_clock_and_counters_survive_a_reset_and_end_without_another_statistic() {
+        let mut pipe = pipeline();
+        let temp = std::env::temp_dir().join(format!("yysls-clock-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let ledger = SessionLedger::open(&temp, pipe.event_source()).unwrap();
+        let dir = ledger.capture_dir.clone();
+        pipe.ledger = Some(ledger);
+        state(&mut pipe, true, true, 0);
+        assert!(pipe.active_clock.is_none() && pipe.rdps.current.is_none());
+        state(&mut pipe, false, true, 1);
+        assert!(!pipe.consume_statistic(&counters(0, 0.0), "2026-01-01T00:00:02Z", 2).unwrap());
+        assert!(pipe.active_clock.as_ref().unwrap().npc_no.is_none());
+        assert!(pipe.consume_statistic(&counters(42, 200.0), "2026-01-01T00:00:03Z", 3).unwrap());
+        assert_eq!(pipe.rdps.current.as_ref().unwrap().npc_no, Some(42));
+        assert!(!pipe.consume_statistic(&counters(42, 100.0), "2026-01-01T00:00:04Z", 4).unwrap());
+        state(&mut pipe, false, false, 5);
+        let view = pipe.current_main_view(false).unwrap();
+        assert_eq!(view.duration_seconds, Some(4.0));
+        assert_eq!(view.total_damage, 200.0);
+        assert!(!view.active);
+        assert!(!pipe.consume_statistic(&counters(0, 0.0), "2026-01-01T00:00:06Z", 6).unwrap());
+        assert_eq!(pipe.current_main_view(false).unwrap().total_damage, 200.0);
+        let ledger = pipe.ledger.as_mut().unwrap();
+        ledger.write_completion(&json!({"drainComplete": true,"failed":false})).unwrap();
+        let index = fs::read_to_string(dir.join("battles/index.jsonl")).unwrap();
+        assert_eq!(index.lines().count(), 1);
+        let entry: Value = serde_json::from_str(&index).unwrap();
+        let fight = dir.join("battles").join(entry["id"].as_str().unwrap());
+        let read = |path: PathBuf| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+        let battle = read(fight.join("battle.json"));
+        assert_eq!(battle["status"], "ended");
+        assert_eq!(battle["clock"]["endObservedAt"], "2026-01-01T00:00:05Z");
+        assert_eq!(battle["statistics"]["observedAt"], "2026-01-01T00:00:03Z");
+        assert_eq!(fs::read_to_string(fight.join("statistics.jsonl")).unwrap().lines().count(), 1);
+        assert_eq!(fs::read_to_string(dir.join("statistics.jsonl")).unwrap().lines().count(), 4);
+        assert_eq!(read(dir.join("latest.json"))["npcNo"], 42);
+        let history = crate::replay::load_saved_view(&pipe.bundle, &fight.join("latest.json")).unwrap().unwrap();
+        assert_eq!(history.duration_seconds, Some(4.0));
+        assert_eq!(history.total_dps, Some(50.0));
+        drop(pipe);
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

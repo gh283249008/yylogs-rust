@@ -625,6 +625,14 @@ fn parse_session_dir_timestamp(name: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Exact port of `package-generator/sessions.cjs` (`scanSessions`).
+fn interrupted_session(capture: &Path) -> bool {
+    let Some(completion) = File::open(capture.join("completion.json")).ok()
+        .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
+        .filter(Value::is_object) else { return true };
+    completion.get("failed").and_then(Value::as_bool) == Some(true)
+        || completion.get("drainComplete").and_then(Value::as_bool) == Some(false)
+}
+
 pub fn scan_sessions(root: &Path, schemas: &SchemaProfilesCatalog) -> Vec<ScannedSession> {
     let Ok(rd) = fs::read_dir(root) else {
         return Vec::new();
@@ -660,7 +668,7 @@ pub fn scan_sessions(root: &Path, schemas: &SchemaProfilesCatalog) -> Vec<Scanne
         let time = local_dt.format("%H:%M:%S").to_string();
         let raw_bytes = estimate_capture_bytes(&original);
         let battle_count = indexed.as_deref().and_then(count_index_lines);
-        let interrupted = !original.join("completion.json").is_file();
+        let interrupted = interrupted_session(&original);
         let repair = requires_schema_repair(&original, schemas);
 
         out.push(ScannedSession {

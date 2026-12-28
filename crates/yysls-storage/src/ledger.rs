@@ -209,12 +209,22 @@ impl BattleArchive {
         let Some(observed_at) = snapshot.get("observedAt").and_then(Value::as_str) else {
             return Ok(());
         };
-        let obs_dt = DateTime::parse_from_rfc3339(observed_at).ok();
-        let start_dt = DateTime::parse_from_rfc3339(start_observed_at).ok();
-        if let (Some(o), Some(s)) = (obs_dt, start_dt) {
-            if o < s {
-                return Ok(());
-            }
+        let Some(npc) = snapshot.get("npcNo").and_then(Value::as_i64).filter(|n| *n > 0) else {
+            return Ok(());
+        };
+        let (Ok(obs), Ok(start)) = (
+            DateTime::parse_from_rfc3339(observed_at), DateTime::parse_from_rfc3339(start_observed_at),
+        ) else {
+            return Ok(());
+        };
+        if obs < start || clock.get("npcNo").and_then(Value::as_i64) != Some(npc)
+            || self.source.get("sessionId").and_then(Value::as_str) != Some(snap_session_id)
+            || snapshot.pointer("/source/gameData") != self.source.get("gameData")
+            || !snapshot.get("actors").and_then(Value::as_array).is_some_and(|rows|
+                rows.iter().any(|a| a.get("damage").and_then(Value::as_f64).is_some_and(|n| n > 0.0)))
+            || yysls_domain::combat_model::EncounterClock::from_record(clock, snap_session_id).is_none()
+        {
+            return Ok(());
         }
 
         let id = compute_battle_id(snap_session_id, start_observed_at);
@@ -231,21 +241,7 @@ impl BattleArchive {
         let stat_key = serde_json::to_string(&stats)?;
 
         if self.current.as_deref() != Some(id.as_str()) {
-            let same_source = self.source.get("sessionId").and_then(Value::as_str)
-                == Some(snap_session_id)
-                && self
-                    .source
-                    .get("gameData")
-                    .and_then(|g| g.get("manifestSha256"))
-                    == snapshot
-                        .get("source")
-                        .and_then(|s| s.get("gameData"))
-                        .and_then(|g| g.get("manifestSha256"));
-            self.client_build_sha256 = if same_source {
-                recorded_build(&self.session_dir, &self.source)
-            } else {
-                None
-            };
+            self.client_build_sha256 = recorded_build(&self.session_dir, &self.source);
             self.current = Some(id.clone());
             self.previous_stat_key = None;
             let mut idx_file = OpenOptions::new()
@@ -278,6 +274,11 @@ impl BattleArchive {
 
         let matching_estimate = estimate.filter(|e| {
             e.get("encounterAnchor").and_then(Value::as_str) == Some(start_observed_at)
+                && e.get("throughObservedAt").and_then(Value::as_str) == Some(observed_at)
+                && e.get("npcNo").and_then(Value::as_i64) == Some(npc)
+                && e.pointer("/source/sessionId").or_else(|| e.get("sessionId")).and_then(Value::as_str)
+                    == Some(snap_session_id)
+                && e.get("spaceHash").is_none_or(|s| Some(s) == clock.get("spaceHash"))
         });
 
         if self.previous_stat_key.as_deref() != Some(stat_key.as_str()) {
@@ -353,6 +354,46 @@ impl BattleArchive {
             }
         }
         atomic_write_json(&dir.join("battle.json"), &data, false)?;
+        Ok(())
+    }
+
+    /// A boss can leave combat without a final cumulative row. Update only the
+    /// matching clock, preserving the original through-time and the snapshot count.
+    pub fn refresh_clock(&self, clock: &Value) -> Result<()> {
+        let (Some(id), Some(sid)) = (&self.current, self.source.get("sessionId").and_then(Value::as_str))
+            else { return Ok(()) };
+        let Some(c) = yysls_domain::combat_model::EncounterClock::from_record(clock, sid)
+            else { return Ok(()) };
+        if compute_battle_id(sid, &c.start_observed_at) != *id || c.npc_no.is_none() {
+            return Ok(());
+        }
+        let dir = self.battles_dir.join(id);
+        let mut data = read_json_value(&dir.join("battle.json"))?;
+        let mut recorded = read_json_value(&dir.join("latest.json"))?;
+        let matches = |prev: &Value| {
+            yysls_domain::combat_model::EncounterClock::from_record(prev, sid)
+                .is_some_and(|old| c.matches(&old) && old.npc_no == c.npc_no
+                    && (old.end_observed_at.is_none() || old.end_observed_at == c.end_observed_at))
+        };
+        if !matches(&data["clock"]) || !matches(&recorded["encounterClock"]) {
+            return Ok(());
+        }
+        data["clock"] = clock.clone();
+        data["updatedAt"] = json!(now_iso());
+        if c.end_observed_at.is_some() {
+            data["status"] = json!("ended");
+        }
+        recorded["encounterClock"] = clock.clone();
+        atomic_write_json(&dir.join("latest.json"), &recorded, false)?;
+        atomic_write_json(&dir.join("battle.json"), &data, false)?;
+        let file = self.session_dir.join("latest.json");
+        if file.is_file() {
+            let mut last = read_json_value(&file)?;
+            if matches(&last["encounterClock"]) {
+                last["encounterClock"] = clock.clone();
+                atomic_write_json(&file, &last, false)?;
+            }
+        }
         Ok(())
     }
 
