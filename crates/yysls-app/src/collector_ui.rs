@@ -1363,8 +1363,8 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     let (tx_up, rx_up) = unbounded();
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    // Spawn passive live capture thread
-    {
+    // Keep the handle so normal exit cannot interrupt the last archive writes.
+    let capture_worker = {
         let stop = Arc::clone(&stop_flag);
         let bundle_c = Arc::clone(&bundle);
         let res_c = resources_root.clone();
@@ -1373,8 +1373,8 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         let subj_c = Arc::clone(&manual_subject);
         std::thread::spawn(move || {
             run_live_capture_service(stop, tx, bundle_c, res_c, data_c, sel_c, subj_c);
-        });
-    }
+        })
+    };
 
     // Spawn background Ed25519 update checker
     {
@@ -1462,6 +1462,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
     APP.with(|cell| {
         let _ = cell.borrow_mut().take();
     });
+    let worker_result = capture_worker.join();
     unregister_process_pid(&install_ctx.updates_root, "collector");
-    Ok(())
+    worker_result.map_err(|_| anyhow!("采集线程异常退出"))
 }

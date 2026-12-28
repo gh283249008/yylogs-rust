@@ -18,19 +18,21 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let suffix = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
+        "{}.{}.{suffix}.tmp",
         path.extension().and_then(|e| e.to_str()).unwrap_or("tmp"),
         std::process::id()
     ));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-    }
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path)?;
+    let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result = f.write_all(bytes).and_then(|_| f.flush());
+    drop(f);
+    // Windows rename replaces an existing file atomically. Never delete the last
+    // working snapshot if another process has the destination locked.
+    if let Err(error) = result.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.into());
     }
     Ok(())
 }
@@ -790,6 +792,9 @@ pub struct SessionLedger {
     pub session_dir: PathBuf,
     pub capture_dir: PathBuf,
     pub battle_archive: BattleArchive,
+    pub statistics_writer: JsonlWriter,
+    pub attribution_writer: JsonlWriter,
+    write_failure: Option<String>,
     pub damage_writer: JsonlWriter,
     pub buff_writer: JsonlWriter,
     pub encounter_writer: JsonlWriter,
@@ -812,6 +817,9 @@ impl SessionLedger {
         let battle_archive = BattleArchive::new(&capture_dir, source)?;
         Ok(Self {
             session_dir,
+            statistics_writer: JsonlWriter::open_append(capture_dir.join("statistics.jsonl"), 1)?,
+            attribution_writer: JsonlWriter::open_append(capture_dir.join("attribution-estimates.jsonl"), 1)?,
+            write_failure: None,
             damage_writer: JsonlWriter::open_append(capture_dir.join("damage-events.jsonl"), 64)?,
             buff_writer: JsonlWriter::open_append(capture_dir.join("buff-events.jsonl"), 32)?,
             encounter_writer: JsonlWriter::open_append(capture_dir.join("encounter-events.jsonl"), 8)?,
@@ -850,24 +858,83 @@ impl SessionLedger {
         atomic_write_json(&self.capture_dir.join("identities.json"), identities, false)
     }
 
+    /// Keep the raw writer running if a derived file fails, but never report a
+    /// clean recording after losing an event. Network diagnostics are optional.
+    pub fn record(&mut self, write: impl FnOnce(&mut Self) -> Result<()>) {
+        if let Err(error) = write(self) {
+            self.write_failure.get_or_insert_with(|| error.to_string());
+        }
+    }
+
+    pub fn write_failed(&self) -> bool {
+        self.write_failure.is_some()
+    }
+
+    pub fn record_snapshot(&mut self, snapshot: &Value, estimate: &Value, identities: &[Value]) {
+        self.record(|s| s.statistics_writer.write_value(snapshot));
+        self.record(|s| s.attribution_writer.write_value(estimate));
+        self.record(|s| atomic_write_json(&s.capture_dir.join("attribution-estimate.json"), estimate, false));
+        self.record(|s| s.write_latest(snapshot));
+        self.record(|s| s.write_identities(&json!({
+            "source": snapshot.get("source"), "names": identities
+        })));
+        self.record(|s| s.battle_archive.update(snapshot, Some(estimate), identities));
+    }
+
     pub fn write_completion(&mut self, completion: &Value) -> Result<()> {
-        self.flush_all()?;
-        atomic_write_json(&self.capture_dir.join("completion.json"), completion, true)
+        let mut state = completion.clone();
+        let result = self.flush_all();
+        if let Err(error) = &result {
+            state["drainComplete"] = json!(false);
+            state["failed"] = json!(true);
+            state["writeError"] = json!(error.to_string());
+        }
+        atomic_write_json(&self.capture_dir.join("completion.json"), &state, true)?;
+        result
     }
 
     pub fn flush_all(&mut self) -> Result<()> {
-        self.damage_writer.flush()?;
-        self.buff_writer.flush()?;
-        self.encounter_writer.flush()?;
-        self.attribute_writer.flush()?;
-        self.settlement_writer.flush()?;
-        self.tips_writer.flush()?;
-        self.resource_writer.flush()?;
-        self.outcome_writer.flush()?;
-        self.monitor_writer.flush()?;
-        self.hit_estimate_writer.flush()?;
-        self.diagnostics_writer.flush()?;
-        self.transport_writer.flush()?;
+        for writer in [
+            &mut self.transport_writer, &mut self.statistics_writer, &mut self.attribution_writer,
+            &mut self.damage_writer, &mut self.buff_writer, &mut self.encounter_writer,
+            &mut self.attribute_writer, &mut self.settlement_writer, &mut self.tips_writer,
+            &mut self.resource_writer, &mut self.outcome_writer, &mut self.monitor_writer,
+            &mut self.hit_estimate_writer,
+        ] {
+            if let Err(error) = writer.flush() {
+                self.write_failure.get_or_insert_with(|| error.to_string());
+            }
+        }
+        let _ = self.diagnostics_writer.flush();
+        if let Some(error) = &self.write_failure {
+            anyhow::bail!("战斗记录写入失败：{error}");
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn partial_writes_cannot_be_published_as_clean_or_stop_other_writers() {
+        let temp = std::env::temp_dir().join(format!("yysls-ledger-failure-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let source = json!({"mode":"replay","sessionId":"test"});
+        let mut ledger = SessionLedger::open(&temp, source.clone()).unwrap();
+        fs::create_dir(ledger.capture_dir.join("latest.json")).unwrap();
+        ledger.record_snapshot(&json!({"source":source, "sequence":1}), &json!({"status":"unavailable"}), &[]);
+        assert!(ledger.write_failed());
+        ledger.record(|s| s.damage_writer.write_value(&json!({"amount":42})));
+        assert!(ledger.write_completion(&json!({"drainComplete": true,"failed": false})).is_err());
+        let completion = read_json_value(&ledger.capture_dir.join("completion.json")).unwrap();
+        assert_eq!(completion["drainComplete"], false);
+        assert_eq!(completion["failed"], true);
+        assert_eq!(read_json_value(&ledger.capture_dir.join("statistics.jsonl")).unwrap()["sequence"], 1);
+        assert_eq!(read_json_value(&ledger.capture_dir.join("damage-events.jsonl")).unwrap()["amount"], 42);
+        assert!(ledger.capture_dir.join("latest.json").is_dir());
+        drop(ledger);
+        fs::remove_dir_all(temp).unwrap();
     }
 }

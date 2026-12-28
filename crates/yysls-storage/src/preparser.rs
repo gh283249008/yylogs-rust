@@ -1251,6 +1251,7 @@ fn compute_historical_attribution(
                             sk,
                             cp,
                             flags,
+                            row.get("currentKungfu").and_then(integer_field).filter(|n| *n > 0),
                             obs,
                             Some(ord),
                             tp,

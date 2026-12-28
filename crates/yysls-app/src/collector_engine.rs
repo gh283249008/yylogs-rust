@@ -57,7 +57,7 @@ use yysls_memory::win_process::{
     collect_passive_os_diagnostics, discover_game, DiscoveryStatus, ReadOnlyProcessMemory,
 };
 use yysls_proto::attribute_stream::AttrProvenance;
-use yysls_proto::decoder::LiveProtoDecoder;
+use yysls_proto::decoder::{DecodedRpcOutput, LiveProtoDecoder};
 use yysls_proto::msgpack_dec::{
     damage_events_from_area_sync, decode_statistic, hp_text_evidence_from_area_sync,
     names_from_match_wrapper, DecodedStatistic, BATCH_SYNC_METHOD, MATCH_ROSTER_METHOD,
@@ -337,20 +337,21 @@ impl LivePipelineState {
         self.rdps.mark_gap();
         self.recorded.reset();
         let at = now_iso();
-        for ev in &reset.monitor_events {
-            let mut ev_full = ev.clone();
+        for ev in reset.monitor_events {
+            let mut ev_full = ev;
             if let Some(o) = ev_full.as_object_mut() {
                 o.entry("schemaVersion").or_insert_with(|| json!(1));
                 o.entry("source")
-                    .or_insert_with(|| json!({ "mode": self.mode, "sessionId": self.session_id }));
+                    .or_insert_with(|| self.event_source());
                 o.entry("observedAt").or_insert_with(|| json!(at));
                 o.entry("transportRecordOrdinal")
                     .or_insert_with(|| json!(self.record_ordinal));
             }
             self.buff_feed
                 .consume(&ev_full, Some(&self.session_id), now_ms());
+            self.boss_hp_feed.consume_monitor(&ev_full, Some(&self.session_id));
             if let Some(ref mut ledger) = self.ledger {
-                let _ = ledger.monitor_writer.write_value(&ev_full);
+                ledger.record(|l| l.monitor_writer.write_value(&ev_full));
             }
         }
         let gap_attr = json!({ "status": "invalidated", "reason": "transport_gap" });
@@ -367,6 +368,17 @@ impl LivePipelineState {
             session_id: Some(self.session_id.clone()),
         };
         let out = self.decoder.decode_rpc_body(body, &prov)?;
+        self.consume_decoded(out, observed_at, ord)
+    }
+
+    fn event_source(&self) -> Value {
+        json!({
+            "mode": self.mode, "sessionId": self.session_id,
+            "gameData": { "manifestSha256": self.game_data_sha },
+        })
+    }
+
+    fn consume_decoded(&mut self, out: DecodedRpcOutput, observed_at: &str, ord: u64) -> Result<bool> {
         let mut changed = false;
 
         // 1. Identities
@@ -398,14 +410,14 @@ impl LivePipelineState {
         }
 
         // 2. Encounter events
-        for ev in &out.encounter_events {
-            let mut ev_full = ev.clone();
+        for ev in out.encounter_events {
+            let mut ev_full = ev;
             if let Some(o) = ev_full.as_object_mut() {
                 o.insert("observedAt".into(), json!(observed_at));
                 o.insert("transportRecordOrdinal".into(), json!(ord));
                 o.insert(
                     "source".into(),
-                    json!({ "mode": self.mode, "sessionId": self.session_id }),
+                    self.event_source(),
                 );
             }
             let kind = ev_full.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -448,21 +460,21 @@ impl LivePipelineState {
             self.boss_hp_feed
                 .consume_encounter(&ev_full, Some(&self.session_id));
             if let Some(ref mut ledger) = self.ledger {
-                let _ = ledger.encounter_writer.write_value(&ev_full);
+                ledger.record(|l| l.encounter_writer.write_value(&ev_full));
                 if kind == "dungeon-completed" {
-                    let _ = ledger.outcome_writer.write_value(&ev_full);
+                    ledger.record(|l| l.outcome_writer.write_value(&ev_full));
                 }
             }
             changed = true;
         }
 
         // 3. Attribute events
-        for ev in &out.attribute_events {
-            let mut ev_full = ev.clone();
+        for ev in out.attribute_events {
+            let mut ev_full = ev;
             if let Some(o) = ev_full.as_object_mut() {
                 o.entry("schemaVersion").or_insert_with(|| json!(1));
                 o.entry("source")
-                    .or_insert_with(|| json!({ "mode": self.mode, "sessionId": self.session_id }));
+                    .or_insert_with(|| self.event_source());
                 o.entry("observedAt").or_insert_with(|| json!(observed_at));
                 o.entry("transportRecordOrdinal")
                     .or_insert_with(|| json!(ord));
@@ -471,24 +483,20 @@ impl LivePipelineState {
             self.boss_hp_feed
                 .consume_attribute(&ev_full, Some(&self.session_id));
             if let Some(ref mut ledger) = self.ledger {
-                let _ = ledger.attribute_writer.write_value(&ev_full);
+                ledger.record(|l| l.attribute_writer.write_value(&ev_full));
             }
         }
 
         // 4. Buff & monitor events
         let obs_ms = yysls_domain::attribution_stream::parse_rfc3339_ms(observed_at)
             .unwrap_or_else(now_ms);
-        let active_bundle = if self.is_current_v49 {
-            self.bundle.rdps_v49.clone()
-        } else {
-            self.bundle.rdps_legacy.clone()
-        };
-        for ev in &out.buff_events {
-            let mut ev_full = ev.clone();
+        let active_bundle = self.bundle.bundle_for_game_data(self.game_data_sha.as_deref());
+        for ev in out.buff_events {
+            let mut ev_full = ev;
             if let Some(o) = ev_full.as_object_mut() {
                 o.entry("schemaVersion").or_insert_with(|| json!(1));
                 o.entry("source")
-                    .or_insert_with(|| json!({ "mode": self.mode, "sessionId": self.session_id }));
+                    .or_insert_with(|| self.event_source());
                 o.entry("observedAt").or_insert_with(|| json!(observed_at));
                 o.entry("transportRecordOrdinal")
                     .or_insert_with(|| json!(ord));
@@ -496,26 +504,26 @@ impl LivePipelineState {
             self.recorded.observe_buff(&ev_full);
             self.rdps
                 .observe_buff(&ev_full, &active_bundle, &self.personal_engine);
-            self.buff_feed
-                .consume(&ev_full, Some(&self.session_id), obs_ms);
+            // Monitor events already include each buff change alongside identity and invalidation events.
             if let Some(ref mut ledger) = self.ledger {
-                let _ = ledger.buff_writer.write_value(&ev_full);
+                ledger.record(|l| l.buff_writer.write_value(&ev_full));
             }
         }
-        for ev in &out.monitor_events {
-            let mut ev_full = ev.clone();
+        for ev in out.monitor_events {
+            let mut ev_full = ev;
             if let Some(o) = ev_full.as_object_mut() {
                 o.entry("schemaVersion").or_insert_with(|| json!(1));
                 o.entry("source")
-                    .or_insert_with(|| json!({ "mode": self.mode, "sessionId": self.session_id }));
+                    .or_insert_with(|| self.event_source());
                 o.entry("observedAt").or_insert_with(|| json!(observed_at));
                 o.entry("transportRecordOrdinal")
                     .or_insert_with(|| json!(ord));
             }
             self.buff_feed
                 .consume(&ev_full, Some(&self.session_id), obs_ms);
+            self.boss_hp_feed.consume_monitor(&ev_full, Some(&self.session_id));
             if let Some(ref mut ledger) = self.ledger {
-                let _ = ledger.monitor_writer.write_value(&ev_full);
+                ledger.record(|l| l.monitor_writer.write_value(&ev_full));
             }
         }
 
@@ -550,38 +558,55 @@ impl LivePipelineState {
                     Some(&self.bundle.rdps_v49_display),
                     &self.bundle.overlay_schools,
                 );
-                self.rdps.observe_damage(
+                let admitted = self.rdps.observe_damage(
                     &hit.source_actor_hash,
                     tgt,
                     hit.amount,
                     sk,
                     cp,
                     flags,
+                    None,
                     observed_at,
                     Some(ord),
                     &sw.path,
                     hit.sync_sub_index,
                     self.damage_seq,
-                    &active_bundle,
+                    active_bundle,
                     &self.bundle.baseline,
                     &self.personal_engine,
                 );
                 if let Some(ref mut ledger) = self.ledger {
-                    let _ = ledger.damage_writer.write_value(&json!({
-                        "observedAt": observed_at,
-                        "transportRecordOrdinal": ord,
-                        "sequence": self.damage_seq,
-                        "transportPath": sw.path,
-                        "syncSubIndex": hit.sync_sub_index,
-                        "sourceActorHash": hit.source_actor_hash,
-                        "targetActorHash": tgt,
-                        "rawSkillId": sk,
-                        "rawCalcpointId": cp,
-                        "amount": hit.amount,
-                        "hurt": hit.hurt,
-                        "damageFlags": flags,
-                        "source": { "mode": self.mode, "sessionId": self.session_id },
-                    }));
+                    // Preserve the decoded event, including string flags, exact IDs and
+                    // evidence fields. An absent target is not a synthetic actor.
+                    ledger.record(|l| {
+                        let mut row = serde_json::to_value(&hit)?;
+                        row["schemaVersion"] = json!(1);
+                        row["source"] = json!({"mode": self.mode, "sessionId": self.session_id,
+                            "gameData": {"manifestSha256": self.game_data_sha}});
+                        row["observedAt"] = json!(observed_at);
+                        row["transportRecordOrdinal"] = json!(ord);
+                        row["sequence"] = json!(self.damage_seq);
+                        row["transportPath"] = json!(sw.path);
+                        row["targetActorHash"] = json!(hit.target_actor_hash.as_deref().or(sw.target_actor_hash.as_deref()));
+                        l.damage_writer.write_value(&row)
+                    });
+                    if let Some(h) = admitted {
+                        ledger.record(|l| l.hit_estimate_writer.write_value(&json!({
+                            "id": h.id, "transportRecordOrdinal": h.transport_record_ordinal,
+                            "timestampMs": h.timestamp_ms, "sourceActorHash": h.source_actor_hash,
+                            "targetActorHash": h.target_actor_hash, "amount": h.amount,
+                            "rawSkillId": h.raw_skill_id, "rawCalcpointId": h.raw_calcpoint_id,
+                            "status": h.result.status, "gain": h.result.gain, "credit": h.result.credit,
+                            "issues": h.result.issues, "contextIssues": h.context_issues,
+                            "model": active_bundle.policy.id, "policySha256": active_bundle.policy.policy_sha256,
+                            "allocation": {
+                                "policy": active_bundle.policy.allocation_policy,
+                                "personalBaselineKnown": h.result.personal_baseline_known,
+                                "damageWithoutExternal": h.result.damage_without_external,
+                                "conservationError": h.result.conservation_error, "pools": h.result.pools,
+                            },
+                        })));
+                    }
                 }
                 changed = true;
             }
@@ -593,16 +618,21 @@ impl LivePipelineState {
             );
             for mut tip in tip_res.events {
                 if let Some(o) = tip.as_object_mut() {
+                    o.insert("source".into(), self.event_source());
+                    o.insert("schemaVersion".into(), json!(1));
                     o.insert("observedAt".into(), json!(observed_at));
                     o.insert("transportRecordOrdinal".into(), json!(ord));
                 }
                 if let Some(ref mut ledger) = self.ledger {
-                    let _ = ledger.tips_writer.write_value(&tip);
+                    ledger.record(|l| l.tips_writer.write_value(&tip));
                 }
             }
         }
 
         // 6. Statistics payloads (cumulative stat_type=1 & detailed settlement stat_type=2)
+        if out.statistics_payloads.is_empty() {
+            return Ok(changed);
+        }
         let valid_presets = self.bundle.schema_profiles.valid_presets();
         for payload in &out.statistics_payloads {
             match decode_statistic(payload) {
@@ -632,18 +662,17 @@ impl LivePipelineState {
                     self.rdps
                         .observe_statistic(&snap, &self.bundle.scoped_catalog, &valid_presets);
                     let est = self.rdps.snapshot(
-                        &active_bundle,
+                        active_bundle,
                         &self.bundle.baseline,
                         &self.personal_engine,
                     );
                     let applied = self.recorded.apply(
                         &self.rdps,
                         est,
-                        &active_bundle,
+                        active_bundle,
                         &self.bundle.baseline,
                         &self.personal_engine,
                     );
-                    self.last_estimate = Some(applied.clone());
 
                     self.model.ingest_statistic(
                         &self.session_id,
@@ -677,7 +706,7 @@ impl LivePipelineState {
                                 "identityContext": clk.identity_context,
                             })
                         });
-                        let snap_val = json!({
+                        let mut snap_val = json!({
                             "schemaVersion": 1,
                             "observedAt": observed_at,
                             "publishedAt": now_iso(),
@@ -706,7 +735,16 @@ impl LivePipelineState {
                                 ao
                             }).collect::<Vec<_>>(),
                         });
-                        let _ = ledger.write_latest(&snap_val);
+                        let gaps = self.rdps.current.as_ref().map(|pull| pull.transport_gaps);
+                        let estimate = applied.to_record(active_bundle, &self.bundle.baseline, &now_iso(), gaps)?;
+                        if gaps.is_some_and(|n| n > 0) {
+                            snap_val["health"]["recoveredGaps"] = json!(gaps);
+                        }
+                        if estimate.get("throughObservedAt") == snap_val.get("observedAt")
+                            && estimate.get("npcNo") == snap_val.get("npcNo")
+                        {
+                            snap_val["attributionEstimate"] = estimate.clone();
+                        }
                         let id_arr: Vec<Value> = self
                             .identities
                             .iter()
@@ -720,25 +758,21 @@ impl LivePipelineState {
                                 row
                             })
                             .collect();
-                        let _ = ledger.write_identities(&json!({
-                            "source": { "sessionId": self.session_id, "mode": self.mode },
-                            "names": id_arr,
-                        }));
-                        let est_val = serde_json::to_value(&applied).ok();
-                        let _ = ledger
-                            .battle_archive
-                            .update(&snap_val, est_val.as_ref(), &id_arr);
+                        ledger.record_snapshot(&snap_val, &estimate, &id_arr);
                         let school_map = self.schools.export_primary_map();
                         if !school_map.is_empty() {
                             if let Ok(sv) = serde_json::to_value(&school_map) {
-                                let _ = ledger.battle_archive.write_schools(&sv);
+                                ledger.record(|l| l.battle_archive.write_schools(&sv));
                             }
                         }
                     }
+                    self.last_estimate = Some(applied);
                     changed = true;
                 }
                 Ok(DecodedStatistic::DetailedSettlement(mut det)) => {
                     if let Some(o) = det.as_object_mut() {
+                        o.insert("source".into(), self.event_source());
+                        o.insert("schemaVersion".into(), json!(1));
                         o.insert("kind".into(), json!("server-detailed-settlement"));
                         o.insert("observedAt".into(), json!(observed_at));
                         o.insert("transportRecordOrdinal".into(), json!(ord));
@@ -754,7 +788,7 @@ impl LivePipelineState {
                     }
                     self.recorded.observe_settlement(det.clone());
                     if let Some(ref mut ledger) = self.ledger {
-                        let _ = ledger.settlement_writer.write_value(&det);
+                        ledger.record(|l| l.settlement_writer.write_value(&det));
                     }
                     changed = true;
                 }
@@ -766,18 +800,14 @@ impl LivePipelineState {
     }
 
     pub fn current_main_view(&mut self, is_live_healthy: bool) -> Option<OverlayEncounterView> {
-        let active_bundle = if self.is_current_v49 {
-            self.bundle.rdps_v49.clone()
-        } else {
-            self.bundle.rdps_legacy.clone()
-        };
+        let active_bundle = self.bundle.bundle_for_game_data(self.game_data_sha.as_deref());
         self.model.build_overlay_view(
             now_ms(),
             is_live_healthy,
             &self.identities,
             &self.schools,
             self.last_estimate.as_ref(),
-            &active_bundle,
+            active_bundle,
             &self.bundle.scoped_catalog,
             &self.bundle.encounter_display_names,
             &self.bundle.schema_profiles,
@@ -1233,21 +1263,23 @@ pub fn run_live_capture_service(
                 match sess.next_packet() {
                     Ok(Some(pkt)) => {
                         if pkt_tx.send(pkt).is_err() {
-                            break;
+                            return false;
                         }
                     }
                     Ok(None) => {}
-                    Err(_) => break,
+                    Err(_) => return false,
                 }
             }
+            true
         });
 
         let stop_capture_thread = |cap_stop: &Arc<AtomicBool>,
                                    rx: crossbeam_channel::Receiver<CapturedPacket>,
-                                   handle: std::thread::JoinHandle<()>| {
+                                   handle: std::thread::JoinHandle<bool>| {
             cap_stop.store(true, Ordering::SeqCst);
+            let empty = rx.is_empty();
             drop(rx);
-            let _ = handle.join();
+            handle.join().unwrap_or(false) && empty
         };
 
         // 3. Continuous Mid-Game Initialization Window (TCP or KCP):
@@ -1446,6 +1478,16 @@ pub fn run_live_capture_service(
         );
         let session_dir = capture_root.join(&session_dir_name);
 
+        // Never reuse a directory if a clock adjustment maps us to a previous session.
+        if let Err(error) = fs::create_dir_all(&capture_root)
+            .and_then(|_| fs::create_dir(&session_dir))
+        {
+            stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+            send_status("storage-error", "无法创建新的采集目录", &error.to_string(), false);
+            sleep_interruptible(&stop, Duration::from_secs(3));
+            continue;
+        }
+
         // Pre-resolve schema dictionary metadata so manifest.json & session.private.json match Commander 0.2.3
         let remote_schema_ref = approved_remote.as_ref().map(|a| &a.schema);
         let schema_meta_json = bundle
@@ -1549,14 +1591,27 @@ pub fn run_live_capture_service(
 
         let session_id = match commander_written {
             Ok(w) => w.session_id,
-            Err(_) => session_dir_name.clone(),
+            Err(error) => {
+                stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+                send_status("storage-error", "无法初始化会话记录", &error.to_string(), false);
+                sleep_interruptible(&stop, Duration::from_secs(3));
+                continue;
+            }
         };
         let source = json!({
             "mode": "live",
             "sessionId": session_id,
             "gameData": { "manifestSha256": gd_sha },
         });
-        let ledger = SessionLedger::open(&session_dir, source.clone()).ok();
+        let ledger = match SessionLedger::open(&session_dir, source.clone()) {
+            Ok(ledger) => Some(ledger),
+            Err(error) => {
+                stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+                send_status("storage-error", "无法打开战斗记录", &error.to_string(), false);
+                sleep_interruptible(&stop, Duration::from_secs(3));
+                continue;
+            }
+        };
         let mut last_sel_snapshot = selection.lock().unwrap().clone();
         // Manual subject selection is per-session only; clear stale value from prior session.
         if let Ok(mut g) = manual_subject.lock() {
@@ -1575,6 +1630,7 @@ pub fn run_live_capture_service(
             ledger,
         ) else {
             stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+            send_status("initialization-error", "会话初始化失败", "请检查数据字典和资源文件。", false);
             sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
         };
@@ -1588,9 +1644,9 @@ pub fn run_live_capture_service(
         }
 
         // Write initial latest.json + identities.json immediately so Commander 0.2.3 never hits ENOENT
-        if let Some(ref ledger) = pipe.ledger {
+        if let Some(ref mut ledger) = pipe.ledger {
             let now_str = now_iso();
-            let _ = ledger.write_latest(&json!({
+            ledger.record(|l| l.write_latest(&json!({
                 "schemaVersion": 1,
                 "observedAt": now_str,
                 "publishedAt": now_str,
@@ -1600,16 +1656,25 @@ pub fn run_live_capture_service(
                 "source": source,
                 "health": { "status": "healthy", "session": "valid", "gap": false, "stale": false },
                 "actors": [],
-            }));
+            })));
             let id_arr: Vec<Value> = pipe
                 .identities
                 .iter()
                 .map(|(k, v)| json!({ "idHash": k, "name": v }))
                 .collect();
-            let _ = ledger.write_identities(&json!({
-                "source": { "sessionId": session_id, "mode": "live" },
+            ledger.record(|l| l.write_identities(&json!({
+                "source": source,
                 "names": id_arr,
-            }));
+            })));
+            if ledger.write_failed() {
+                stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+                let _ = ledger.write_completion(&json!({
+                    "drainComplete": false, "failed": true, "completedAt": now_iso()
+                }));
+                send_status("storage-error", "无法写入战斗记录", "请检查存储空间和目录权限。", false);
+                sleep_interruptible(&stop, Duration::from_secs(3));
+                continue;
+            }
         }
 
         // Write YyslsCommander 0.2.3-compatible service.json heartbeat (refreshed every 2s!)
@@ -1705,9 +1770,7 @@ pub fn run_live_capture_service(
                         {
                             if !t.is_connection_boundary() && !t.data.is_empty() {
                                 if let Some(ref mut ledger) = pipe.ledger {
-                                    let _ = ledger
-                                        .transport_writer
-                                        .write_raw_line(&format_tcp_tsv_line(&t));
+                                    ledger.record(|l| l.transport_writer.write_raw_line(&format_tcp_tsv_line(&t)));
                                 }
                             }
                             let _ = oc.push(
@@ -1751,9 +1814,7 @@ pub fn run_live_capture_service(
                             if let Ok(segs) = parse_segments(un.body) {
                                 if segs.iter().all(|s| s.conversation == a.conversation) {
                                     if let Some(ref mut ledger) = pipe.ledger {
-                                        let _ = ledger
-                                            .transport_writer
-                                            .write_raw_line(&format_udp_tsv_line(&u));
+                                        ledger.record(|l| l.transport_writer.write_raw_line(&format_udp_tsv_line(&u)));
                                     }
                                 }
                                 for seg in segs {
@@ -1798,7 +1859,18 @@ pub fn run_live_capture_service(
         let mut last_bind_check = std::time::Instant::now();
         let mut last_diag_tick = std::time::Instant::now();
 
-        while !stop.load(Ordering::Relaxed) {
+        let mut sent_subjects = HashMap::new();
+        let mut drained = false;
+        let mut draining = false;
+        loop {
+            if pipe.ledger.as_ref().is_some_and(SessionLedger::write_failed) {
+                break;
+            }
+            if !draining && stop.load(Ordering::Relaxed) {
+                // Stop the producer first. Keep processing queued records until its sender closes.
+                cap_stop.store(true, Ordering::SeqCst);
+                draining = true;
+            }
             match pkt_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(captured) => {
                     let now_u64 = now_ms() as u64;
@@ -1815,15 +1887,14 @@ pub fn run_live_capture_service(
                                 continue;
                             }
                             if tcp.is_connection_boundary() {
+                                drained = true;
                                 break;
                             }
                             if tcp.data.is_empty() {
                                 continue;
                             }
                             if let Some(ref mut ledger) = pipe.ledger {
-                                let _ = ledger
-                                    .transport_writer
-                                    .write_raw_line(&format_tcp_tsv_line(&tcp));
+                                ledger.record(|l| l.transport_writer.write_raw_line(&format_tcp_tsv_line(&tcp)));
                             }
                             if oc
                                 .push(
@@ -1870,9 +1941,7 @@ pub fn run_live_capture_service(
                             };
                             if segs.iter().all(|s| s.conversation == a.conversation) {
                                 if let Some(ref mut ledger) = pipe.ledger {
-                                    let _ = ledger
-                                        .transport_writer
-                                        .write_raw_line(&format_udp_tsv_line(&udp));
+                                    ledger.record(|l| l.transport_writer.write_raw_line(&format_udp_tsv_line(&udp)));
                                 }
                             }
                             let mut kcp_err = false;
@@ -1928,9 +1997,15 @@ pub fn run_live_capture_service(
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    drained = draining;
+                    break;
+                }
             }
 
+            if draining {
+                continue;
+            }
             if last_gap_tick.elapsed() >= Duration::from_millis(250) {
                 last_gap_tick = std::time::Instant::now();
                 let now_u64 = now_ms() as u64;
@@ -1951,7 +2026,8 @@ pub fn run_live_capture_service(
             }
 
             // Dynamically apply Buff monitor selection & manual subject updates without restarting capture!
-            if last_ui_tick.elapsed() >= Duration::from_millis(120) {
+            // Do not accumulate full frame copies while a modal window stalls the consumer.
+            if tx.len() < 8 && last_ui_tick.elapsed() >= Duration::from_millis(120) {
                 last_ui_tick = std::time::Instant::now();
                 if let Ok(guard) = selection.try_lock() {
                     if *guard != last_sel_snapshot {
@@ -1981,13 +2057,14 @@ pub fn run_live_capture_service(
                 let _ = tx.send(CollectorUiEvent::MainView(view));
                 let _ = tx.send(CollectorUiEvent::BossHpSnapshot(boss_snap));
                 let _ = tx.send(CollectorUiEvent::BuffSnapshot(buff_snap));
-                if !pipe.identities.is_empty() {
+                if sent_subjects != pipe.identities {
+                    sent_subjects.clone_from(&pipe.identities);
                     let mut subs: Vec<(String, String)> = pipe
                         .identities
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
-                    subs.sort_by(|a, b| a.1.cmp(&b.1));
+                    subs.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
                     let _ = tx.send(CollectorUiEvent::SubjectsUpdated(subs));
                 }
             }
@@ -2018,13 +2095,19 @@ pub fn run_live_capture_service(
                             "已保留历史记录，等待新连接对齐。",
                             false,
                         );
-                        break;
+                        cap_stop.store(true, Ordering::SeqCst);
+                        draining = true;
                     }
                 }
             }
         }
 
-        stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+        let producer_ok = stop_capture_thread(&cap_stop, pkt_rx, cap_thread);
+        let complete = producer_ok && drained;
+        let _ = tx.send(CollectorUiEvent::BossHpSnapshot(pipe.poll_boss_hp(true)));
+        let _ = tx.send(CollectorUiEvent::BuffSnapshot(pipe.poll_buffs(true)));
+        let _ = tx.send(CollectorUiEvent::SubjectsUpdated(Vec::new()));
+        let _ = tx.send(CollectorUiEvent::MainView(pipe.current_main_view(false)));
 
         for (k, v) in &pipe.identities {
             let src = pipe
@@ -2036,11 +2119,16 @@ pub fn run_live_capture_service(
         }
         let _ = id_cache.save(&data_root.join("identity-cache.json"));
         if let Some(ref mut ledger) = pipe.ledger {
-            let _ = ledger.write_completion(&json!({
-                "drainComplete": true,
-                "failed": false,
+            if let Err(error) = ledger.write_completion(&json!({
+                "drainComplete": complete,
+                "failed": !complete,
                 "completedAt": now_iso(),
-            }));
+            })) {
+                send_status("storage-error", "战斗记录未完整写入", &error.to_string(), false);
+                sleep_interruptible(&stop, Duration::from_secs(3));
+            } else if !complete {
+                send_status("interrupted", "记录中断", "已保留可用数据，正在重新同步。", false);
+            }
         }
         if stop.load(Ordering::Relaxed) {
             break;
@@ -2146,4 +2234,66 @@ pub fn replay_saved_tsv_with_rc4(
         }
     }
     Ok(pipe)
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+
+    fn pipeline() -> LivePipelineState {
+        let root = resolve_resources_root();
+        let cfg = Arc::new(AppConfigBundle::load(&root).unwrap());
+        LivePipelineState::new(
+            cfg, &root, "offline".into(), "replay".into(), None, None, None, &[], None,
+        ).unwrap()
+    }
+
+    #[test]
+    fn decoded_monitor_extends_boss_weakness_and_gap_invalidates_both_bars() {
+        let mut pipe = pipeline();
+        let mut first = DecodedRpcOutput::default();
+        first.encounter_events.push(json!({
+            "kind":"boss-battle-state", "spaceHash":"space", "initial":false,
+            "previousActive":false, "stateChanged":true, "active":true,
+            "identityContext": {
+                "spaceHash":"space", "dungeonSid":1, "dungeonGameId":1, "preset":10012,
+                "npcs":[{"actorHash":"npc","entityClass":"Npc","dungeonSerialId":1}]
+            }
+        }));
+        for (attr, value) in [("HP_MAX", 1000), ("HP", 750)] {
+            first.attribute_events.push(json!({
+                "status":"decoded-observation","targetClass":"Npc",
+                "targetActorHash":"npc","attribute":attr,"value":value
+            }));
+        }
+        first.encounter_events.push(json!({
+            "kind":"target-qi-state","targetActorHash":"npc","currentQi":100,"weak":false
+        }));
+        pipe.consume_decoded(first, "2026-01-01T00:00:00Z", 1).unwrap();
+        let mut weak = DecodedRpcOutput::default();
+        weak.encounter_events.push(json!({
+            "kind":"target-qi-state","targetActorHash":"npc","currentQi":0,
+            "weak":true,"initial":false
+        }));
+        pipe.consume_decoded(weak, "2026-01-01T00:00:01Z", 2).unwrap();
+        let mut patch = DecodedRpcOutput::default();
+        patch.monitor_events.push(json!({
+            "kind":"field_patch","targetClass":"Npc","targetActorHash":"npc","bag":"ac_buffs",
+            "buffNo":200173,"buffInstanceHash":"mark","charge_level":5,"changes":{"charge_level":5}
+        }));
+        pipe.consume_decoded(patch, "2026-01-01T00:00:02Z", 3).unwrap();
+        let cfg = &pipe.bundle;
+        let snap = pipe.boss_hp_feed.poll(
+            false, None, None, &cfg.scoped_catalog, &cfg.encounter_display_names,
+            &cfg.schema_profiles, parse_rfc3339_ms("2026-01-01T00:00:03Z").unwrap(),
+        );
+        assert_eq!(snap.hp, Some(750.0));
+        let qi = snap.qi.unwrap();
+        assert!(qi.weak);
+        assert_eq!(qi.extra_ms, Some(1000));
+        assert_eq!(qi.remaining_tenths, Some(90));
+        pipe.handle_transport_gap();
+        let cleared = pipe.poll_boss_hp(false);
+        assert!(!cleared.active && cleared.hp.is_none() && cleared.qi.is_none());
+    }
 }
