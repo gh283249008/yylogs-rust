@@ -1251,6 +1251,14 @@ pub fn run_live_capture_service(
             .as_ref()
             .filter(|h| h.client_build_sha256 == image_sha256)
             .map(|h| h.candidate_key.as_str());
+        let selected_root = match CaptureLocationConfig::primary(&data_root) {
+            Ok(root) => root,
+            Err(error) => {
+                send_status("storage-error", "记录目录设置无效，请重新选择", &error.to_string(), false);
+                sleep_interruptible(&stop, Duration::from_secs(3));
+                continue;
+            }
+        };
         let Some(selected) = selector.next(&candidates, &ctx_key, preferred_key) else {
             sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
@@ -1514,8 +1522,7 @@ pub fn run_live_capture_service(
             game.pid
         );
         let capture_root = strip_extended_win_prefix(
-            &fs::canonicalize(resolve_capture_root(&data_root))
-                .unwrap_or_else(|_| resolve_capture_root(&data_root)),
+            &fs::canonicalize(&selected_root).unwrap_or(selected_root),
         );
         let session_dir = capture_root.join(&session_dir_name);
 

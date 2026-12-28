@@ -90,8 +90,32 @@ const ID_PACKAGE_FIGHTS: i32 = 229;
 const ID_OPEN_REPORT: i32 = 227;
 
 #[derive(Debug, Clone)]
+struct SessionListing {
+    roots: Vec<PathBuf>,
+    sessions: Vec<ScannedSession>,
+}
+
+fn scan_sources(data_root: &Path, manual: Option<PathBuf>, cfg: &AppConfigBundle) -> Result<SessionListing> {
+    let paths = match manual {
+        Some(root) => vec![root],
+        None => yysls_storage::CaptureLocationConfig::configured_roots(data_root)?,
+    };
+    let mut sessions = Vec::new();
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for root in paths {
+        let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if !seen.insert(canonical) { continue; }
+        sessions.extend(scan_sessions(&root, &cfg.schema_profiles));
+        roots.push(root);
+    }
+    sessions.sort_by(|a, b| (&b.date, &b.time, &b.id).cmp(&(&a.date, &a.time, &a.id)));
+    Ok(SessionListing { roots, sessions })
+}
+
+#[derive(Debug, Clone)]
 enum WorkerMsg {
-    SessionsLoaded { request: u64, sessions: Vec<ScannedSession> },
+    SessionsLoaded { request: u64, result: Result<SessionListing, String> },
     FightsLoaded { request: u64, key: String, result: Result<(Vec<BattleSummary>, Option<String>), String> },
     StatusLog(String),
     PackageGenerated { path: PathBuf, source: Option<PathBuf> },
@@ -109,7 +133,8 @@ struct UploaderState {
     resources_root: PathBuf,
     data_root: PathBuf,
     user_data_dir: PathBuf,
-    source_root: PathBuf,
+    source_roots: Vec<PathBuf>,
+    manual_root: Option<PathBuf>,
     output_dir: PathBuf,
     settings: UploaderSettings,
     sessions: Vec<ScannedSession>,
@@ -206,6 +231,12 @@ fn ui_repaint() {
 }
 
 impl UploaderState {
+    fn session_root(&self, session: &ScannedSession) -> Option<(usize, &Path)> {
+        let parent = session.session_dir.parent()?;
+        self.source_roots.iter().enumerate().find(|(_, root)| root.as_path() == parent)
+            .map(|(index, root)| (index + 1, root.as_path()))
+    }
+
     fn focused(&self) -> Option<Input> {
         if let Some(file) = &self.focused_package {
             return Some(Input::Package(file.clone()));
@@ -353,14 +384,14 @@ fn ui_refresh_sessions() {
         a.selected_fight_paths.retain(|key, _| key.starts_with("package:"));
         a.scan_request += 1;
         a.scanning = true;
-        Some((a.scan_request, a.source_root.clone(), Arc::clone(&a.bundle), a.tx.clone(), a.hwnd_status_log))
+        Some((a.scan_request, a.data_root.clone(), a.manual_root.clone(), Arc::clone(&a.bundle), a.tx.clone(), a.hwnd_status_log))
     });
-    let Some((request, root, cfg, tx, log)) = job else { return };
+    let Some((request, data_root, manual, cfg, tx, log)) = job else { return };
     ui_sync_sessions_listbox();
     ui_sync_button_states();
     if let Err(e) = std::thread::Builder::new().name("session-list".into()).spawn(move || {
-        let sessions = scan_sessions(&root, &cfg.schema_profiles);
-        let _ = tx.send(WorkerMsg::SessionsLoaded { request, sessions });
+        let result = scan_sources(&data_root, manual, &cfg).map_err(|e| format!("读取记录目录失败：{e}"));
+        let _ = tx.send(WorkerMsg::SessionsLoaded { request, result });
     }) {
         UP_APP.with(|cell| {
             if let Some(a) = cell.borrow_mut().as_mut() { a.scanning = false; }
@@ -588,10 +619,11 @@ fn generation_inputs(a: &UploaderState) -> Result<Vec<(Input, Option<Choice>)>> 
     anyhow::ensure!(!indices.is_empty(), "请先选择会话或打开已有包的场次。");
     indices.into_iter().map(|i| {
         let session = a.sessions.get(i).ok_or_else(|| anyhow!("会话列表已变化，请刷新"))?;
-        let choice = if a.session_battles.contains_key(&session.id)
-            || a.selected_fight_paths.contains_key(&session.id) || a.current_session_idx == Some(i)
+        let key = package_jobs::session_key(session);
+        let choice = if a.session_battles.contains_key(&key)
+            || a.selected_fight_paths.contains_key(&key) || a.current_session_idx == Some(i)
         {
-            Some(a.selection(&session.id).map_err(|e| anyhow!("{}  {}：{e}",session.date,session.time))?)
+            Some(a.selection(&key).map_err(|e| anyhow!("{}  {}：{e}",session.date,session.time))?)
         } else {
             // An additional whole session selected as part of a range. Load
             // its index on the worker. Never use this path for a cleared tab.
@@ -696,7 +728,7 @@ fn ui_start_upload() {
         a.busy_upload = true;
         a.batch_stop = Arc::new(AtomicBool::new(false));
         let mut roots = yysls_storage::CaptureLocationConfig::load_roots(&a.data_root);
-        roots.push(a.source_root.clone());
+        if let Some(root) = &a.manual_root { roots.push(root.clone()); }
         Some(Ok((a.hwnd_upload_status, Arc::clone(&a.client), Arc::clone(&a.bundle),
             a.settings.clone(), a.user_data_dir.clone(), a.data_root.clone(), roots,
             a.tx.clone(), chosen, Arc::clone(&a.batch_stop))))
@@ -926,9 +958,15 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         COL_BORDER_DIVIDER,
     );
     let src_text = if app.scanning {
-        format!("正在读取记录目录：{}", app.source_root.display())
+        "正在读取本地战斗记录…".to_string()
+    } else if app.source_roots.len() > 1 {
+        let (index, folder) = app.current_session_idx.and_then(|i| app.sessions.get(i))
+            .and_then(|s| app.session_root(s)).unwrap_or((1, &app.source_roots[0]));
+        format!("目录 {index}/{} · 共 {} 个会话  {}", app.source_roots.len(), app.sessions.len(), folder.display())
+    } else if let Some(root) = app.source_roots.first() {
+        format!("记录来源：{}（共 {} 个会话）", root.display(), app.sessions.len())
     } else {
-        format!("记录来源：{}（共 {} 个会话）", app.source_root.display(), app.sessions.len())
+        "未找到可用记录目录".to_string()
     };
     draw_text_line(
         hdc,
@@ -1462,7 +1500,10 @@ fn draw_uploader_item(dis: &DRAWITEMSTRUCT, app: &UploaderState) -> bool {
                 if selected { COL_GOLD } else { COL_TEXT_MUTED },
             );
 
-            let title = format!("{}  {}", s.date, s.time);
+            let mut title = format!("{}  {}", s.date, s.time);
+            if app.source_roots.len() > 1 {
+                if let Some((i, _)) = app.session_root(s) { title.push_str(&format!("  ·  目录 {i}")); }
+            }
             draw_text_line(
                 dis.hDC,
                 if selected { app.gdi.font_body_bold } else { app.gdi.font_body },
@@ -1760,16 +1801,27 @@ unsafe extern "system" fn uploader_wndproc(
             };
             for m in msgs {
                 match m {
-                    WorkerMsg::SessionsLoaded {request, sessions} => {
+                    WorkerMsg::SessionsLoaded {request, result} => {
                         let current = UP_APP.with(|cell| {
                             let mut guard = cell.try_borrow_mut().ok()?;
                             let app = guard.as_mut()?;
                             if !app.scanning || request != app.scan_request { return None; }
-                            app.sessions = sessions;
                             app.scanning = false;
-                            Some(())
+                            let error = match result {
+                                Ok(list) => {
+                                    app.source_roots = list.roots;
+                                    app.sessions = list.sessions;
+                                    None
+                                }
+                                Err(e) => {
+                                    app.source_roots.clear();
+                                    Some(e)
+                                }
+                            };
+                            Some((app.hwnd_status_log, error))
                         });
-                        if current.is_some() {
+                        if let Some((log, error)) = current {
+                            if let Some(e) = error { set_text(log, &e); }
                             ui_sync_sessions_listbox();
                             ui_sync_button_states();
                         }
@@ -2014,7 +2066,7 @@ unsafe extern "system" fn uploader_wndproc(
                         UP_APP.with(|cell| {
                             if let Ok(mut g) = cell.try_borrow_mut() {
                                 if let Some(a) = g.as_mut() {
-                                    a.source_root = dir;
+                                    a.manual_root = Some(dir);
                                 }
                             }
                         });
@@ -2558,7 +2610,8 @@ fn create_uploader_hwnd(
             resources_root,
             data_root,
             user_data_dir,
-            source_root,
+            source_roots: vec![source_root],
+            manual_root: None,
             output_dir,
             settings,
             sessions: Vec::new(),
@@ -2709,10 +2762,14 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
     UP_APP.with(|cell| {
         let mut guard = cell.borrow_mut();
         let app = guard.as_mut().unwrap();
+        // The second session has the same label in a different folder.
+        // The first session's partial selection must remain independent.
+        app.sessions[1].id = app.sessions[0].id.clone();
+        app.sessions[1].session_dir = PathBuf::from("D:/archive").join(&app.sessions[1].id);
         app.scanning = true;
         app.scan_request = 2;
     });
-    tx.send(WorkerMsg::SessionsLoaded {request: 1, sessions: Vec::new()})
+    tx.send(WorkerMsg::SessionsLoaded {request: 1, result: Err("stale".into())})
         .map_err(|_| anyhow!("preview worker channel closed"))?;
     // Delayed update responses must not interrupt or discard a running job.
     UP_APP.with(|cell| {
@@ -2756,7 +2813,7 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
     unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_UPLOADER_POLL), LPARAM(0)); }
     anyhow::ensure!(ui_current_packages() == [derived], "only the derived package should be selected");
     command(ID_REMOVE_PACKAGE);
-    tx.send(WorkerMsg::SessionsLoaded {request: 2, sessions: Vec::new()})
+    tx.send(WorkerMsg::SessionsLoaded {request: 2, result: Ok(SessionListing {roots: Vec::new(), sessions: Vec::new()})})
         .map_err(|_| anyhow!("preview worker channel closed"))?;
     unsafe { SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_UPLOADER_POLL), LPARAM(0)); }
     anyhow::ensure!(UP_APP.with(|cell| cell.borrow().as_ref()
@@ -2799,7 +2856,7 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
     )?;
 
     let sid = "2026-12-28T19-30-00-000Z-8120".to_string();
-    let hs = UP_APP.with(|cell| {
+    let (hs, sid) = UP_APP.with(|cell| {
         let mut g = cell.borrow_mut();
         let st = g.as_mut().unwrap();
         st.sessions = vec![
@@ -2832,6 +2889,7 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
                 requires_schema_repair: false,
             },
         ];
+        let sid = package_jobs::session_key(&st.sessions[0]);
         st.current_session_idx = Some(0);
         st.session_battles.insert(
             sid.clone(),
@@ -2869,7 +2927,7 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
             ["battles/001.json".to_string()].into_iter().collect(),
         );
         st.packages.push(PathBuf::from(r"D:\yylogs123\exports\2026-12-28T19-30-00.parsed.yylogs"));
-        st.hwnd_sessions
+        (st.hwnd_sessions, sid)
     });
     ui_sync_sessions_listbox();
     unsafe {
@@ -2907,4 +2965,43 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
     });
     let _ = fs::remove_dir(&tmp);
     res
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn configured_directories_are_combined_but_manual_choice_and_selection_are_scoped() {
+        let cfg = AppConfigBundle::load(&crate::collector_engine::resolve_resources_root()).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "yylogs-multi-root-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()
+        ));
+        let (a, b) = (root.join("archive"), root.join("current"));
+        let name = "2026-01-01T00-00-00-123Z-1";
+        for dir in [&a, &b] {
+            let battles = dir.join(name).join("capture/battles");
+            fs::create_dir_all(&battles).unwrap();
+            fs::write(battles.join("index.jsonl"), b"{}\n").unwrap();
+        }
+        let location = root.join("capture-location.json");
+        fs::write(&location, serde_json::to_vec(&serde_json::json!({
+            "schemaVersion":1, "roots":[b,a,b]
+        })).unwrap()).unwrap();
+        let all = scan_sources(&root, None, &cfg).unwrap();
+        assert_eq!(all.roots, vec![b.clone(), a.clone()]);
+        assert_eq!(all.sessions.len(), 2);
+        let first = Input::Session(all.sessions[0].clone());
+        let second = Input::Session(all.sessions[1].clone());
+        assert_ne!(first.key(), second.key());
+        assert_eq!(first.output_stem(), name);
+        assert_eq!(second.output_stem(), name);
+        let picked = scan_sources(&root, Some(a.clone()), &cfg).unwrap();
+        assert_eq!(picked.sessions.len(), 1);
+        assert_eq!(picked.sessions[0].session_dir, a.join(name));
+        fs::write(&location, b"invalid").unwrap();
+        assert!(scan_sources(&root, None, &cfg).is_err());
+        assert_eq!(scan_sources(&root, Some(b), &cfg).unwrap().sessions.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

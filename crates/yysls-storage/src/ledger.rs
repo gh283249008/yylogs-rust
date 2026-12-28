@@ -483,32 +483,46 @@ pub struct CaptureLocationConfig {
 }
 
 impl CaptureLocationConfig {
-    pub fn load_roots(data_root: &Path) -> Vec<PathBuf> {
-        let p = data_root.join("capture-location.json");
-        let Ok(v) = read_json_value(&p) else {
-            return vec![data_root.join("sessions")];
+    /// Read both the 0.5.x ordered roots and earlier single-folder layouts.
+    /// A malformed preference is different from a fresh installation.
+    pub fn configured_roots(data_root: &Path) -> Result<Vec<PathBuf>> {
+        let file = data_root.join("capture-location.json");
+        if !file.try_exists()? {
+            return Ok(vec![data_root.join("sessions")]);
+        }
+        let v = read_json_value(&file).context("记录目录设置无法读取，请在增益设置中重新选择")?;
+        anyhow::ensure!(v.get("schemaVersion").is_none_or(|s| s.as_u64() == Some(1)),
+            "无法识别记录目录设置版本");
+        let mut roots = Vec::<PathBuf>::new();
+        let mut add_root = |value: &Value| -> Result<()> {
+            let root = value.as_str().map(PathBuf::from).filter(|p| p.is_absolute())
+                .context("记录目录须为完整路径，请在增益设置中重新选择")?;
+            let root = strip_extended_win_prefix(&root);
+            if !roots.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(root.as_os_str())) {
+                roots.push(root);
+            }
+            Ok(())
         };
-        if let Some(arr) = v.get("roots").and_then(Value::as_array) {
-            let roots: Vec<PathBuf> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .collect();
-            if !roots.is_empty() {
-                return roots;
+        match v.get("roots") {
+            Some(Value::Array(items)) if !items.is_empty() => {
+                for item in items { add_root(item)?; }
+            }
+            Some(other) if !other.is_array() => anyhow::bail!("记录目录列表无效"),
+            _ => {
+                let old = v.get("captureRoot").or_else(|| v.get("directory")).or_else(|| v.get("path"))
+                    .context("记录目录设置无效，请在增益设置中重新选择")?;
+                add_root(old)?;
             }
         }
-        if let Some(root) = v
-            .get("captureRoot")
-            .or_else(|| v.get("directory"))
-            .or_else(|| v.get("path"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            return vec![PathBuf::from(root)];
-        }
-        vec![data_root.join("sessions")]
+        Ok(roots)
+    }
+
+    pub fn load_roots(data_root: &Path) -> Vec<PathBuf> {
+        Self::configured_roots(data_root).unwrap_or_default()
+    }
+
+    pub fn primary(data_root: &Path) -> Result<PathBuf> {
+        Self::configured_roots(data_root)?.into_iter().next().context("未选择记录目录")
     }
 
     pub fn load(data_root: &Path) -> Option<PathBuf> {
@@ -520,11 +534,24 @@ impl CaptureLocationConfig {
     }
 
     pub fn save(data_root: &Path, capture_root: &Path) -> Result<()> {
-        let selected = strip_extended_win_prefix(
-            &fs::canonicalize(capture_root).unwrap_or_else(|_| capture_root.to_path_buf()),
-        );
-        let selected_str = selected.to_string_lossy().into_owned();
-        let prev = Self::load_roots(data_root);
+        anyhow::ensure!(capture_root.is_absolute() && capture_root.is_dir(), "请选择有效的完整目录");
+        let selected = strip_extended_win_prefix(&fs::canonicalize(capture_root)?);
+        let selected_str = selected.to_str().context("记录目录名称无法保存")?.to_owned();
+        let prev = match Self::configured_roots(data_root) {
+            Ok(roots) => roots,
+            Err(_) => {
+                // A user explicitly reselected a folder. Preserve the old file
+                // byte-for-byte even when its schema or JSON is unreadable.
+                let raw = fs::read(data_root.join("capture-location.json"))?;
+                let saved = data_root.join(format!(
+                    "capture-location.json.invalid-{}-{}", std::process::id(), Utc::now().timestamp_micros()
+                ));
+                let mut out = OpenOptions::new().write(true).create_new(true).open(saved)?;
+                out.write_all(&raw)?;
+                out.sync_all()?;
+                vec![data_root.join("sessions")]
+            }
+        };
         let mut roots = vec![selected_str.clone()];
         for r in prev {
             let s = strip_extended_win_prefix(&r).to_string_lossy().into_owned();
@@ -957,6 +984,43 @@ impl SessionLedger {
 #[cfg(test)]
 mod persistence_tests {
     use super::*;
+
+    #[test]
+    fn roots_preserve_priority_legacy_layouts_and_damaged_preferences() {
+        let temp = strip_extended_win_prefix(&fs::canonicalize(std::env::temp_dir()).unwrap());
+        let tmp = temp.join(format!("yylogs-roots-{}-{}",
+            std::process::id(), Utc::now().timestamp_micros()));
+        let old = tmp.join("sessions");
+        let new = tmp.join("archive");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        let file = tmp.join("capture-location.json");
+        assert_eq!(CaptureLocationConfig::primary(&tmp).unwrap(), old);
+        for key in ["captureRoot", "directory", "path"] {
+            let mut cfg = json!({});
+            cfg[key] = json!(new);
+            atomic_write_json(&file, &cfg, false).unwrap();
+            assert_eq!(CaptureLocationConfig::primary(&tmp).unwrap(), new);
+        }
+        atomic_write_json(&file, &json!({"schemaVersion":1,"roots":[old,new,old]}), false).unwrap();
+        CaptureLocationConfig::save(&tmp, &new).unwrap();
+        assert_eq!(CaptureLocationConfig::load_roots(&tmp), [new.clone(), old.clone()]);
+        for bad in [json!({"schemaVersion":2,"roots":[old]}), json!({"roots":[old,"relative"]}),
+            json!({"roots":[]}), json!({"roots":[null]})] {
+            atomic_write_json(&file, &bad, false).unwrap();
+            assert!(CaptureLocationConfig::primary(&tmp).is_err());
+        }
+        fs::write(&file, b"{broken").unwrap();
+        assert!(CaptureLocationConfig::save(&tmp, Path::new("relative")).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"{broken");
+        CaptureLocationConfig::save(&tmp, &new).unwrap();
+        assert_eq!(CaptureLocationConfig::load_roots(&tmp), [new, old]);
+        let backups: Vec<_> = fs::read_dir(&tmp).unwrap().flatten().filter(|entry|
+            entry.file_name().to_string_lossy().starts_with("capture-location.json.invalid-")).collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(backups[0].path()).unwrap(), b"{broken");
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn partial_writes_cannot_be_published_as_clean_or_stop_other_writers() {

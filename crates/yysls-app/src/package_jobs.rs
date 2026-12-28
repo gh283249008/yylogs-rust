@@ -22,7 +22,7 @@ pub enum Input {
 impl Input {
     pub fn key(&self) -> String {
         match self {
-            Self::Session(s) => s.id.clone(),
+            Self::Session(s) => session_key(s),
             Self::Package(file) => package_key(file),
         }
     }
@@ -44,6 +44,12 @@ impl Input {
             Self::Package(path) => action(path),
         }
     }
+}
+
+// Two configured directories can contain the same session folder name.
+// Never share an in-memory fight selection across those directories.
+pub fn session_key(session: &ScannedSession) -> String {
+    format!("session:{:?}", session.session_dir)
 }
 
 pub fn package_key(file: &Path) -> String {

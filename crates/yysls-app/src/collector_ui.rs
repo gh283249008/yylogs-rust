@@ -502,9 +502,13 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction) {
             if let Some(e) = error { msg_warn(hwnd, "读取本地记录", &e.to_string()); }
         }
         TrayAction::OpenFolder => {
-            let dir = resolve_capture_root(&data_root);
-            let _ = fs::create_dir_all(&dir);
-            shell_open_path_or_url(&dir.to_string_lossy());
+            match CaptureLocationConfig::primary(&data_root).and_then(|dir| {
+                fs::create_dir_all(&dir)?;
+                Ok(dir)
+            }) {
+                Ok(dir) => { shell_open_path_or_url(&dir.to_string_lossy()); }
+                Err(e) => msg_warn(hwnd, "无法打开记录目录", &e.to_string()),
+            }
         }
         TrayAction::StatusAndVersion => {
             let detail = with_app(|app| app.status_text());
@@ -940,7 +944,7 @@ unsafe extern "system" fn buff_overlay_wndproc(
             });
             if let Some(input) = open_settings {
                 if let Some(res) = open_buff_settings_dialog(hwnd, input) {
-                    with_app(|app| {
+                    let error = with_app(|app| {
                         let groups = build_buff_groups(
                             &app.bundle.overlay_buffs,
                             &app.bundle.monitor_buff_names,
@@ -948,15 +952,21 @@ unsafe extern "system" fn buff_overlay_wndproc(
                             true,
                         );
                         let compacted = compact_monitor_selection(&res.selection, &groups);
-                        let _ = save_monitor_selection(&app.data_root, &compacted);
+                        if let Err(e) = save_monitor_selection(&app.data_root, &compacted) {
+                            return Some(format!("无法保存增益设置：{e}"));
+                        }
                         app.buff_state.configured_count = compacted.len();
                         *app.selection.lock().unwrap_or_else(|e| e.into_inner()) = compacted;
                         *app.manual_subject.lock().unwrap_or_else(|e| e.into_inner()) = res.subject;
-                        if let Some(dir) = res.new_capture_folder {
-                            let _ = CaptureLocationConfig::save(&app.data_root, &dir);
-                        }
                         app.redraw_buff();
+                        if let Some(dir) = res.new_capture_folder {
+                            if let Err(e) = CaptureLocationConfig::save(&app.data_root, &dir) {
+                                return Some(format!("无法保存记录目录：{e}"));
+                            }
+                        }
+                        None
                     });
+                    if let Some(detail) = error { msg_warn(hwnd, "保存设置", &detail); }
                 }
             }
             return LRESULT(0);
