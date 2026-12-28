@@ -84,8 +84,21 @@ type FnPcapFindalldevs =
 type FnPcapFreealldevs = unsafe extern "C" fn(alldevs: *mut PcapIf);
 type FnPcapSetbuff = unsafe extern "C" fn(p: *mut c_void, dim: c_int) -> c_int;
 
+struct LoadedDll(HMODULE);
+
+impl Drop for LoadedDll {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FreeLibrary(self.0);
+        }
+    }
+}
+
 pub struct NpcapLibrary {
-    module: HMODULE,
+    // Fields drop in declaration order. Release wpcap before our Packet
+    // preload, including when this was only a short environment check.
+    _module: LoadedDll,
+    _packet: Option<LoadedDll>,
     open_live: FnPcapOpenLive,
     close: FnPcapClose,
     datalink: FnPcapDatalink,
@@ -101,14 +114,6 @@ pub struct NpcapLibrary {
 
 unsafe impl Send for NpcapLibrary {}
 unsafe impl Sync for NpcapLibrary {}
-
-impl Drop for NpcapLibrary {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = FreeLibrary(self.module);
-        }
-    }
-}
 
 pub fn npcap_dll_path() -> Option<PathBuf> {
     let sys_root = std::env::var_os("SystemRoot")
@@ -143,30 +148,28 @@ impl NpcapLibrary {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let npcap_dir = sys_root.join("System32").join("Npcap");
         let packet_dll = npcap_dir.join("Packet.dll");
-        if packet_dll.is_file() {
-            let w = to_wide(&packet_dll.to_string_lossy());
-            let _ = unsafe { LoadLibraryW(PCWSTR(w.as_ptr())) };
-        }
         let wpcap_path = npcap_dll_path()
             .ok_or_else(|| anyhow!("未检测到 Npcap 抓包驱动 (System32\\Npcap\\wpcap.dll)"))?;
+        let packet = if packet_dll.is_file() {
+            let w = to_wide(&packet_dll.to_string_lossy());
+            unsafe { LoadLibraryW(PCWSTR(w.as_ptr())) }.ok().map(LoadedDll)
+        } else {
+            None
+        };
         let w = to_wide(&wpcap_path.to_string_lossy());
         let module = unsafe { LoadLibraryW(PCWSTR(w.as_ptr())) }
+            .map(LoadedDll)
             .map_err(|e| anyhow!("无法加载 Npcap wpcap.dll ({}): {e}", wpcap_path.display()))?;
 
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
                 let cname = concat!($name, "\0");
                 let p = unsafe {
-                    GetProcAddress(module, windows::core::PCSTR(cname.as_ptr()))
+                    GetProcAddress(module.0, windows::core::PCSTR(cname.as_ptr()))
                 };
                 match p {
                     Some(f) => unsafe { std::mem::transmute::<_, $ty>(f) },
-                    None => {
-                        unsafe {
-                            let _ = FreeLibrary(module);
-                        }
-                        bail!("wpcap.dll 缺少导出函数 {}", $name);
-                    }
+                    None => bail!("wpcap.dll 缺少导出函数 {}", $name),
                 }
             }};
         }
@@ -182,12 +185,13 @@ impl NpcapLibrary {
         let findalldevs = sym!("pcap_findalldevs", FnPcapFindalldevs);
         let freealldevs = sym!("pcap_freealldevs", FnPcapFreealldevs);
         let setbuff = unsafe {
-            GetProcAddress(module, windows::core::PCSTR(b"pcap_setbuff\0".as_ptr()))
+            GetProcAddress(module.0, windows::core::PCSTR(b"pcap_setbuff\0".as_ptr()))
                 .map(|f| std::mem::transmute::<_, FnPcapSetbuff>(f))
         };
 
         Ok(Arc::new(Self {
-            module,
+            _module: module,
+            _packet: packet,
             open_live,
             close,
             datalink,
@@ -677,45 +681,70 @@ pub fn parse_tcp_tsv_row(line: &str, expected_replay_iface: Option<u32>) -> Resu
     }
 }
 
-/// Extracts official Npcap installer URL from `https://npcap.com/` HTML matching `app/capture-setup.cjs`.
+fn official_release(link: &str) -> Option<((u32, u32, u32), &str)> {
+    let path = link.strip_prefix("https://npcap.com/")
+        .or_else(|| link.strip_prefix('/'))
+        .unwrap_or(link);
+    let version = path.strip_prefix("dist/npcap-")?.strip_suffix(".exe")?;
+    let component = |s: &str| {
+        if s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<u32>().ok() } else { None }
+    };
+    let mut parts = version.split('.');
+    let key = (
+        component(parts.next()?)?,
+        component(parts.next()?)?,
+        component(parts.next().unwrap_or("0"))?,
+    );
+    (parts.next().is_none() && key >= (1, 90, 0)).then_some((key, version))
+}
+
+/// Pick the newest official stable release, independent of the order of
+/// links on the page. Compare numeric components so 1.100 follows 1.99.
 pub fn extract_npcap_installer_url(html: &str) -> Result<String> {
     let lower = html.to_ascii_lowercase();
-    let mut idx = 0usize;
-    while let Some(pos) = lower[idx..].find("href=") {
-        let start = idx + pos + 5;
-        let rest = &html[start..];
-        let quote = rest.chars().next();
-        if let Some(q @ ('"' | '\'')) = quote {
-            if let Some(end) = rest[1..].find(q) {
-                let candidate = &rest[1..1 + end];
-                let cand_lower = candidate.to_ascii_lowercase();
-                let suffix = if let Some(s) = cand_lower.strip_prefix("https://npcap.com/") {
-                    Some(s)
-                } else if let Some(s) = cand_lower.strip_prefix('/') {
-                    Some(s)
-                } else {
-                    Some(cand_lower.as_str())
-                };
-                if let Some(s) = suffix {
-                    if let Some(ver_exe) = s.strip_prefix("dist/npcap-") {
-                        if let Some(ver) = ver_exe.strip_suffix(".exe") {
-                            if !ver.is_empty()
-                                && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
-                            {
-                                let path_part = candidate
-                                    .strip_prefix("https://npcap.com/")
-                                    .or_else(|| candidate.strip_prefix('/'))
-                                    .unwrap_or(candidate);
-                                return Ok(format!("https://npcap.com/{path_part}"));
-                            }
-                        }
-                    }
-                }
+    let (_, version) = lower.match_indices("href")
+        .filter_map(|(pos, _)| {
+            if pos > 0 && !lower.as_bytes()[pos - 1].is_ascii_whitespace() {
+                return None;
             }
-        }
-        idx = start;
+            let attr = lower[pos + 4..].trim_start().strip_prefix('=')?.trim_start();
+            let quote = attr.chars().next().filter(|q| matches!(*q, '"' | '\''))?;
+            let (link, _) = attr[1..].split_once(quote)?;
+            official_release(link)
+        })
+        .max_by_key(|(key, _)| *key)
+        .ok_or_else(|| anyhow!("官网未找到 1.90 或更新的 Npcap 正式版，请检查 {NPCAP_OFFICIAL_PAGE}"))?;
+    Ok(format!("https://npcap.com/dist/npcap-{version}.exe"))
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+
+    #[test]
+    fn newest_official_stable_installer_wins_numerically() {
+        let html = r#"
+            <a href="/dist/npcap-1.80.exe">old</a>
+            <a HREF = 'https://Npcap.com/dist/npcap-1.100.exe'>new</a>
+            <a href="dist/npcap-1.99.exe">archive</a>
+            <a href="/dist/npcap-1.101-beta.exe">preview</a>
+            <a href="https://npcap.com.example/dist/npcap-9.99.exe">other</a>
+        "#;
+        assert_eq!(extract_npcap_installer_url(html).unwrap(), "https://npcap.com/dist/npcap-1.100.exe");
+        let patch = r#"<a href='dist/npcap-1.90.exe'><a href='/dist/npcap-1.90.1.exe'>"#;
+        assert_eq!(extract_npcap_installer_url(patch).unwrap(), "https://npcap.com/dist/npcap-1.90.1.exe");
     }
-    bail!("未找到官方驱动下载，请从 Npcap 官网安装。")
+
+    #[test]
+    fn reject_old_malformed_or_unofficial_installers() {
+        for link in [
+            "dist/npcap-1.89.9.exe", "dist/npcap-1.9.exe", "dist/npcap-1..90.exe",
+            "dist/npcap-1.95.exe?url=other", "dist/npcap-1.90-rc1.exe", "dist/npcap-oem-1.99.exe",
+            "//example.org/dist/npcap-2.0.exe", "http://npcap.com/dist/npcap-2.0.exe",
+        ] {
+            assert!(extract_npcap_installer_url(&format!("<a href='{link}'>")).is_err(), "{link}");
+        }
+    }
 }
 
 /// Verifies Windows Authenticode signature trust on a downloaded installer using WinVerifyTrust.

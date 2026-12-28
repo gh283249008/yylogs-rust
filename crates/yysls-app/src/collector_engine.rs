@@ -154,12 +154,13 @@ pub struct CollectorDisplay {
     tx: Sender<CollectorUiEvent>,
     visible: AtomicU8,
     queued: AtomicBool,
+    pub driver_gate: std::sync::Mutex<()>,
     post: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl CollectorDisplay {
     pub fn new(tx: Sender<CollectorUiEvent>, post: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self { tx, visible: AtomicU8::new(0), queued: AtomicBool::new(false), post: Box::new(post) }
+        Self { tx, visible: AtomicU8::new(0), queued: AtomicBool::new(false), driver_gate: std::sync::Mutex::new(()), post: Box::new(post) }
     }
 
     pub fn set_visible(&self, main: bool, boss: bool, buff: bool) {
@@ -214,81 +215,110 @@ impl OverlaySchedule {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct RuntimeEnvCheck {
     pub npcap_present: bool,
-    pub npcap_path: Option<PathBuf>,
     pub device_count: usize,
     pub needs_elevation: bool,
     pub detail: String,
 }
 
-pub fn check_capture_environment() -> RuntimeEnvCheck {
-    let npcap_path = npcap_dll_path();
-    let Some(_) = npcap_path else {
-        return RuntimeEnvCheck {
-            npcap_present: false,
-            npcap_path: None,
+impl RuntimeEnvCheck {
+    pub fn ready(&self) -> bool {
+        self.npcap_present && self.device_count > 0
+    }
+
+    fn failed(present: bool, error: &str) -> Self {
+        let lower = error.to_ascii_lowercase();
+        let needs_elevation = ["access is denied", "access denied", "permission denied",
+            "拒绝访问", "访问被拒", "0x80070005"].iter().any(|s| lower.contains(*s));
+        Self {
+            npcap_present: present,
             device_count: 0,
+            needs_elevation,
+            detail: error.to_owned(),
+        }
+    }
+
+    fn devices(devices: &[(String, String)]) -> Self {
+        let count = devices.iter().filter(|(name, _)|
+            !name.is_empty() && !name.eq_ignore_ascii_case(r"\Device\NPF_Loopback")
+        ).count();
+        Self {
+            npcap_present: true,
+            device_count: count,
             needs_elevation: false,
-            detail: "未检测到 Npcap 采集驱动（wpcap.dll / Packet.dll）。点击「检查采集环境 / 安装驱动」下载安装一次即可。".to_string(),
-        };
-    };
-    match NpcapLibrary::load() {
-        Ok(lib) => match lib.list_devices() {
-            Ok(devs) if !devs.is_empty() => RuntimeEnvCheck {
-                npcap_present: true,
-                npcap_path,
-                device_count: devs.len(),
-                needs_elevation: false,
-                detail: format!(
-                    "采集环境已就绪（检测到 {} 个可用网卡，无需 Python/Wireshark/Node）。",
-                    devs.len()
-                ),
+            detail: if count > 0 {
+                format!("已加载 Npcap，检测到 {count} 个非回环接口。")
+            } else {
+                "Npcap 已加载，暂未列出可用的非回环网卡。请确认网络连接正常，若刚安装过驱动，请按向导提示重启后复查。".into()
             },
-            Ok(_) => RuntimeEnvCheck {
-                npcap_present: true,
-                npcap_path,
-                device_count: 0,
-                needs_elevation: true,
-                detail: "已检测到 Npcap，但未列出可用网卡；请尝试以管理员权限重新启动。".to_string(),
-            },
-            Err(e) => RuntimeEnvCheck {
-                npcap_present: true,
-                npcap_path,
-                device_count: 0,
-                needs_elevation: true,
-                detail: format!("枚举抓包网卡失败：{e}。请确认已以管理员权限运行。"),
-            },
-        },
-        Err(e) => RuntimeEnvCheck {
-            npcap_present: false,
-            npcap_path,
-            device_count: 0,
-            needs_elevation: false,
-            detail: format!("加载 Npcap 驱动失败：{e}"),
-        },
+        }
+    }
+
+    fn summary(&self) -> &'static str {
+        if self.needs_elevation {
+            "采集驱动访问被拒绝"
+        } else if !self.npcap_present {
+            "需要安装或修复采集驱动"
+        } else {
+            "采集驱动未就绪"
+        }
     }
 }
 
-pub fn download_and_verify_npcap_installer(data_root: &Path) -> Result<PathBuf> {
+// Retain a working handle on startup. A manual check drops it at once.
+fn inspect_capture_environment() -> (RuntimeEnvCheck, Option<Arc<NpcapLibrary>>) {
+    if npcap_dll_path().is_none() {
+        return (RuntimeEnvCheck::failed(false,
+            "未找到完整的 Npcap 驱动组件。可在「检查采集环境 / 安装驱动」中打开官方向导。"), None);
+    }
+    let lib = match NpcapLibrary::load() {
+        Ok(lib) => lib,
+        Err(e) => return (RuntimeEnvCheck::failed(false, &format!("加载 Npcap 驱动失败。{e}")), None),
+    };
+    match lib.list_devices() {
+        Ok(devices) => {
+            let env = RuntimeEnvCheck::devices(&devices);
+            let usable = env.ready();
+            (env, usable.then_some(lib))
+        }
+        Err(e) => (RuntimeEnvCheck::failed(true, &format!("无法列出采集网卡。{e}")), None),
+    }
+}
+
+pub fn check_capture_environment() -> RuntimeEnvCheck {
+    inspect_capture_environment().0
+}
+
+pub fn download_and_verify_npcap_installer(data_root: &Path, stop: &Arc<AtomicBool>) -> Result<PathBuf> {
     let http = WinHttpClient::new("YyslsLogs-Rust/0.6.0", 30_000);
-    let page = http.request("GET", NPCAP_OFFICIAL_PAGE, &[], None, 2 * 1024 * 1024, None)?;
+    let home = NPCAP_OFFICIAL_PAGE.split('#').next().unwrap_or(NPCAP_OFFICIAL_PAGE);
+    let page = http.request("GET", home, &[], None, 2 * 1024 * 1024, Some(stop))?;
     if page.status < 200 || page.status >= 300 {
         bail!("访问 Npcap 官网失败 (HTTP {})", page.status);
     }
     let html = String::from_utf8_lossy(&page.body);
     let url = extract_npcap_installer_url(&html)?;
-    let exe_resp = http.request("GET", &url, &[], None, 16 * 1024 * 1024, None)?;
+    let exe_resp = http.request("GET", &url, &[], None, 16 * 1024 * 1024, Some(stop))?;
     if exe_resp.status < 200 || exe_resp.status >= 300 {
         bail!("下载 Npcap 安装器失败 (HTTP {})", exe_resp.status);
     }
-    let dir = data_root.join("installers");
-    fs::create_dir_all(&dir)?;
-    let filename = url.rsplit('/').next().unwrap_or("npcap-installer.exe");
+    use std::io::Write;
+    let base = data_root.join("installers");
+    fs::create_dir_all(&base)?;
+    let dir = base.join(format!("setup-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+    fs::create_dir(&dir)?;
+    let filename = url.rsplit('/').next().ok_or_else(|| anyhow!("未找到安装文件名"))?;
     let dest = dir.join(filename);
-    fs::write(&dest, &exe_resp.body)?;
-    verify_authenticode_trust(&dest)?;
+    let mut output = File::create_new(&dest)?;
+    output.write_all(&exe_resp.body)?;
+    output.flush()?;
+    drop(output);
+    if let Err(e) = verify_authenticode_trust(&dest) {
+        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_dir(&dir);
+        bail!("安装文件未通过 Windows 签名验证，已取消启动。{e}");
+    }
     Ok(dest)
 }
 
@@ -1225,22 +1255,24 @@ pub fn run_live_capture_service(
             send_status("stopped", "采集服务已停止", "", false);
             return;
         }
-        let env = check_capture_environment();
-        if env.npcap_present && env.device_count > 0 {
-            if let Ok(lib) = NpcapLibrary::load() {
-                break lib;
+        // Never race our own installer for handles to Packet.dll or wpcap.dll.
+        // A long-running wizard must not prevent normal shutdown.
+        let checked = match display.driver_gate.try_lock() {
+            Ok(_guard) => Some(inspect_capture_environment()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                display.driver_gate.clear_poison();
+                None
             }
+        };
+        let Some((env, library)) = checked else {
+            sleep_interruptible(&stop, Duration::from_millis(500));
+            continue;
+        };
+        if let Some(lib) = library {
+            break lib;
         }
-        send_status(
-            "waiting-driver",
-            if !env.npcap_present {
-                "首次使用：需要安装采集驱动"
-            } else {
-                "采集需要管理员权限"
-            },
-            &env.detail,
-            false,
-        );
+        send_status("waiting-driver", env.summary(), &env.detail, false);
         sleep_interruptible(&stop, Duration::from_secs(3));
     };
 
@@ -2572,6 +2604,19 @@ mod pipeline_tests {
             actors: vec![yysls_proto::msgpack_dec::StatisticActor {
                 id_hash:"a".into(), damage, heal: 0.0, absorb_dmg: 0.0,
             }],
+        }
+    }
+
+    #[test]
+    fn no_interfaces_and_driver_load_errors_are_not_automatic_elevation_requests() {
+        let local = (r"\Device\NPF_Loopback".to_string(), String::new());
+        let adapter = (r"\Device\NPF_{test}".to_string(), String::new());
+        let loopback = RuntimeEnvCheck::devices(std::slice::from_ref(&local));
+        assert!(!loopback.ready() && !loopback.needs_elevation);
+        assert_eq!(RuntimeEnvCheck::devices(&[local, adapter]).device_count, 1);
+        assert!(!RuntimeEnvCheck::failed(true, "device unavailable").needs_elevation);
+        for detail in ["Access is denied.", "拒绝访问", "0x80070005"] {
+            assert!(RuntimeEnvCheck::failed(true, detail).needs_elevation);
         }
     }
 

@@ -305,10 +305,10 @@ mod tests {
         let p = parse_tcp_tsv_row(row8, Some(0)).unwrap().unwrap();
         assert_eq!(p.data, vec![0xde, 0xad]);
 
-        let html = r#"<a href="/dist/npcap-1.80.exe">Download Npcap 1.80</a>"#;
+        let html = r#"<a href="/dist/npcap-1.90.exe">Download Npcap 1.90</a>"#;
         assert_eq!(
             extract_npcap_installer_url(html).unwrap(),
-            "https://npcap.com/dist/npcap-1.80.exe"
+            "https://npcap.com/dist/npcap-1.90.exe"
         );
     }
 

@@ -40,7 +40,7 @@ use yysls_domain::buff_monitor::{
 use yysls_domain::encounter_meta::resolve_encounter_display_identity;
 use yysls_overlay::{
     clamp_boss_hp_bounds, compute_buff_bounds, default_boss_hp_bounds, hit_test_boss_hp,
-    hit_test_buff_overlay, hit_test_main_overlay, lparam_point, msg_confirm, msg_error, msg_info,
+    hit_test_buff_overlay, hit_test_main_overlay, lparam_point, msg_confirm, msg_info,
     msg_warn, open_buff_settings_dialog, overlay_ex_style, percent_from_client_x,
     register_global_hotkeys, render_boss_hp_overlay, render_buff_overlay, render_main_overlay,
     set_click_through, shell_open_path_or_url, shell_restart_elevated, show_boss_hp_context_menu,
@@ -57,7 +57,7 @@ use yysls_storage::{
 };
 
 use crate::collector_engine::{
-    check_capture_environment, download_and_verify_npcap_installer, resolve_capture_root,
+    check_capture_environment, resolve_capture_root,
     run_live_capture_service, CollectorDisplay, CollectorUiEvent,
 };
 
@@ -128,6 +128,7 @@ struct CollectorAppState {
     bounds_buff: WindowBounds,
     bounds_boss: WindowBounds,
     history_menu: HistoryMenuCache,
+    driver_job: Option<Receiver<DriverResult>>,
     history_job: Option<crate::replay::HistoryJob>,
     replay: crate::replay::LiveDuringReplay,
     main_state: MainOverlayState,
@@ -577,6 +578,84 @@ fn restart_after_confirmation(stop: &AtomicBool) {
     }
 }
 
+enum DriverResult {
+    Checked(crate::collector_engine::RuntimeEnvCheck, String),
+    Installed(crate::driver_setup::DriverSetupReport),
+}
+
+#[derive(Clone, Copy)]
+enum DriverAction { Check, Install }
+
+fn start_driver_job(hwnd: HWND, action: DriverAction) {
+    let result = with_app(|app| -> Option<Result<()>> {
+        if app.driver_job.is_some() {
+            return Some(Err(anyhow!("正在检查采集环境或等待安装向导结束，请稍候。")));
+        }
+        if matches!(action, DriverAction::Install) && app.capture_active {
+            return Some(Err(anyhow!("当前正在记录战斗，请在结束记录后再安装。")));
+        }
+        let (send, recv) = crossbeam_channel::bounded(1);
+        let display = Arc::clone(&app.display);
+        let data_root = app.data_root.clone();
+        let stop = Arc::clone(&app.stop_flag);
+        let work = std::thread::Builder::new().name("driver-setup".into()).spawn(move || {
+            let result = {
+                let _gate = display.driver_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if stop.load(Ordering::Acquire) { return; }
+                match action {
+                    DriverAction::Check => {
+                        let env = check_capture_environment();
+                        let logs = if !env.ready() && !env.needs_elevation {
+                            crate::driver_setup::diagnose_recent_install()
+                        } else {
+                            String::new()
+                        };
+                        DriverResult::Checked(env, logs)
+                    }
+                    DriverAction::Install => DriverResult::Installed(
+                        crate::driver_setup::install_and_check(&data_root, &stop),
+                    ),
+                }
+            };
+            if send.send(result).is_ok() { display.notify(); }
+        });
+        if let Err(err) = work { return Some(Err(err.into())); }
+        app.driver_job = Some(recv);
+        Some(Ok(()))
+    });
+    if let Some(Err(e)) = result { msg_warn(hwnd, "采集环境", &e.to_string()); }
+}
+
+fn show_driver_result(hwnd: HWND) {
+    let Some(result) = with_app(|app| {
+        let item = app.driver_job.as_ref()?.try_recv();
+        if matches!(item, Err(crossbeam_channel::TryRecvError::Empty)) { return None; }
+        app.driver_job = None;
+        if app.stop_flag.load(Ordering::Acquire) { return None; }
+        Some((item, Arc::clone(&app.stop_flag)))
+    }) else { return };
+    match result.0 {
+        Ok(DriverResult::Checked(env, _)) if env.ready() => msg_info(hwnd, "采集环境检查", &env.detail),
+        Ok(DriverResult::Checked(env, _)) if env.needs_elevation => {
+            if msg_confirm(hwnd, "采集驱动访问被拒绝",
+                &format!("{}\n\n是否以管理员权限重新启动采集器？", env.detail))
+            {
+                restart_after_confirmation(&result.1);
+            }
+        }
+        Ok(DriverResult::Checked(env, logs)) => {
+            if msg_confirm(hwnd, "安装或修复 Npcap",
+                &format!("{}\n\n{logs}\n\n是否从官网获取新版 Npcap、验证数字签名并打开安装向导？", env.detail))
+            {
+                start_driver_job(hwnd, DriverAction::Install);
+            }
+        }
+        Ok(DriverResult::Installed(r)) if r.ready => msg_info(hwnd, "采集环境已就绪", &r.detail),
+        Ok(DriverResult::Installed(r)) => msg_warn(hwnd, "Npcap 安装结果", &r.detail),
+        Err(_) => msg_warn(hwnd, "采集环境", "检查未能完成，请重试。"),
+    }
+}
+
 fn handle_tray_action(hwnd: HWND, action: TrayAction) {
     let Some((data_root, stop_flag)) = with_app(|app| Some((
         app.data_root.clone(), Arc::clone(&app.stop_flag),
@@ -613,37 +692,7 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction) {
         TrayAction::ApplyUpdate => confirm_restart(
             hwnd, "增量更新已完成 Ed25519 签名与完整性校验。是否立即保存并重启生效？",
         ),
-        TrayAction::CheckRuntime => {
-            let env = check_capture_environment();
-            if env.npcap_present && env.device_count > 0 {
-                msg_info(hwnd, "采集环境检查", &env.detail);
-            } else if env.npcap_present && env.needs_elevation {
-                if msg_confirm(
-                    hwnd,
-                    "采集需要管理员权限",
-                    &format!("{}\n\n是否立即以管理员权限重新启动？", env.detail),
-                ) {
-                    restart_after_confirmation(&stop_flag);
-                }
-            } else if msg_confirm(
-                hwnd,
-                "首次使用：安装 Npcap 采集驱动",
-                "程序将从 Npcap 官网下载安装程序并验证数字签名。安装完成后重新启动采集器即可。\n\n是否立即下载官方安装器？",
-            ) {
-                match download_and_verify_npcap_installer(&data_root) {
-                    Ok(installer) => {
-                        shell_open_path_or_url(&installer.to_string_lossy());
-                    }
-                    Err(e) => {
-                        msg_error(
-                            hwnd,
-                            "下载驱动失败",
-                            &format!("{e}\n\n请手动访问 https://npcap.com/#download 安装。"),
-                        );
-                    }
-                }
-            }
-        }
+        TrayAction::CheckRuntime => start_driver_job(hwnd, DriverAction::Check),
         TrayAction::RestartElevated => {
             restart_after_confirmation(&stop_flag);
         }
@@ -723,6 +772,7 @@ unsafe extern "system" fn main_overlay_wndproc(
                 }
                 return LRESULT(0);
             };
+            show_driver_result(hwnd);
             if let Some(Err(e)) = history {
                 msg_warn(hwnd, "读取本地记录", &e.to_string());
             }
@@ -1477,6 +1527,7 @@ pub fn run_collector_app(resources_root: PathBuf, data_root: PathBuf) -> Result<
         bounds_buff,
         bounds_boss,
         history_menu: HistoryMenuCache::default(),
+        driver_job: None,
         history_job: None,
         replay: Default::default(),
         main_state: MainOverlayState {

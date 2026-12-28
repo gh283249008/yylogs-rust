@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod driver_setup;
 mod collector_engine;
 mod collector_ui;
 mod uploader_ui;
