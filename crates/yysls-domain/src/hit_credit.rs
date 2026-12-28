@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use yysls_config::rdps_policy::{ActiveBaselineProfile, RdpsBuffRule, RdpsRuleBundle};
 
 use crate::effects::{
-    collect_typed, compute_typed_removed_fraction, missing_target_bonus, normalize_chain,
+    collect_typed, compute_typed_removed_fraction, missing_target_bonus, normalized_effects,
     TypedDamageItem,
 };
 use crate::kungfu::{resolve_encounter_school, EncounterSchool};
@@ -159,6 +159,16 @@ pub fn simple_hit_credit(
     personal_engine: &PersonalBuffEngine,
     input: &HitCreditInput,
 ) -> Result<HitCreditResult> {
+    hit_credit_in_school(bundle, baseline_profile, personal_engine, input, input.encounter_school.as_ref())
+}
+
+pub(crate) fn hit_credit_in_school(
+    bundle: &RdpsRuleBundle,
+    baseline_profile: &ActiveBaselineProfile,
+    personal_engine: &PersonalBuffEngine,
+    input: &HitCreditInput,
+    encounter_school: Option<&EncounterSchool>,
+) -> Result<HitCreditResult> {
     if !input.amount.is_finite() || input.amount < 0.0 {
         bail!("invalid_simple_hit");
     }
@@ -172,15 +182,15 @@ pub fn simple_hit_credit(
     });
 
     let mut issues: Vec<String> = Vec::new();
-    let effects: Vec<ActiveBuffEffect> = if bundle.is_current_v49 {
-        normalize_chain(
+    let effects = if bundle.is_current_v49 {
+        normalized_effects(
             &input.effects,
             input.target_actor_hash.as_deref(),
             &bundle.policy,
             &mut issues,
         )
     } else {
-        input.effects.clone()
+        std::borrow::Cow::Borrowed(input.effects.as_slice())
     };
 
     let fixed_school: Option<EncounterSchool> = if bundle
@@ -189,9 +199,7 @@ pub fn simple_hit_credit(
         .as_ref()
         .is_some_and(|f| f.enabled)
     {
-        input
-            .encounter_school
-            .as_ref()
+        encounter_school
             .filter(|s| s.basis == "fixed-encounter-school")
             .cloned()
     } else {
@@ -222,7 +230,7 @@ pub fn simple_hit_credit(
     }
     let mut chosen: BTreeMap<String, ChosenSlot> = BTreeMap::new();
 
-    for eff in &effects {
+    for eff in effects.iter() {
         let bno_str = eff.buff_no.to_string();
         let Some(base_rule) = bundle.policy.rules.get(&bno_str) else {
             continue;

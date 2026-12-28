@@ -108,7 +108,11 @@ pub struct PersonalBuffEngine {
 
 impl PersonalBuffEngine {
     pub fn from_raw(data: JsonValue) -> Self {
-        let mut context_ids = HashSet::new();
+        // Some v49 states are read by the shared damage pools, not by
+        // personal rule conditions. The legacy table has no explicit list.
+        let mut context_ids: HashSet<i64> = data.get("contextIds")
+            .and_then(JsonValue::as_array).into_iter().flatten()
+            .filter_map(JsonValue::as_i64).collect();
         let mut absence_ids = HashSet::new();
         let mut own_absence_ids = HashSet::new();
 
@@ -1011,5 +1015,30 @@ impl PersonalBuffEngine {
         }
 
         totals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_and_conditional_contexts_are_combined_and_scoped_to_the_loaded_table() {
+        let engine = PersonalBuffEngine::from_raw(serde_json::json!({
+            "contextIds": [11, 13, 11],
+            "rules": {"1":{"condition":{"any":[
+                {"sourceOwnBuffsAbsent":[14]}, {"targetBuffs":[{"buffNo":17}]}
+            ]}}},
+            "schemaProfiles": {"8":{"ruleOverrides":{
+                "2":{"components":[{"condition":{"sourceBuffsAbsent":[19]}}]}
+            }}}
+        }));
+        for id in [11, 13, 14, 17, 19] {
+            assert!(engine.has_context_rule(id));
+        }
+        assert!(!engine.has_personal_rule(13));
+        assert!(engine.has_own_absence_rule(14));
+        assert!(engine.has_absence_rule(19));
+        assert!(!PersonalBuffEngine::from_raw(serde_json::json!({})).has_context_rule(11));
     }
 }

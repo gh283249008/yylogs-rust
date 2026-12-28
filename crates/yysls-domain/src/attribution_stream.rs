@@ -17,7 +17,7 @@ use crate::gap_reconstruct::{
     at_or_before, gap_windows, reconstruct_gap_jump, SimpleHitRef, StatHistoryTick,
     StatJumpSnapshot,
 };
-use crate::hit_credit::{simple_hit_credit, HitCreditInput, HitCreditResult};
+use crate::hit_credit::{hit_credit_in_school, simple_hit_credit, HitCreditInput, HitCreditResult};
 use crate::kungfu::{resolve_encounter_school, EncounterSchool};
 use crate::personal_buffs::{ActiveBuffEffect, ActorAttributes, PersonalBuffEngine};
 
@@ -1565,12 +1565,10 @@ impl SimpleRdpsStream {
         let mut transfers: BTreeMap<String, TransferRow> = BTreeMap::new();
         for idx in admitted_indices {
             let h = &mut cur.hits[idx];
-            let school = encounter_schools.get(&h.source_actor_hash).cloned();
-            let school_key = school.as_ref().map(|s| s.liupai_id);
+            let school = encounter_schools.get(&h.source_actor_hash);
+            let school_key = school.map(|s| s.liupai_id);
             if h.school_key != school_key {
-                let mut re_in = h.hit_input.clone();
-                re_in.encounter_school = school;
-                if let Ok(res) = simple_hit_credit(bundle, baseline, personal_engine, &re_in) {
+                if let Ok(res) = hit_credit_in_school(bundle, baseline, personal_engine, &h.hit_input, school) {
                     let h = Arc::make_mut(h);
                     h.result = res;
                     h.school_key = school_key;
@@ -2112,6 +2110,55 @@ impl SettlementAuditBuffer {
 #[cfg(test)]
 mod archived_tests {
     use super::*;
+
+    #[test]
+    fn shared_pools_track_attacker_context_without_crediting_it_to_a_provider() {
+        let cfg = yysls_config::AppConfigBundle::load(
+            &crate::tests::resolve_test_resources().expect("missing rule bundle"),
+        ).unwrap();
+        let bundle = &cfg.rdps_v49;
+        let engine = PersonalBuffEngine::from_raw(bundle.personal_buffs_raw.clone());
+        let old = PersonalBuffEngine::from_raw(cfg.rdps_legacy.personal_buffs_raw.clone());
+        let rule = &bundle.policy.rules["404017"];
+        let context = rule.attacker_buff.unwrap();
+        for id in bundle.personal_buffs_raw["contextIds"].as_array().unwrap() {
+            assert!(engine.has_context_rule(id.as_i64().unwrap()));
+        }
+        assert!(engine.has_context_rule(context));
+        assert!(!old.has_context_rule(context));
+        let mut stream = SimpleRdpsStream::new(
+            "replay".into(), "example".into(), Some(Some(cfg.rdps_route.manifest_sha256.clone())), bundle,
+        );
+        stream.npcs.insert("boss".into());
+        let apply = |id: i64, actor: &str, target: &str| json!({
+            "kind":"apply_candidate", "observedAt":"2026-01-01T00:00:01Z",
+            "buffNo":id, "buffInstanceHash":id.to_string(), "targetActorHash":target,
+            "sourceActorHash":actor, "durationSeconds":30, "duration":300,
+            "rawStartTimestamp":10, "level":1, "charge_level":1,
+        });
+        stream.observe_buff(&apply(404017, "support", "boss"), bundle, &engine);
+        let hit = |stream: &mut SimpleRdpsStream, ord: u64| stream.observe_damage(
+            "attacker", "boss", 116.0, None, Some(2020420101), Some(0), None,
+            "2026-01-01T00:00:02Z", Some(ord), "example", None, Some(ord),
+            bundle, &cfg.baseline, &engine,
+        ).unwrap();
+        let ordinary = hit(&mut stream, 1);
+        stream.observe_buff(&apply(context, "attacker", "attacker"), bundle, &engine);
+        let personal = hit(&mut stream, 2);
+        let external = rule.rate.unwrap() + rule.tag_rate.unwrap();
+        let expected = 116.0 * external / (1.0 + external + rule.personal_rate.unwrap());
+        assert_eq!(personal.result.observed_personal_entries_count, 1);
+        assert_eq!(personal.result.credit.len(), 1);
+        assert_eq!(personal.result.credit[0].provider_id, "support");
+        assert!((personal.result.gain - expected).abs() < 1e-8);
+        assert!(ordinary.result.gain > personal.result.gain);
+        assert!((ordinary.result.gain - 116.0 * external / (1.0 + external)).abs() < 1e-8);
+        let mut removal = apply(context, "attacker", "attacker");
+        removal["kind"] = json!("remove_candidate");
+        removal["observedAt"] = json!("2026-01-01T00:00:02Z");
+        stream.observe_buff(&removal, bundle, &engine);
+        assert_eq!(hit(&mut stream, 3).result.gain, ordinary.result.gain);
+    }
 
     #[test]
     fn delayed_counter_requires_the_replayed_pull_itself() {

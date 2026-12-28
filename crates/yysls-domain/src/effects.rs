@@ -3,6 +3,7 @@
 //! - `missing_target_bonus` (迷津 conditional bonus when target lacks specific buff)
 //! - `collect_typed` & `typed_pool` (泉威 / 浮梁一夜 channel-weighted SCALE pool)
 
+use std::borrow::Cow;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use yysls_config::rdps_policy::{DamageCompositionRow, RdpsBuffRule, RdpsSimplePolicy};
@@ -23,19 +24,28 @@ pub fn normalize_chain(
     policy: &RdpsSimplePolicy,
     issues: &mut Vec<String>,
 ) -> Vec<ActiveBuffEffect> {
+    normalized_effects(effects, target, policy, issues).into_owned()
+}
+
+pub(crate) fn normalized_effects<'a>(
+    effects: &'a [ActiveBuffEffect],
+    target: Option<&str>,
+    policy: &RdpsSimplePolicy,
+    issues: &mut Vec<String>,
+) -> Cow<'a, [ActiveBuffEffect]> {
     let Some(ref decisions) = policy.attribution_decisions else {
-        return effects.to_vec();
+        return Cow::Borrowed(effects);
     };
     let regular = decisions.external.huanming.regular;
     let upgraded = decisions.external.huanming.upgraded;
     let Some(tgt) = target else {
-        return effects.to_vec();
+        return Cow::Borrowed(effects);
     };
     let is_relevant = |e: &ActiveBuffEffect| {
         e.target_actor_hash == tgt && (e.buff_no == upgraded || e.buff_no == regular)
     };
     if !effects.iter().any(|e| e.buff_no == upgraded && is_relevant(e)) {
-        return effects.to_vec();
+        return Cow::Borrowed(effects);
     }
 
     let members: Vec<&ActiveBuffEffect> = effects.iter().filter(|e| is_relevant(e)).collect();
@@ -64,15 +74,15 @@ pub fn normalize_chain(
         .unwrap_or(0);
     let Some(total) = total.filter(|&t| t >= 1 && t <= max_stacks) else {
         issues.push(format!("unknown_stacks:{upgraded}"));
-        return others;
+        return Cow::Owned(others);
     };
     if chain.iter().any(|e| e.charge_level != Some(total)) {
         issues.push(format!("unknown_stacks:{upgraded}"));
-        return others;
+        return Cow::Owned(others);
     }
     if owners.is_empty() {
         issues.push("missing_provider:huanming".into());
-        return others;
+        return Cow::Owned(others);
     }
 
     let mut parts = if chain.len() == 1 {
@@ -100,7 +110,7 @@ pub fn normalize_chain(
     merged.source_actor_hash = Some(parts_val[0].0.clone());
     merged.stack_parts = Some(parts_val);
     others.push(merged);
-    others
+    Cow::Owned(others)
 }
 
 pub fn missing_target_bonus(
