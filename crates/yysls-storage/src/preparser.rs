@@ -26,6 +26,10 @@ use crate::yylogs_pkg::{
     SourceReader, UploadFormatLimits, PARSED_META_FILE, PARSED_MODE,
 };
 
+#[path = "history_settlement.rs"]
+mod history_settlement;
+pub use history_settlement::restore_history_settlement;
+
 const REPORT_SCHEMA_VERSION: u32 = 1;
 const PRE_START_MS: f64 = 5000.0;
 const POST_END_MS: f64 = 1500.0;

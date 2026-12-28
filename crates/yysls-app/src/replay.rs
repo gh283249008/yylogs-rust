@@ -326,23 +326,51 @@ fn load_snapshot(bundle: &AppConfigBundle, file: &Path, cancelled: &AtomicBool) 
     let mut reader = HistoryReader::new(dir);
     let document: Value = serde_json::from_reader(fs::File::open(file)?)?;
     let is_battle = file.file_name().is_some_and(|name| name == "battle.json");
-    let row = if is_battle { battle_snapshot(&document)? } else { document };
+    let (mut row, mut battle) = if is_battle {
+        (battle_snapshot(&document)?, Some(document))
+    } else {
+        (document, None)
+    };
+    let old_sequence = row["sequence"].as_u64();
+    let mut witnessed = false;
+    if row["timeCostSeconds"].as_f64().is_some_and(|d| d > 0.0)
+        && row["encounterClock"]["endObservedAt"].is_string()
+    {
+        if battle.is_none() { battle = read_optional(&dir.join("battle.json")); }
+        if let Some(doc) = &battle {
+            let mut source = SourceReader::open(dir, false, UploadFormatLimits::from(&bundle.upload_format))?;
+            // A missing or broken optional stream must not hide the original.
+            witnessed = yysls_storage::preparser::restore_history_settlement(
+                &mut source, doc, &mut row, cancelled,
+            ).unwrap_or(false);
+        }
+    }
+    if cancelled.load(Ordering::Relaxed) { return Ok(None); }
+    let restored = witnessed && old_sequence != row["sequence"].as_u64();
     reader.ingest(&row)?;
     if reader.model.current.is_none() {
         return Ok(None);
     }
 
+    // A single archived snapshot may be well past the live grace period.
+    // Bind only the clock verified against this battle and final roster.
+    if let Some(cur) = reader.model.current.as_mut().filter(|c| witnessed && c.encounter_clock.is_none()) {
+        cur.encounter_clock = EncounterClock::from_record(&row["encounterClock"], &cur.session_id);
+    }
     // The display feed is optional. A bad sidecar must not hide verified counters.
     let _ = reader.restore_schools(bundle, dir, &row, cancelled);
     if cancelled.load(Ordering::Relaxed) { return Ok(None); }
 
     // Prefer the atomic snapshot. Reading a sibling is only a fallback, and all
     // candidates have to match the actual observed counters.
-    for candidate in 0..3 {
+    // A recovered row must never borrow a later estimate from a sibling file.
+    let candidates = if restored { 1 } else { 3 };
+    for candidate in 0..candidates {
         let record = match candidate {
             0 => row.get("attributionEstimate").cloned(),
             1 => read_optional(&dir.join("attribution-estimate.json")),
-            _ => read_optional(&dir.join("battle.json")).and_then(|mut b| b.get_mut("attribution").map(Value::take)),
+            _ => battle.take().or_else(|| read_optional(&dir.join("battle.json")))
+                .and_then(|mut b| b.get_mut("attribution").map(Value::take)),
         };
         let Some(record) = record.filter(|v| v.is_object()) else { continue };
         let Ok(saved) = SavedEstimate::deserialize(&record) else { continue };
