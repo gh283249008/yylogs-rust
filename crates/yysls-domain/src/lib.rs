@@ -31,7 +31,7 @@ mod tests {
         assert!((physical_resistance_multiplier(100.0).unwrap() - 0.2).abs() < 1e-12);
     }
 
-    fn resolve_test_resources() -> Option<std::path::PathBuf> {
+    pub(crate) fn resolve_test_resources() -> Option<std::path::PathBuf> {
         if let Ok(env_dir) = std::env::var("YYSLS_RESOURCES_ROOT") {
             let p = std::path::PathBuf::from(env_dir);
             if p.join("config/rdps-simple-v1.json").is_file() {

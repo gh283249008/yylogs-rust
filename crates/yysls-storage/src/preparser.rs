@@ -1362,7 +1362,7 @@ fn compute_historical_attribution(
                     2 => {
                         let src = row.get("sourceActorHash").and_then(Value::as_str).unwrap_or("");
                         let dst = row.get("targetActorHash").and_then(Value::as_str).unwrap_or("");
-                        let amt = row.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
+                        let amt = row.get("amount").and_then(Value::as_f64).unwrap_or(f64::NAN);
                         let sk = row.get("rawSkillId").and_then(integer_field);
                         let cp = row.get("rawCalcpointId").and_then(integer_field);
                         let flags = damage_flags(&row);
@@ -1370,6 +1370,7 @@ fn compute_historical_attribution(
                         let tp = row.get("transportPath").and_then(Value::as_str).unwrap_or("");
                         let sidx = row.get("syncSubIndex").and_then(Value::as_u64).map(|u| u as usize);
                         let seq = row.get("sequence").and_then(Value::as_u64);
+                        let previous_hits = stream.current.as_ref().map_or(0, |c| c.hits.len());
                         stream.observe_damage(
                             src,
                             dst,
@@ -1386,6 +1387,9 @@ fn compute_historical_attribution(
                             bundle,
                             ctx.baseline,
                             &personal_engine,
+                        );
+                        recorded.observe_damage(
+                            &stream, previous_hits, src, dst, amt, cp, obs, Some(ord), seq, &personal_engine,
                         );
                     }
                     3 => stream.observe_encounter(&row),

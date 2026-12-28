@@ -119,6 +119,7 @@ pub struct CumulativeCounterSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct ActivePull {
+    pub(crate) token: Arc<()>,
     pub start_observed_at: String,
     pub start_ms: f64,
     pub end_ms: Option<f64>,
@@ -168,6 +169,8 @@ pub struct TransferRow {
     pub credited_damage: f64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconstructed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_basis: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +184,8 @@ pub struct GapSecondRow {
     pub missing: f64,
     pub gain: f64,
     pub buff_changed_in_interval: bool,
+    #[serde(skip)]
+    pub source_allocation: Option<JsonValue>,
     pub recorded_damage: bool,
     pub issues: Vec<String>,
 }
@@ -262,6 +267,13 @@ impl AttributionEstimateSnapshot {
         let timing = "statistic-jump-buff-snapshot-estimate";
         let mut gaps = serde_json::to_value(&self.gap_seconds)?;
         for (row, gap) in gaps.as_array_mut().into_iter().flatten().zip(&self.gap_seconds) {
+            if let Some(source) = gap.source_allocation.as_ref().and_then(JsonValue::as_object) {
+                row["previousGain"] = json!(gap.gain);
+                row["gain"] = JsonValue::Null;
+                if let Some(fields) = row.as_object_mut() {
+                    fields.extend(source.clone());
+                }
+            }
             row["timingBasis"] = json!(timing);
             row["intervalStartMs"] = json!(gap.from_ms);
             row["buffSnapshotAtMs"] = json!(gap.to_ms);
@@ -291,6 +303,9 @@ impl AttributionEstimateSnapshot {
             record["coverage"]["settlementMembership"] = proof.clone();
         }
         if let Some(proof) = &self.recorded_damage {
+            if let Some(notes) = record["limitations"].as_array_mut() {
+                notes.push(json!("步乱等延迟伤害按保存的原击、结算与统计缺口估算。缺少独立技能明细的分摊单独标记。"));
+            }
             record["coverage"]["recordedDamage"] = proof.clone();
         }
         Ok(record)
@@ -1071,6 +1086,7 @@ impl SimpleRdpsStream {
                 }
             }
             self.current = Some(ActivePull {
+                token: Arc::new(()),
                 start_observed_at: obs_at,
                 start_ms: t,
                 end_ms: None,
@@ -1577,6 +1593,7 @@ impl SimpleRdpsStream {
                         rule_id: x.rule_id.clone(),
                         name: x.name.clone(),
                         credited_damage: x.credited_damage,
+                        estimate_basis: None,
                         reconstructed: false,
                     });
             }
@@ -1711,6 +1728,7 @@ impl SimpleRdpsStream {
                                     rule_id: x.rule_id.clone(),
                                     name: x.name.clone(),
                                     credited_damage: x.credited_damage,
+                                    estimate_basis: None,
                                     reconstructed: true,
                                 });
                         }
@@ -1732,6 +1750,7 @@ impl SimpleRdpsStream {
                             missing: take,
                             gain,
                             buff_changed_in_interval: r.buff_changed_in_interval,
+                            source_allocation: None,
                             recorded_damage: false,
                             issues: r.issues,
                         });
@@ -2084,6 +2103,7 @@ mod archived_tests {
     #[test]
     fn delayed_counter_requires_the_replayed_pull_itself() {
         let mut pull = ActivePull {
+            token: Arc::new(()),
             start_observed_at: "2026-01-01T00:00:01Z".into(),
             start_ms: parse_rfc3339_ms("2026-01-01T00:00:01Z").unwrap(),
             end_ms: parse_rfc3339_ms("2026-01-01T00:00:05Z"),

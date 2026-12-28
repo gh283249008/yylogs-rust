@@ -605,6 +605,7 @@ impl LivePipelineState {
                     Some(&self.bundle.rdps_v49_display),
                     &self.bundle.overlay_schools,
                 );
+                let previous_hits = self.rdps.current.as_ref().map_or(0, |c| c.hits.len());
                 let admitted = self.rdps.observe_damage(
                     &hit.source_actor_hash,
                     tgt,
@@ -621,6 +622,10 @@ impl LivePipelineState {
                     active_bundle,
                     &self.bundle.baseline,
                     &self.personal_engine,
+                );
+                self.recorded.observe_damage(
+                    &self.rdps, previous_hits, &hit.source_actor_hash, tgt, hit.amount, cp,
+                    observed_at, Some(ord), Some(self.damage_seq), &self.personal_engine,
                 );
                 if let Some(ref mut ledger) = self.ledger {
                     // Preserve the decoded event, including string flags, exact IDs and
