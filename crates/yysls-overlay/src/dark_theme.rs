@@ -10,11 +10,11 @@ use anyhow::{anyhow, Result};
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, FillRect, GetDIBits, LineTo, MoveToEx, RoundRect,
     SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HPEN, PS_SOLID, SRCCOPY,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HPEN, PS_SOLID,
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -23,7 +23,8 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowRect, LoadIconW, SendMessageW, SetWindowPos, ICON_BIG, ICON_SMALL,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_SETICON,
+    PRF_CHILDREN, PRF_CLIENT, PRF_ERASEBKGND, PRF_NONCLIENT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    WM_PRINT, WM_PRINTCLIENT, WM_SETICON,
 };
 
 use crate::d2d::D2dContext;
@@ -618,6 +619,38 @@ pub fn draw_dark_list_row_bg(
     draw_hline(hdc, rc.left + scale_px(8, dpi_scale), rc.right - scale_px(8, dpi_scale), rc.bottom - 1, COL_BORDER_DIVIDER);
 }
 
+// A hidden CBS_DROPDOWNLIST often paints its border and arrow only. Read the
+// real selection and font from the preview control; fail if the selection is
+// absent instead of substituting a default label.
+fn render_combo_selection(child: HWND, dc: HDC) -> bool {
+    use windows::Win32::UI::Controls::{GetComboBoxInfo, COMBOBOXINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW, CB_GETCURSEL, WM_GETFONT};
+    unsafe {
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(child, &mut class) as usize;
+        if !String::from_utf16_lossy(&class[..n]).eq_ignore_ascii_case("combobox") {
+            return true;
+        }
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        let mut label = [0u16; 260];
+        let count = GetWindowTextW(child, &mut label);
+        if count <= 0 || SendMessageW(child, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 < 0
+            || GetComboBoxInfo(child, &mut info).is_err()
+        {
+            return false;
+        }
+        let font = HFONT(SendMessageW(child, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as _);
+        let text = String::from_utf16_lossy(&label[..count as usize]);
+        let mut area = info.rcItem;
+        area.left += 2;
+        draw_text_line(dc, font, COL_TEXT_PRIMARY, area, &text, 0);
+        true
+    }
+}
+
 /// Captures a live Win32 window's full client rendering to a PNG file (for visual CI inspection).
 pub fn capture_hwnd_to_png(hwnd: HWND, out_path: &Path) -> Result<()> {
     unsafe {
@@ -631,20 +664,23 @@ pub fn capture_hwnd_to_png(hwnd: HWND, out_path: &Path) -> Result<()> {
         let bmp = CreateCompatibleBitmap(screen_dc, w, h);
         let old_bmp = SelectObject(mem_dc, bmp);
 
-        // Call user32::PrintWindow(hwnd, mem_dc, PW_CLIENTONLY = 0x1) so pure GDI + WM_PRINTCLIENT
-        // works reliably even on headless Windows CI runners without DWM GPU composition.
-        let u32_dll = to_wide("user32.dll");
-        let mut printed = false;
-        if let Ok(hmod) = LoadLibraryW(PCWSTR(u32_dll.as_ptr())) {
-            if let Some(p) = GetProcAddress(hmod, PCSTR(b"PrintWindow\0".as_ptr())) {
-                let print_win: extern "system" fn(HWND, HDC, u32) -> i32 = std::mem::transmute(p);
-                printed = print_win(hwnd, mem_dc, 0x0000_0001) != 0;
-            }
-        }
-        if !printed {
-            let win_dc = windows::Win32::Graphics::Gdi::GetDC(hwnd);
-            let _ = BitBlt(mem_dc, 0, 0, w, h, win_dc, 0, 0, SRCCOPY);
-            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(hwnd, win_dc);
+        // Draw hidden dialogs directly. WM_PRINT on a whole hidden top-level
+        // window may shift its children by the caption height on Windows.
+        use windows::Win32::Graphics::Gdi::{IntersectClipRect, RestoreDC, SaveDC, SetViewportOrgEx};
+        let target = WPARAM(mem_dc.0 as usize);
+        SendMessageW(hwnd, WM_PRINTCLIENT, target, LPARAM(PRF_CLIENT as isize));
+        let items = crate::dialog_layout::children(hwnd, true);
+        let mut fits = !items.is_empty();
+        for (child, rect) in items.into_iter().rev() {
+            fits &= rect.left >= 0 && rect.top >= 0 && rect.right <= w && rect.bottom <= h;
+            let saved = SaveDC(mem_dc);
+            let _ = IntersectClipRect(mem_dc, rect.left, rect.top, rect.right, rect.bottom);
+            let _ = SetViewportOrgEx(mem_dc, rect.left, rect.top, None);
+            SendMessageW(child, WM_PRINT, target, LPARAM(
+                (PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND | PRF_NONCLIENT) as isize,
+            ));
+            fits &= render_combo_selection(child, mem_dc);
+            let _ = RestoreDC(mem_dc, saved);
         }
 
         // Deselect bitmap before GetDIBits per Win32 contract
@@ -676,8 +712,11 @@ pub fn capture_hwnd_to_png(hwnd: HWND, out_path: &Path) -> Result<()> {
         let _ = DeleteDC(mem_dc);
         let _ = windows::Win32::Graphics::Gdi::ReleaseDC(HWND::default(), screen_dc);
 
-        if got == 0 {
-            return Err(anyhow!("GetDIBits failed capturing HWND"));
+        if !fits {
+            return Err(anyhow!("Missing, empty or clipped controls in {}", out_path.display()));
+        }
+        if got != h || !pixels.chunks_exact(4).any(|p| p[..3] != pixels[..3]) {
+            return Err(anyhow!("Incomplete or blank Win32 preview"));
         }
         // Force alpha = 255 for opaque GDI windows
         for px in pixels.chunks_exact_mut(4) {

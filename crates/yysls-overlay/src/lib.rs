@@ -2,6 +2,7 @@ pub mod boss_hp_overlay;
 pub mod buff_overlay;
 pub mod buff_settings;
 pub mod d2d;
+mod dialog_layout;
 pub mod dark_theme;
 pub mod main_overlay;
 pub mod tray;

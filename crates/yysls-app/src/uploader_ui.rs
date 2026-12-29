@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LBS_EXTENDEDSEL, LBS_HASSTRINGS, LBS_MULTIPLESEL, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
     LB_ADDSTRING,
     LB_GETCURSEL, LB_GETSEL, LB_RESETCONTENT, LB_SETITEMHEIGHT, LB_SETSEL, MSG, PM_REMOVE,
-    SIZE_RESTORED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SIZE_RESTORED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
     WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_NCDESTROY,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_SETTINGCHANGE, WM_SIZE,
@@ -3470,8 +3470,7 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
     ui_sync_button_states();
 
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = UpdateWindow(hwnd);
+        // WM_PRINT renders the client and child controls without showing a preview.
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);

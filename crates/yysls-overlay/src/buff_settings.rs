@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, HMENU, IDC_ARROW, LBS_HASSTRINGS,
     LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCURSEL,
     LB_RESETCONTENT, LB_SETCURSEL,
-    LB_SETITEMHEIGHT, MSG, PM_REMOVE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE,
+    LB_SETITEMHEIGHT, MSG, PM_REMOVE, SW_SHOW, WINDOW_STYLE, WM_CLOSE,
     WM_COMMAND,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM,
     WM_ERASEBKGND, WM_MEASUREITEM, WM_PAINT, WM_PRINTCLIENT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
@@ -29,7 +29,7 @@ use yysls_domain::buff_monitor::MonitorSelectionItem;
 
 use crate::dark_theme::{
     apply_dark_control_theme, apply_dark_window_chrome, capture_hwnd_to_png,
-    center_window_on_owner, draw_dark_button, draw_dark_list_row_bg, draw_hline,
+    draw_dark_button, draw_dark_list_row_bg, draw_hline,
     draw_list_row_right_tag, draw_pill, draw_round_box, draw_text_line, set_edit_placeholder,
     ButtonVariant, DarkGdiResources, COL_BG_CARD, COL_BG_HEADER, COL_BG_INPUT, COL_BG_WINDOW,
     COL_BORDER_CARD, COL_BORDER_DIVIDER, COL_BORDER_INPUT, COL_BOSS_BG, COL_BOSS_BORDER,
@@ -71,6 +71,7 @@ struct DialogState {
     folder_display: String,
     saved: bool,
     chosen_subject: Option<String>,
+    layout: crate::dialog_layout::Layout,
     dpi_scale: f32,
     gdi: DarkGdiResources,
     hwnd_subject: HWND,
@@ -658,7 +659,31 @@ unsafe extern "system" fn settings_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_SETTINGCHANGE};
     match msg {
+        WM_DPICHANGED | WM_EXITSIZEMOVE | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+            let previous = ACTIVE_STATE.with(|cell| {
+                let guard = cell.try_borrow().ok()?;
+                let st = guard.as_ref()?;
+                Some((st.layout.clone(), st.dpi_scale, st.hwnd_suggest, st.hwnd_choices))
+            });
+            if let Some((layout, old, suggest, choices)) = previous {
+                let suggested = (msg == WM_DPICHANGED && lparam.0 != 0)
+                    .then(|| (*(lparam.0 as *const RECT), (wparam.0 & 0xffff) as u32));
+                if let Some((scale, resources)) = layout.resize(hwnd, suggested, old) {
+                    for (list, height) in [(suggest, 28), (choices, 34)] {
+                        SendMessageW(list, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(scale_px(height, scale) as isize));
+                    }
+                    ACTIVE_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.dpi_scale = scale;
+                            st.gdi = resources;
+                        }
+                    });
+                }
+            }
+            return LRESULT(0);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1027,9 +1052,8 @@ fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HW
         )
         .ok()?;
         apply_dark_window_chrome(hwnd, COL_BG_HEADER);
-        center_window_on_owner(hwnd, owner);
-
-        let dpi_scale = window_dpi_scale(hwnd);
+        let size = (570, 608);
+        let dpi_scale = crate::dialog_layout::initial(hwnd, owner, size)?;
         let sx = |v: i32| scale_px(v, dpi_scale);
         let gdi = DarkGdiResources::new(dpi_scale);
         let font_body_ptr = gdi.font_body.0 as usize;
@@ -1231,6 +1255,7 @@ fn create_buff_settings_hwnd(owner: HWND, input: BuffSettingsInput) -> Option<HW
             folder_display,
             saved: false,
             chosen_subject: input.current_subject,
+            layout: crate::dialog_layout::Layout::capture(hwnd, size, dpi_scale),
             dpi_scale,
             gdi,
             hwnd_subject,
@@ -1350,8 +1375,7 @@ pub fn render_buff_settings_preview_png(out_path: &Path) -> Result<()> {
     let hwnd = create_buff_settings_hwnd(HWND::default(), sample)
         .ok_or_else(|| anyhow::anyhow!("Failed to create buff settings preview window"))?;
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = UpdateWindow(hwnd);
+        // WM_PRINT renders the client and child controls without showing a preview.
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
