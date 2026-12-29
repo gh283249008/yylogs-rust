@@ -42,6 +42,8 @@ pub struct SimpleHitRef {
 
 #[derive(Debug, Clone)]
 pub struct GapWindow<'a> {
+    /// Index of this frozen statistics tick. Multiple ticks can share a timestamp.
+    pub(crate) tick_index: usize,
     pub from_ms: Option<f64>,
     pub to_ms: f64,
     pub missing: f64,
@@ -74,7 +76,7 @@ pub fn gap_windows<'a>(
     let mut previous: Option<&StatHistoryTick> = None;
     let mut windows: Vec<GapWindow<'a>> = Vec::new();
 
-    for tick in history {
+    for (tick_index, tick) in history.into_iter().enumerate() {
         while index < hits.len()
             && at_or_before(
                 hits[index].timestamp_ms,
@@ -96,6 +98,7 @@ pub fn gap_windows<'a>(
         let change = next - residual;
         if change > 1e-7 {
             windows.push(GapWindow {
+                tick_index,
                 from_ms: previous.map(|p| p.t),
                 to_ms: tick.t,
                 missing: change,

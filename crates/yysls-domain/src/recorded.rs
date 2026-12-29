@@ -332,6 +332,21 @@ impl RecordedDamageTracker {
         *self = Self::new(self.policy.take());
     }
 
+    /// Live details are written to the ledger before ownership is transferred.
+    /// Both membership and delayed skills require this exact clock. An unbound
+    /// detail can never be used. A clock edge does not erase cross-pull skills.
+    pub fn observe_live_settlement(&mut self, settlement: JsonValue) {
+        if self.policy.as_ref().is_some_and(|p| p.enabled)
+            && settlement["encounterContext"]["startObservedAt"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            self.observe_settlement(settlement);
+        }
+    }
+
+    pub fn clear_live_settlements(&mut self) {
+        self.settlements.clear();
+    }
+
     pub fn observe_settlement(&mut self, settlement: JsonValue) {
         if settlement["kind"] == "server-detailed-settlement" {
             self.settlements.push(settlement);

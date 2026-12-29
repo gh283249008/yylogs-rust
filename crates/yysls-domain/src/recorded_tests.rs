@@ -266,3 +266,31 @@ fn no_aggregate_substitution_after_a_gap_or_a_partial_model() {
     assert!(result["transfers"].as_array().unwrap().is_empty());
     assert!(result["coverage"]["recordedDamage"].get("wholeSources").is_none());
 }
+
+#[test]
+fn live_details_follow_one_clock_without_resetting_step_windows() {
+    let mut t = RecordedDamageTracker::new(Some(policy(1000)));
+    let mut unbound = detail();
+    unbound["encounterContext"] = JsonValue::Null;
+    t.observe_live_settlement(unbound.clone());
+    assert!(t.settlements.is_empty());
+    t.observe_buff(&update(18, 15, "apply_candidate", "provider"));
+    t.observe_buff(&update(19, 16, "apply_candidate", "provider"));
+    t.observe_buff(&update(20, 20, "apply_candidate", "dealer"));
+    assert!(!t.active.is_empty());
+    for i in 0..130 {
+        let mut v = detail();
+        v["transportRecordOrdinal"] = json!(i);
+        t.observe_live_settlement(v);
+    }
+    assert_eq!(t.settlements.len(), 128);
+    assert_eq!(t.settlements[0]["transportRecordOrdinal"], 2);
+    t.clear_live_settlements();
+    assert!(t.settlements.is_empty());
+    assert!(!t.active.is_empty());
+    let mut none = RecordedDamageTracker::new(None);
+    none.observe_live_settlement(detail());
+    assert!(none.settlements.is_empty());
+    none.observe_settlement(unbound);
+    assert_eq!(none.settlements.len(), 1);
+}

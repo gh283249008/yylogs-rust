@@ -813,7 +813,9 @@ impl BuffMonitorFeed {
                 self.reset();
                 self.manual_subject = None;
             }
-            self.session_id = Some(sid.to_string());
+            if self.session_id.as_deref() != Some(sid) {
+                self.session_id = Some(sid.to_string());
+            }
         }
 
         let kind = event.get("kind").and_then(|v| v.as_str()).unwrap_or("");
@@ -864,24 +866,27 @@ impl BuffMonitorFeed {
         let Some(bag_s @ ("oc_buffs" | "ac_buffs")) = bag else {
             return;
         };
-        if let Some(act) = target {
-            self.seen_actors.insert(act.to_string());
+        if let Some(act) = target.filter(|act| !self.seen_actors.contains(*act)) {
+            self.seen_actors.insert(act.to_owned());
         }
 
-        let eff_self = self
-            .selected_actor()
-            .or_else(|| (!self.identity_conflict).then(|| self.self_actor.as_deref()).flatten())
-            .map(|s| s.to_string());
-        self.cooldowns
-            .consume(event, eff_self.as_deref(), &self.definitions);
+        if self.states.is_empty() && self.definitions.is_empty() {
+            return;
+        }
+        let manual = self.manual_subject.as_ref()
+            .filter(|(_, sid)| self.session_id.as_ref() == Some(sid))
+            .map(|(actor, _)| actor.as_str());
+        let subject = manual.or_else(|| self.self_actor.as_deref().filter(|_| !self.identity_conflict));
+        self.cooldowns.consume(event, subject, &self.definitions);
 
-        let inst = event
-            .get("buffInstanceHash")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| event.get("buffNo").and_then(|v| v.as_i64()).map(|n| n.to_string()))
-            .unwrap_or_default();
-        let key = format!("{bag_s}:{}:{inst}", target.unwrap_or("self"));
+        let actor = target.unwrap_or("self");
+        let key = if let Some(inst) = event.get("buffInstanceHash").and_then(|v| v.as_str()) {
+            format!("{bag_s}:{actor}:{inst}")
+        } else if let Some(no) = event.get("buffNo").and_then(|v| v.as_i64()) {
+            format!("{bag_s}:{actor}:{no}")
+        } else {
+            format!("{bag_s}:{actor}:")
+        };
         if kind == "remove_candidate" {
             self.states.remove(&key);
             return;

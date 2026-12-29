@@ -202,3 +202,273 @@ fn hits_and_counter_jumps_share_state_until_the_next_write() {
         assert_eq!(jump.effects[0].source_actor_hash.as_deref(), Some("support"));
     }
 }
+
+// Exercise the same per-hit and cumulative-counter reducers as the live collector.
+// No network capture, clock sleeps, disk recording or desktop is involved.
+fn rolling_workload(seconds: usize) -> (String, std::time::Duration) {
+    use sha2::{Digest, Sha256};
+    let cfg = yysls_config::AppConfigBundle::load(
+        &crate::tests::resolve_test_resources().expect("missing rule bundle"),
+    )
+    .unwrap();
+    let bundle = &cfg.rdps_v49;
+    let engine = PersonalBuffEngine::from_raw(bundle.personal_buffs_raw.clone());
+    let presets = cfg.schema_profiles.valid_presets();
+    let manifest = cfg.rdps_route.manifest_sha256.clone();
+    let mut s = SimpleRdpsStream::new("live".into(), "synthetic".into(), Some(Some(manifest)), bundle);
+    s.observe_encounter(&json!({
+        "kind":"boss-battle-state","active":true,"previousActive":false,"stateChanged":true,
+        "spaceHash":"test","observedAt":"2026-01-01T00:00:00Z"
+    }));
+    s.npcs.insert("boss".into());
+    let mut actors: Vec<_> = (0..10)
+        .map(|id| CumulativeCounterActor {
+            id_hash: format!("member-{id}"),
+            damage: 0.,
+            heal: 0.,
+            absorb_dmg: 0.,
+        })
+        .collect();
+    let context = bundle.policy.rules["404017"].attacker_buff.unwrap();
+    for (target, source, no) in actors
+        .iter()
+        .map(|a| (a.id_hash.as_str(), a.id_hash.as_str(), context))
+        .chain(std::iter::once(("boss", "member-0", 404017)))
+    {
+        s.observe_buff(
+            &json!({
+                "kind":"apply_candidate","observedAt":"2026-01-01T00:00:01Z","buffNo":no,
+                "buffInstanceHash":"active","targetActorHash":target,"sourceActorHash":source,
+                "durationSeconds":600,"duration":6000,"rawStartTimestamp":10,"level":1,"charge_level":1
+            }),
+            bundle,
+            &engine,
+        );
+    }
+    let mut ordinal = 0;
+    let mut digest = Sha256::new();
+    let mut snapshot_time = std::time::Duration::ZERO;
+    for second in 1..=seconds {
+        let t = second + 1;
+        let at = format!("2026-01-01T00:{:02}:{:02}Z", t / 60, t % 60);
+        for skill in 0..8 {
+            for actor in &mut actors {
+                ordinal += 1;
+                let damage = 116.0 + f64::from(skill);
+                let h = s.observe_damage(
+                    &actor.id_hash,
+                    "boss",
+                    damage,
+                    None,
+                    Some(2020420101),
+                    Some(0),
+                    None,
+                    &at,
+                    Some(ordinal),
+                    "synthetic",
+                    None,
+                    Some(ordinal),
+                    bundle,
+                    &cfg.baseline,
+                    &engine,
+                );
+                assert!(h.is_some());
+                actor.damage += damage;
+            }
+        }
+        ordinal += 1;
+        s.observe_statistic(
+            &CumulativeCounterSnapshot {
+                observed_at: at,
+                transport_record_ordinal: Some(ordinal),
+                npc_no: 1,
+                time_cost_seconds: t as f64,
+                actors: actors.clone(),
+            },
+            &cfg.scoped_catalog,
+            &presets,
+        );
+        let start = std::time::Instant::now();
+        let result = s.snapshot(bundle, &cfg.baseline, &engine);
+        snapshot_time += start.elapsed();
+        assert_eq!(result.status, "estimated");
+        assert_eq!(result.hits, second * 80);
+        assert_eq!(result.deferred_hits, 0);
+        assert_eq!(result.actors.len(), 10);
+        assert!(result.total_given > 0. && !result.transfers.is_empty());
+        let record = serde_json::to_value(result).unwrap();
+        digest.update(serde_json::to_vec(&record).unwrap());
+    }
+    (hex::encode(digest.finalize()), snapshot_time)
+}
+
+#[test]
+fn ten_members_receive_cumulative_credit() {
+    rolling_workload(6);
+}
+
+#[test]
+fn five_minute_live_load() {
+    let (digest, elapsed) = rolling_workload(300);
+    println!(
+        "members=10 seconds=300 hits=24000 snapshots=300 elapsedUs={} digest={digest}",
+        elapsed.as_micros()
+    );
+}
+
+#[test]
+fn rolling_credits_match_full_scans_at_counter_and_identity_edges() {
+    let mut cfg = yysls_config::AppConfigBundle::load(
+        &crate::tests::resolve_test_resources().expect("missing rule bundle"),
+    )
+    .unwrap();
+    cfg.rdps_v49.kungfu_channels = serde_json::from_value(json!({
+        "newSchoolId":2, "placeholderKungfuIds":[99],
+        "bySkill":{"10":{"kungfuIds":[1]},"11":{"kungfuIds":[2]}},
+        "byCalcpoint":{},
+        "byKungfu":{
+            "1":{"channel":"A","attributeName":"a","liupaiId":1},
+            "2":{"channel":"B","attributeName":"b","liupaiId":2}
+        },
+        "byLiupai":{
+            "1":{"liupaiId":1,"liupaiName":"first","channel":"A"},
+            "2":{"liupaiId":2,"liupaiName":"second","channel":"B"}
+        }
+    }))
+    .unwrap();
+    let bundle = &cfg.rdps_v49;
+    let presets = cfg.schema_profiles.valid_presets();
+    let engine = PersonalBuffEngine::from_raw(bundle.personal_buffs_raw.clone());
+    let at = |n| format!("2026-01-01T00:00:{n:02}Z");
+    let mut s = SimpleRdpsStream::new("live".into(), "fixture".into(), None, bundle);
+    let edge = |n, active: bool| {
+        json!({
+            "kind":"boss-battle-state","observedAt":at(n),"spaceHash":"area",
+            "active":active,"previousActive":!active,"stateChanged":true
+        })
+    };
+    s.observe_encounter(&edge(1, true));
+    s.npcs.extend(["boss".to_string(), "other".to_string()]);
+    let hit = |s: &mut SimpleRdpsStream, actor: &str, target: &str, skill, record, second| {
+        s.observe_damage(
+            actor,
+            target,
+            100.,
+            skill,
+            None,
+            Some(0),
+            None,
+            &at(second),
+            record,
+            "fixture",
+            None,
+            Some(second as u64),
+            bundle,
+            &cfg.baseline,
+            &engine,
+        )
+        .unwrap();
+    };
+    let check = |s: &mut SimpleRdpsStream, second, ordinal, a, b, with_other| {
+        let mut actors = vec![("a", a), ("b", b)];
+        if with_other {
+            actors.push(("other", 0.));
+        }
+        s.observe_statistic(
+            &CumulativeCounterSnapshot {
+                observed_at: at(second),
+                transport_record_ordinal: ordinal,
+                npc_no: 1,
+                time_cost_seconds: second as f64,
+                actors: actors
+                    .into_iter()
+                    .map(|(id, damage)| CumulativeCounterActor {
+                        id_hash: id.into(),
+                        damage,
+                        heal: 0.,
+                        absorb_dmg: 0.,
+                    })
+                    .collect(),
+            },
+            &cfg.scoped_catalog,
+            &presets,
+        );
+        let cur = s.current.clone();
+        let rolling = s.snapshot(bundle, &cfg.baseline, &engine);
+        let prefix = s.prefix.take();
+        let updated = std::mem::replace(&mut s.current, cur);
+        let full = s.snapshot(bundle, &cfg.baseline, &engine);
+        s.current = updated;
+        s.prefix = prefix;
+        assert_eq!(rolling.status, "estimated");
+        assert_eq!(json!(rolling), json!(full), "counter {second}");
+        rolling
+    };
+    hit(&mut s, "a", "boss", None, Some(1), 2);
+    hit(&mut s, "b", "boss", None, Some(7), 3);
+    hit(&mut s, "a", "boss", None, Some(3), 4);
+    // A hit beyond the ordinal cutoff in the middle must not hide later arrivals.
+    assert_eq!(check(&mut s, 5, Some(5), 200., 0., false).hits, 2);
+    assert_eq!(s.prefix.as_ref().unwrap().through, 1);
+    assert_eq!(check(&mut s, 6, Some(7), 200., 0., false).deferred_hits, 1);
+    assert_eq!(s.prefix.as_ref().unwrap().through, 1);
+    assert_eq!(check(&mut s, 7, Some(8), 200., 100., false).hits, 3);
+    assert_eq!(s.prefix.as_ref().unwrap().through, 3);
+    hit(&mut s, "a", "boss", Some(10), Some(9), 8);
+    assert_eq!(
+        check(&mut s, 9, Some(10), 300., 100., false).encounter_schools["a"].liupai_id,
+        1
+    );
+    hit(&mut s, "a", "boss", Some(11), Some(11), 10);
+    let conflict = check(&mut s, 11, Some(12), 400., 100., false);
+    assert!(!conflict.encounter_schools.contains_key("a"));
+    assert!(conflict
+        .reasons
+        .iter()
+        .any(|r| r.contains("conflicting_encounter_school:a")));
+    hit(&mut s, "a", "other", None, Some(13), 12);
+    assert_eq!(check(&mut s, 13, Some(14), 500., 100., false).hits, 6);
+    // The target joins the roster. All earlier target decisions must be revisited.
+    assert_eq!(check(&mut s, 14, Some(15), 500., 100., true).hits, 5);
+    hit(&mut s, "b", "boss", None, None, 19);
+    check(&mut s, 15, Some(16), 500., 200., true);
+    check(&mut s, 19, None, 500., 200., true);
+    assert!(s.prefix.is_none());
+    check(&mut s, 20, Some(17), 500., 200., true);
+    assert!(s.prefix.is_some());
+    s.observe_encounter(&edge(21, false));
+    check(&mut s, 22, Some(18), 500., 200., true);
+    assert!(s.prefix.is_none());
+    s.observe_encounter(&edge(23, true));
+    hit(&mut s, "a", "boss", None, Some(19), 24);
+    assert_eq!(check(&mut s, 25, Some(20), 100., 0., false).hits, 1);
+    assert!(s.prefix.is_some());
+    s.mark_gap();
+    check(&mut s, 26, Some(21), 100., 0., false);
+    assert!(s.prefix.is_none());
+}
+
+#[test]
+fn revised_missing_damage_and_targets_do_not_reuse_prior_gap_credit() {
+    use crate::gap_reconstruct::ReconstructedGapResult;
+    let mut gaps = live_prefix::SavedGaps::default();
+    let result = ReconstructedGapResult {
+        gain: 3.,
+        credit: vec![],
+        issues: vec!["fixture".into()],
+        buff_changed_in_interval: true,
+        interval_start_ms: Some(0.),
+        buff_snapshot_at_ms: 1000.,
+    };
+    for tick in 0..5 {
+        let issues = gaps.remember(4, (0, tick), Some("boss"), 25., result.clone());
+        assert_eq!(issues, ["fixture"]);
+    }
+    assert!(gaps.take((0, 0), Some("boss"), 25. - 1e-8).is_none());
+    assert!(gaps.take((0, 1), None, 25.).is_none());
+    assert!(gaps.take((0, 2), Some("other"), 25.).is_none());
+    assert_eq!(gaps.take((0, 3), Some("boss"), 25.).unwrap().gain, 3.);
+    assert!(gaps.take((0, 4), Some("boss"), 25.).is_none());
+    gaps.remember(1, (0, 5), None, 25., result);
+    assert!(gaps.take((1, 5), None, 25.).is_none());
+}

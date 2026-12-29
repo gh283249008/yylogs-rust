@@ -350,6 +350,7 @@ pub struct LivePipelineState {
     pub stats_seq: u64,
     pub last_estimate: Option<AttributionEstimateSnapshot>,
     pub last_npc_no: Option<i64>,
+    valid_presets: std::collections::HashSet<u32>,
     pub active_clock: Option<EncounterClock>,
     overlays: OverlaySchedule,
 }
@@ -409,6 +410,7 @@ impl LivePipelineState {
         let boss_hp_feed = BossHpFeed::new(bundle.encounter_display_names.boss_qi.clone());
 
         Ok(Self {
+            valid_presets: bundle.schema_profiles.valid_presets(),
             bundle,
             session_id,
             mode,
@@ -498,6 +500,7 @@ impl LivePipelineState {
             if event.get("initial").and_then(Value::as_bool) == Some(true) {
                 // An initial snapshot is not evidence of when a fight began.
                 if self.active_clock.as_ref().is_some_and(|c| c.space_hash != sh) {
+                    self.recorded.clear_live_settlements();
                     self.active_clock = None;
                     self.last_npc_no = None;
                     self.model.archive();
@@ -525,6 +528,7 @@ impl LivePipelineState {
                     self.model.archive();
                     self.last_npc_no = None;
                 }
+                self.recorded.clear_live_settlements();
                 self.active_clock = Some(EncounterClock {
                     session_id: self.session_id.clone(), space_hash: sh.into(),
                     start_observed_at: observed_at.into(), end_observed_at: None,
@@ -833,10 +837,10 @@ impl LivePipelineState {
                             );
                         }
                     }
-                    self.recorded.observe_settlement(det.clone());
                     if let Some(ref mut ledger) = self.ledger {
                         ledger.record(|l| l.settlement_writer.write_value(&det));
                     }
+                    self.recorded.observe_live_settlement(det);
                     changed = true;
                 }
                 Err(_) => {}
@@ -915,9 +919,10 @@ impl LivePipelineState {
             }
             if !positive && self.active_clock.as_ref().is_some_and(|clk| clk.npc_no.is_some()) {
                 self.overlays.changed |= BOSS;
+                self.recorded.clear_live_settlements();
                 self.active_clock = None;
                 self.last_npc_no = None;
-                self.rdps.current = None;
+                self.rdps.clear_current();
             }
             return Ok(false);
         }
@@ -928,13 +933,14 @@ impl LivePipelineState {
         self.last_npc_no = Some(stat.npc_no);
         self.active_clock = clock;
         if self.active_clock.is_none() {
-            self.rdps.current = None;
+            self.recorded.clear_live_settlements();
+            self.rdps.clear_current();
         }
         let snap = CumulativeCounterSnapshot {
             observed_at: observed_at.to_string(), transport_record_ordinal: Some(ord),
             npc_no: stat.npc_no, time_cost_seconds: stat.time_cost_seconds, actors,
         };
-        self.rdps.observe_statistic(&snap, &self.bundle.scoped_catalog, &self.bundle.schema_profiles.valid_presets());
+        self.rdps.observe_statistic(&snap, &self.bundle.scoped_catalog, &self.valid_presets);
         let active_bundle = self.bundle.bundle_for_game_data(self.game_data_sha.as_deref());
         let estimate = self.rdps.snapshot(active_bundle, &self.bundle.baseline, &self.personal_engine);
         let applied = self.recorded.apply(

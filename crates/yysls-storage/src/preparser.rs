@@ -26,6 +26,10 @@ use crate::yylogs_pkg::{
     SourceReader, UploadFormatLimits, PARSED_META_FILE, PARSED_MODE,
 };
 
+#[cfg(test)]
+#[path = "saved_counter_tests.rs"]
+mod saved_counter_tests;
+
 #[path = "history_settlement.rs"]
 mod history_settlement;
 pub use history_settlement::restore_history_settlement;
@@ -1305,6 +1309,9 @@ fn compute_historical_attribution(
                 if !stream.observe_archived_statistic(&snap, ctx.scoped, &valid_presets, clock) {
                     continue;
                 }
+
+                #[cfg(test)]
+                saved_counter_tests::inspect(&mut stream, bundle, ctx.baseline, &personal_engine);
 
                 if let Some(anchor) = stream.current.as_ref().map(|c| c.start_observed_at.clone()) {
                     if let Some(bid) = target_by_anchor.get(&anchor) {
