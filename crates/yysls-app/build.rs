@@ -1,6 +1,5 @@
-//! Pure-Rust Win32 `.res` icon resource generator (zero external crates, zero Cargo.lock changes).
-//! Embeds `logo.ico` as RT_GROUP_ICON(1) + RT_ICON(1..=N) into the MSVC Windows binary so
-//! `燕云 Logs.exe` and `yylogs上传器.exe` display the crisp application icon in Explorer and taskbar.
+//! Windows resources. Group 1 stays the collector icon for the shell and tray.
+//! Group 2 is the original website artwork for the home page and uploader.
 
 use std::env;
 use std::fs;
@@ -36,7 +35,7 @@ fn push_res_entry(out: &mut Vec<u8>, res_type: u16, res_id: u16, data: &[u8]) {
     }
 }
 
-fn build_icon_res(ico_bytes: &[u8]) -> Option<Vec<u8>> {
+fn append_icon_group(res: &mut Vec<u8>, ico_bytes: &[u8], group_id: u16, first_id: u16) -> Option<()> {
     if ico_bytes.len() < 6 {
         return None;
     }
@@ -46,16 +45,6 @@ fn build_icon_res(ico_bytes: &[u8]) -> Option<Vec<u8>> {
     if reserved != 0 || ico_type != 1 || count == 0 || ico_bytes.len() < 6 + count * 16 {
         return None;
     }
-
-    // Standard 32-byte empty Win32 .res file header
-    let mut res = Vec::with_capacity(ico_bytes.len() + 256);
-    res.extend_from_slice(&0u32.to_le_bytes()); // DataSize = 0
-    res.extend_from_slice(&32u32.to_le_bytes()); // HeaderSize = 32
-    res.extend_from_slice(&0xFFFFu16.to_le_bytes());
-    res.extend_from_slice(&0x0000u16.to_le_bytes());
-    res.extend_from_slice(&0xFFFFu16.to_le_bytes());
-    res.extend_from_slice(&0x0000u16.to_le_bytes());
-    res.extend_from_slice(&[0u8; 16]);
 
     // Build GRPICONDIR (6 bytes header + 14 bytes per icon)
     let mut group = Vec::with_capacity(6 + count * 14);
@@ -69,14 +58,14 @@ fn build_icon_res(ico_bytes: &[u8]) -> Option<Vec<u8>> {
         if img_offset.checked_add(bytes_in_res).is_none_or(|end| end > ico_bytes.len()) {
             return None;
         }
-        let icon_id = (i + 1) as u16;
-        push_res_entry(&mut res, 3 /* RT_ICON */, icon_id, &ico_bytes[img_offset..img_offset + bytes_in_res]);
+        let icon_id = first_id.checked_add(i as u16)?;
+        push_res_entry(res, 3 /* RT_ICON */, icon_id, &ico_bytes[img_offset..img_offset + bytes_in_res]);
         group.extend_from_slice(&entry[0..12]);
         group.extend_from_slice(&icon_id.to_le_bytes());
     }
 
-    push_res_entry(&mut res, 14 /* RT_GROUP_ICON */, 1, &group);
-    Some(res)
+    push_res_entry(res, 14 /* RT_GROUP_ICON */, group_id, &group);
+    Some(())
 }
 
 const APP_MANIFEST_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -106,19 +95,23 @@ const APP_MANIFEST_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standal
 "#;
 
 fn build_combined_res(ico_bytes: Option<&[u8]>) -> Vec<u8> {
-    let mut res = ico_bytes
-        .and_then(build_icon_res)
-        .unwrap_or_else(|| {
-            let mut empty = Vec::with_capacity(APP_MANIFEST_XML.len() + 128);
-            empty.extend_from_slice(&0u32.to_le_bytes());
-            empty.extend_from_slice(&32u32.to_le_bytes());
-            empty.extend_from_slice(&0xFFFFu16.to_le_bytes());
-            empty.extend_from_slice(&0x0000u16.to_le_bytes());
-            empty.extend_from_slice(&0xFFFFu16.to_le_bytes());
-            empty.extend_from_slice(&0x0000u16.to_le_bytes());
-            empty.extend_from_slice(&[0u8; 16]);
-            empty
-        });
+    // Standard 32-byte empty Win32 .res file header
+    let mut res = Vec::with_capacity(APP_MANIFEST_XML.len() + 128);
+    res.extend_from_slice(&0u32.to_le_bytes()); // DataSize = 0
+    res.extend_from_slice(&32u32.to_le_bytes()); // HeaderSize = 32
+    res.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    res.extend_from_slice(&0x0000u16.to_le_bytes());
+    res.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    res.extend_from_slice(&0x0000u16.to_le_bytes());
+    res.extend_from_slice(&[0u8; 16]);
+
+    if let Some(bytes) = ico_bytes {
+        append_icon_group(&mut res, bytes, 1, 1).expect("invalid collector icon");
+    }
+    // Same seven PNG frames as the original uploader, rendered from /logo.svg.
+    let site = include_bytes!("assets/site-logo.ico");
+    append_icon_group(&mut res, site, 2, 101).expect("invalid website icon");
+
     // RT_MANIFEST = 24, CREATEPROCESS_MANIFEST_RESOURCE_ID = 1
     push_res_entry(&mut res, 24, 1, APP_MANIFEST_XML);
     res
@@ -126,9 +119,10 @@ fn build_combined_res(ico_bytes: Option<&[u8]>) -> Vec<u8> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/site-logo.ico");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_os != "windows" || target_env != "msvc" {
+    if target_os != "windows" || !matches!(target_env.as_str(), "msvc" | "gnu") {
         return;
     }
     let ico_bytes = find_icon_path().and_then(|ico_path| {
@@ -138,9 +132,33 @@ fn main() {
     let res_bytes = build_combined_res(ico_bytes.as_deref());
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let res_path: PathBuf = Path::new(&out_dir).join("yysls-app-resources.res");
-    if fs::write(&res_path, res_bytes).is_ok() {
+    fs::write(&res_path, res_bytes).expect("write native Windows resources");
+    if target_env == "msvc" {
         println!("cargo:rustc-link-arg-bins={}", res_path.display());
         // Instruct MSVC linker not to auto-generate a conflicting default manifest
         println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
+    } else {
+        #[cfg(windows)]
+        link_gnu_resources(&res_path);
     }
+}
+
+#[cfg(windows)]
+fn link_gnu_resources(input: &Path) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    // Win64 GNU ld consumes a COFF object. Use the Windows resource converter
+    // for the exact same .res (icon and DPI manifest) that MSVC accepts.
+    let cvt = PathBuf::from(env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("Microsoft.NET/Framework64/v4.0.30319/cvtres.exe");
+    let obj = input.with_extension("obj");
+    let status = Command::new(cvt)
+        .args(["/NOLOGO", "/MACHINE:X64"])
+        .arg(format!("/OUT:{}", obj.display()))
+        .arg(input)
+        .creation_flags(0x08000000)
+        .status()
+        .expect("convert native Windows resources");
+    assert!(status.success(), "Windows resource conversion failed");
+    println!("cargo:rustc-link-arg-bins={}", obj.display());
 }

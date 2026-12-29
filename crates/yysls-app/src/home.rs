@@ -18,8 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_ESCAPE, VK_RETURN
 use windows::Win32::UI::WindowsAndMessaging::*;
 use yysls_config::AppConfigBundle;
 use yysls_overlay::dark_theme::{
-    apply_dark_control_theme, apply_dark_window_chrome, set_edit_placeholder, DarkGdiResources,
-    COL_BG_HEADER, COL_BG_INPUT, COL_TEXT_PRIMARY,
+    apply_dark_control_theme, apply_dark_window_chrome, rgb, set_edit_placeholder, DarkGdiResources,
+    COL_BG_INPUT, COL_TEXT_PRIMARY,
 };
 use yysls_overlay::{
     msg_warn, primary_work_area, scale_px, shell_open_path_or_url, to_wide, window_dpi_scale,
@@ -28,6 +28,7 @@ use yysls_overlay::{
 use yysls_storage::UploadClient;
 
 use crate::home_reports::Reports;
+use crate::site_logo::SiteLogo;
 use crate::{collector_ui, uploader_ui};
 #[path = "home_art.rs"]
 mod art;
@@ -127,6 +128,11 @@ pub struct Info {
     pub upload_open: bool,
 }
 
+struct HomeCanvas {
+    frame: LayeredSurface,
+    logo: windows::Win32::Graphics::Direct2D::ID2D1Bitmap,
+}
+
 struct Home {
     hwnd: HWND,
     children: Vec<HWND>,
@@ -134,7 +140,7 @@ struct Home {
     scale: f32,
     d2d: D2dContext,
     gdi: DarkGdiResources,
-    surface: Option<LayeredSurface>,
+    surface: Option<HomeCanvas>,
     layout: Layout,
     panel: Panel,
     local_page: usize,
@@ -302,19 +308,20 @@ impl Home {
     fn render(&mut self) -> Result<()> {
         let w = scale_px(WIDTH, self.scale) as u32;
         let h = scale_px(HEIGHT, self.scale) as u32;
-        let mut frame = match self.surface.take() {
-            Some(mut old) => {
-                old.ensure_size(&self.d2d, w, h)?;
-                old
+        let mut canvas = match self.surface.take() {
+            Some(old) if old.frame.width == w && old.frame.height == h => old,
+            _ => {
+                let frame = self.d2d.create_surface(w, h)?;
+                let logo = SiteLogo::bitmap(&self.d2d, &frame, self.scale)?;
+                HomeCanvas { frame, logo }
             }
-            None => self.d2d.create_surface(w, h)?,
         };
         unsafe {
-            frame.rt.SetDpi(self.scale * 96., self.scale * 96.);
+            canvas.frame.rt.SetDpi(self.scale * 96., self.scale * 96.);
         }
-        self.layout = scene::draw(&self.d2d, &frame, self)?;
-        frame.copy_pixels()?;
-        self.surface = Some(frame);
+        self.layout = scene::draw(&self.d2d, &canvas, self)?;
+        canvas.frame.copy_pixels()?;
+        self.surface = Some(canvas);
         Ok(())
     }
 }
@@ -562,7 +569,7 @@ fn position(hwnd: HWND, desired: f32, area: RECT, anchor: Option<(i32, i32)>) ->
 
 fn paint(dc: HDC) {
     with_home(|ui| {
-        if let Some(s) = &ui.surface {
+        if let Some(HomeCanvas { frame: s, .. }) = &ui.surface {
             let _ = s.paint_cached(dc, 0, 0, s.width as i32, s.height as i32);
         } else {
             let mut r = RECT::default();
@@ -654,7 +661,7 @@ unsafe extern "system" fn home_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if ui.children.get(i) != Some(&dis.hwndItem) {
                     return;
                 }
-                if let (Some(frame), Some(b)) = (&ui.surface, ui.layout.buttons.get(i)) {
+                if let (Some(HomeCanvas { frame, .. }), Some(b)) = (&ui.surface, ui.layout.buttons.get(i)) {
                     let r = pixel(b.area, ui.scale);
                     let _ =
                         frame.paint_cached(dis.hDC, r.left, r.top, r.right - r.left, r.bottom - r.top);
@@ -738,7 +745,7 @@ fn create(bundle: Arc<AppConfigBundle>, resources: PathBuf, data: PathBuf, previ
     };
     let setup = (|| -> Result<Home> {
         let scale = position(hwnd, window_dpi_scale(hwnd), primary_work_area(), None)?;
-        apply_dark_window_chrome(hwnd, COL_BG_HEADER);
+        apply_dark_window_chrome(hwnd, rgb(0x14, 0x18, 0x1F));
         let mut children = Vec::with_capacity(BUTTONS);
         for i in 0..BUTTONS {
             let control = unsafe {
@@ -851,6 +858,9 @@ pub fn render_previews(resources: &Path, out: &Path) -> Result<()> {
                     );
                     ui.scale = scale;
                     ui.render()?;
+                    let size = unsafe { ui.surface.as_ref().unwrap().logo.GetPixelSize() };
+                    let side = scale_px(crate::site_logo::SIZE, scale) as u32;
+                    ensure!(size.width == side && size.height == side, "网站图标缩放异常 {name}");
                     ensure!(ui.layout.input.is_some() == input, "报告输入框状态错误 {name}");
                     let mut rects = Vec::new();
                     for area in ui.layout.buttons.iter().map(|b| b.area).chain(ui.layout.input) {
@@ -881,7 +891,7 @@ pub fn render_previews(resources: &Path, out: &Path) -> Result<()> {
                         rects.push(r);
                     }
                     if !name.is_empty() {
-                        ui.surface.as_ref().unwrap().save_png(&out.join(name))?;
+                        ui.surface.as_ref().unwrap().frame.save_png(&out.join(name))?;
                     }
                     Ok(())
                 })())

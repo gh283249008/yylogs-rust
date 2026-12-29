@@ -1,8 +1,9 @@
 //! Logical units for the home page, shared by Direct2D previews and native controls.
 use super::art::{glyph, ink, landscape, rect};
-use super::{Action, Home, Panel};
+use super::{Action, Home, HomeCanvas, Panel};
 use anyhow::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR};
 use yysls_overlay::d2d::{align_center, align_left, align_right, weight_normal, weight_semibold};
 use yysls_overlay::{D2dContext, LayeredSurface};
 
@@ -10,15 +11,18 @@ pub(super) const WIDTH: i32 = 976;
 pub(super) const HEIGHT: i32 = 628;
 pub(super) const BUTTONS: usize = 28;
 pub(super) const PAGE: usize = 6;
-const TEXT: u32 = 0xECF2F1;
-const SECONDARY: u32 = 0xA0B4BA;
-const QUIET: u32 = 0x8BA3AE;
-const GOLD: u32 = 0xEBC684;
-const JADE: u32 = 0x86D5C2;
-const BACK: u32 = 0x101B23;
-const SURFACE: u32 = 0x16262F;
-const BORDER: u32 = 0x2A3D46;
-const SELECTED: u32 = 0x20403F;
+// Keep the mark's charcoal and gold at native sRGB values. Copper is
+// reserved for the active indicator and sunset, never small body type.
+const BACK: u32 = 0x14181F;
+const GOLD: u32 = 0xE8C87A;
+const SIDE: u32 = 0x1A1F28;
+const SURFACE: u32 = 0x1E242E;
+const BORDER: u32 = 0x343C48;
+const SELECTED: u32 = 0x3D2E27;
+const TEXT: u32 = 0xF3F1EC;
+const SECONDARY: u32 = 0xB6BBC5;
+const QUIET: u32 = 0x9AA3B2;
+const SUCCESS: u32 = 0x8AD5B2;
 
 #[derive(Clone)]
 pub(super) struct Button {
@@ -44,7 +48,7 @@ enum Kind {
     Primary,
     Secondary,
     Quiet,
-    Green,
+    Accent,
     Danger,
 }
 
@@ -140,10 +144,10 @@ impl Draw<'_> {
     ) -> Result<()> {
         let r = rect(x, y, w, h);
         let (fill, border, text) = match kind {
-            Kind::Primary => (GOLD, GOLD, 0x24271F),
-            Kind::Secondary => (0x223640, 0x3A5159, TEXT),
-            Kind::Green => (SELECTED, 0x396764, JADE),
-            Kind::Quiet => (0, 0, JADE),
+            Kind::Primary => (GOLD, GOLD, BACK),
+            Kind::Secondary => (0x2A303B, 0x505865, TEXT),
+            Kind::Accent => (SELECTED, 0x895D3D, GOLD),
+            Kind::Quiet => (0, 0, GOLD),
             Kind::Danger => (0x322729, 0x5A3B3D, 0xF3A7A2),
         };
         if fill != 0 {
@@ -163,31 +167,16 @@ impl Draw<'_> {
         Ok(())
     }
 
-    fn side(&mut self, home: &Home) -> Result<()> {
-        self.s.fill_rect(rect(0., 0., 184., 628.), ink(0x14232C));
+    fn side(&mut self, home: &Home, logo: &ID2D1Bitmap) -> Result<()> {
+        self.s.fill_rect(rect(0., 0., 184., 628.), ink(SIDE));
         self.s.fill_rect(rect(183., 0., 1., 628.), ink(BORDER));
-        let seal = [
-            (27., 34.),
-            (43., 23.),
-            (59., 34.),
-            (59., 52.),
-            (43., 63.),
-            (27., 52.),
-        ];
-        self.s.fill_polygon(&seal, ink(GOLD))?;
-        self.s.fill_polygon(
-            &[
-                (30., 50.),
-                (46., 29.),
-                (41., 44.),
-                (48., 40.),
-                (56., 51.),
-                (48., 46.),
-                (38., 55.),
-                (40., 44.),
-            ],
-            ink(0x253530),
-        )?;
+        let side = crate::site_logo::SIZE as f32;
+        let bounds = rect(26., 28., side, side);
+        unsafe {
+            self.s
+                .rt
+                .DrawBitmap(logo, Some(&bounds), 1., D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
         self.text(70., 22., 100., 28., "燕云", 21., TEXT, true)?;
         self.text(71., 47., 100., 18., "L O G S", 11., GOLD, true)?;
         let names = [
@@ -200,10 +189,10 @@ impl Draw<'_> {
             let y = 106. + i as f32 * 54.;
             let area = rect(16., y, 151., 44.);
             let active = which == home.panel;
-            let col = if active { JADE } else { SECONDARY };
+            let col = if active { GOLD } else { SECONDARY };
             if active {
                 self.s.fill_rounded(area, 8., ink(SELECTED));
-                self.s.fill_rounded(rect(16., y + 12., 3., 20.), 1.5, ink(JADE));
+                self.s.fill_rounded(rect(16., y + 12., 3., 20.), 1.5, ink(0xF19D65));
             }
             glyph(self.s, i, 43., y + 22., ink(col));
             self.text(67., y, 96., 44., name, 15., col, active)?;
@@ -223,8 +212,8 @@ impl Draw<'_> {
             } else {
                 "登录账号"
             });
-        self.s.fill_ellipse(40., 545., 18., 18., ink(0x263C44));
-        glyph(self.s, 5, 40., 545., ink(JADE));
+        self.s.fill_ellipse(40., 545., 18., 18., ink(SELECTED));
+        glyph(self.s, 5, 40., 545., ink(GOLD));
         self.text(68., 521., 100., 26., label, 14., TEXT, true)?;
         self.text(68., 546., 100., 22., "上传工作台", 12., QUIET, false)?;
         self.add(rect(17., 516., 151., 59.), "打开上传工作台", Action::Upload);
@@ -251,7 +240,7 @@ impl Draw<'_> {
         self.text(216., 22., 310., 42., title, 24., TEXT, true)?;
         let area = rect(798., 24., 146., 38.);
         self.s.fill_rounded(area, 7., ink(GOLD));
-        glyph(self.s, 4, 821., 43., ink(0x202820));
+        glyph(self.s, 4, 821., 43., ink(BACK));
         let label = if home.info.upload_open {
             "返回上传工作台"
         } else {
@@ -261,13 +250,13 @@ impl Draw<'_> {
             rect(834., 24., 106., 38.),
             label,
             14.,
-            0x202820,
+            BACK,
             true,
             Align::Center,
         )?;
         self.add(area, label, Action::Upload);
         if home.info.replay {
-            self.button(649., 25., 134., 36., "返回实时统计", Kind::Green, Action::Live)?;
+            self.button(649., 25., 134., 36., "返回实时统计", Kind::Accent, Action::Live)?;
         }
         Ok(())
     }
@@ -321,7 +310,7 @@ impl Draw<'_> {
                 rect(843., y, 78., height),
                 "回看  ›",
                 14.,
-                JADE,
+                GOLD,
                 true,
                 Align::Right,
             )?;
@@ -340,7 +329,7 @@ impl Draw<'_> {
     fn overview(&mut self, home: &Home) -> Result<()> {
         landscape(self.s)?;
         let info = &home.info;
-        let dot = if info.active { JADE } else { GOLD };
+        let dot = if info.active { SUCCESS } else { GOLD };
         self.s.fill_ellipse(248., 119., 4., 4., ink(dot));
         let status = if info.active { "采集中" } else { "采集服务" };
         self.text(261., 107., 210., 24., status, 13., dot, true)?;
@@ -350,9 +339,9 @@ impl Draw<'_> {
             &info.message
         };
         self.text(243., 136., 384., 42., service, 26., TEXT, true)?;
-        self.text(244., 180., 374., 26., &info.detail, 13., 0xBED1D0, false)?;
+        self.text(244., 180., 374., 26., &info.detail, 13., 0xDED5CE, false)?;
         if info.replay {
-            self.button(244., 226., 120., 36., "返回实时统计", Kind::Green, Action::Live)?;
+            self.button(244., 226., 120., 36., "返回实时统计", Kind::Accent, Action::Live)?;
         } else {
             self.button(
                 244.,
@@ -364,7 +353,7 @@ impl Draw<'_> {
                 } else {
                     "显示统计窗"
                 },
-                Kind::Green,
+                Kind::Accent,
                 Action::Visible(0),
             )?;
         }
@@ -426,7 +415,7 @@ impl Draw<'_> {
             self.button(746., 555., 92., 34., "上一页", Kind::Secondary, Action::Prev)?;
         }
         if page + 1 < total {
-            self.button(852., 555., 92., 34., "下一页", Kind::Green, Action::Next)?;
+            self.button(852., 555., 92., 34., "下一页", Kind::Accent, Action::Next)?;
         }
         Ok(())
     }
@@ -461,7 +450,7 @@ impl Draw<'_> {
             } else {
                 "刷新"
             },
-            Kind::Green,
+            Kind::Accent,
             Action::Rescan,
         )?;
         self.local_rows(home, false)
@@ -474,7 +463,7 @@ impl Draw<'_> {
             self.s
                 .fill_rounded(rect(216., 86., 728., 429.), 12., ink(SURFACE));
             self.s.fill_ellipse(580., 213., 33., 33., ink(SELECTED));
-            glyph(self.s, 2, 580., 213., ink(JADE));
+            glyph(self.s, 2, 580., 213., ink(GOLD));
             self.label(
                 rect(256., 265., 648., 34.),
                 "查看已上传的战斗",
@@ -537,7 +526,7 @@ impl Draw<'_> {
                 157.,
                 36.,
                 "打开完整网页  ↗",
-                Kind::Green,
+                Kind::Accent,
                 Action::Website(None),
             )?;
         } else {
@@ -545,7 +534,7 @@ impl Draw<'_> {
             let width = if personal || reports.busy() { 487. } else { 600. };
             let box_area = rect(216., 86., width, 38.);
             self.s.fill_rounded(box_area, 7., ink(0x1C2533));
-            self.s.stroke_rounded(box_area, 7., ink(0x3C545D), 1.);
+            self.s.stroke_rounded(box_area, 7., ink(0x565E6B), 1.);
             self.layout.input = Some(rect(228., 95., width - 24., 21.));
             if home.preview {
                 self.text(
@@ -565,7 +554,7 @@ impl Draw<'_> {
                 106.,
                 38.,
                 "读取报告",
-                Kind::Green,
+                Kind::Accent,
                 Action::Lookup,
             )?;
             if reports.busy() {
@@ -603,7 +592,7 @@ impl Draw<'_> {
                 160.,
                 36.,
                 "打开网页报告库  ↗",
-                Kind::Green,
+                Kind::Accent,
                 Action::Library,
             );
         }
@@ -628,7 +617,7 @@ impl Draw<'_> {
                 self.text(237., y, 59., height, &format!("#{}", fight.id), 13., QUIET, false)?;
                 self.text(298., y, 215., height, &fight.name, 15., TEXT, true)?;
                 let (outcome, col) = match fight.outcome.as_deref() {
-                    Some("kill") => ("击杀", JADE),
+                    Some("kill") => ("击杀", SUCCESS),
                     Some("wipe") => ("团灭", 0xECA5A0),
                     _ => ("未知", QUIET),
                 };
@@ -648,7 +637,7 @@ impl Draw<'_> {
                     rect(832., y, 87., height),
                     "网页  ↗",
                     13.,
-                    JADE,
+                    GOLD,
                     true,
                     Align::Right,
                 )?;
@@ -688,7 +677,7 @@ impl Draw<'_> {
                     rect(836., y, 85., height),
                     "详情  ›",
                     13.,
-                    JADE,
+                    GOLD,
                     true,
                     Align::Right,
                 )?;
@@ -752,7 +741,7 @@ impl Draw<'_> {
                 34.,
                 if info.locked[i] { "已锁定" } else { "可拖动" },
                 if info.locked[i] {
-                    Kind::Green
+                    Kind::Accent
                 } else {
                     Kind::Secondary
                 },
@@ -765,7 +754,7 @@ impl Draw<'_> {
                 34.,
                 if info.visible[i] { "已显示" } else { "已隐藏" },
                 if info.visible[i] {
-                    Kind::Green
+                    Kind::Accent
                 } else {
                     Kind::Secondary
                 },
@@ -809,7 +798,7 @@ impl Draw<'_> {
             } else {
                 "检查环境"
             },
-            Kind::Green,
+            Kind::Accent,
             Action::Runtime,
         )?;
         self.s
@@ -826,7 +815,7 @@ impl Draw<'_> {
                 "已关闭"
             },
             if home.prefs.open_on_start {
-                Kind::Green
+                Kind::Accent
             } else {
                 Kind::Secondary
             },
@@ -858,7 +847,8 @@ impl Draw<'_> {
     }
 }
 
-pub(super) fn draw(ctx: &D2dContext, s: &LayeredSurface, home: &Home) -> Result<Layout> {
+pub(super) fn draw(ctx: &D2dContext, canvas: &HomeCanvas, home: &Home) -> Result<Layout> {
+    let s = &canvas.frame;
     let mut d = Draw {
         ctx,
         s,
@@ -867,7 +857,7 @@ pub(super) fn draw(ctx: &D2dContext, s: &LayeredSurface, home: &Home) -> Result<
     s.begin();
     let result = (|| -> Result<()> {
         s.fill_rect(rect(0., 0., WIDTH as f32 + 1., HEIGHT as f32 + 1.), ink(BACK));
-        d.side(home)?;
+        d.side(home, &canvas.logo)?;
         d.header(home)?;
         match home.panel {
             Panel::Overview => d.overview(home),
@@ -880,4 +870,31 @@ pub(super) fn draw(ctx: &D2dContext, s: &LayeredSurface, home: &Home) -> Result<
     result?;
     anyhow::ensure!(d.layout.buttons.len() <= BUTTONS, "首页控件数量超出布局");
     Ok(d.layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(rgb: u32) -> f64 {
+        let linear = |shift: u32| {
+            let s = ((rgb >> shift) & 0xff) as f64 / 255.;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    }
+
+    #[test]
+    fn small_labels_retain_contrast_on_home_surfaces() {
+        for tone in [TEXT, SECONDARY, QUIET, GOLD, SUCCESS] {
+            for background in [BACK, SIDE, SURFACE, SELECTED] {
+                let ratio = (luminance(tone) + 0.05) / (luminance(background) + 0.05);
+                assert!(ratio >= 4.5, "#{tone:06x} on #{background:06x}: {ratio:.2}");
+            }
+        }
+    }
 }

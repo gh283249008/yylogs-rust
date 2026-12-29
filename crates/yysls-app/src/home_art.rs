@@ -21,14 +21,20 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
     let sky = s.linear_gradient_h(
         216.,
         944.,
-        &[(0., ink(0x193139)), (0.49, ink(0x244549)), (1., ink(0x627D78))],
+        &[
+            (0., ink(0x252733)),
+            (0.44, ink(0x594043)),
+            (0.68, ink(0xB0482F)),
+            (0.84, ink(0xDE8654)),
+            (1., ink(0xBC5939)),
+        ],
     )?;
     unsafe {
         s.rt.FillRectangle(&rect(216., 86., 728., 202.), &sky);
     }
-    let sun = ink(0xF3D899);
-    for (radius, a) in [(71., 0.035), (55., 0.055), (41., 0.09)] {
-        s.fill_ellipse(812., 151., radius, radius, rgba(255, 212, 134, a));
+    let sun = ink(0xFFE2A2);
+    for (radius, a) in [(65., 0.035), (53., 0.055), (41., 0.09)] {
+        s.fill_ellipse(812., 151., radius, radius, rgba(255, 221, 146, a));
     }
     s.fill_ellipse(812., 151., 32., 32., sun);
     // A succession of ridges at different distances. Perturbing points
@@ -77,7 +83,7 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
             (927., 153.),
             (944., 169.),
         ],
-        0x79928A,
+        0xE79967,
         119,
         4.,
     )?;
@@ -102,7 +108,7 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
             (912., 149.),
             (944., 121.),
         ],
-        0x506F6D,
+        0xA55541,
         23,
         6.,
     )?;
@@ -124,7 +130,7 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
             (935., 169.),
             (944., 155.),
         ],
-        0x385C60,
+        0x713E3C,
         47,
         5.,
     )?;
@@ -133,9 +139,9 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
         172.,
         277.,
         &[
-            (0., rgba(179, 198, 170, 0.)),
-            (0.64, rgba(164, 191, 170, 0.48)),
-            (1., rgba(41, 79, 84, 0.25)),
+            (0., rgba(255, 197, 115, 0.)),
+            (0.64, rgba(255, 179, 110, 0.58)),
+            (1., rgba(112, 65, 64, 0.30)),
         ],
     )?;
     unsafe {
@@ -158,7 +164,7 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
         (823., 143., 42.),
         (833., 139., 19.),
     ] {
-        s.draw_line(x, y, x + w, y, rgba(247, 220, 165, 0.38), 0.85);
+        s.draw_line(x, y, x + w, y, rgba(255, 218, 147, 0.58), 0.85);
     }
     ridge(
         &[
@@ -178,7 +184,7 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
             (827., 265.),
             (944., 272.),
         ],
-        0x23484E,
+        0x44313A,
         51,
         4.,
     )?;
@@ -195,11 +201,11 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
             (921., 201.),
             (944., 185.),
         ],
-        0x16353D,
+        0x282433,
         17,
         6.,
     )?;
-    let dark = ink(0x142F35);
+    let dark = ink(0x211F2B);
     // Small watch pavilion above the right-hand cliff.
     s.draw_line(883., 173., 883., 199., dark, 1.6);
     for (y, w) in [(186., 13.), (196., 17.), (208., 20.)] {
@@ -256,10 +262,10 @@ pub fn landscape(s: &LayeredSurface) -> Result<()> {
         216.,
         710.,
         &[
-            (0., ink(0x192F38)),
-            (0.35, ink(0x19323A)),
-            (0.68, rgba(26, 54, 61, 0.91)),
-            (1., rgba(26, 54, 61, 0.)),
+            (0., ink(0x222833)),
+            (0.35, ink(0x282934)),
+            (0.68, rgba(46, 40, 49, 0.91)),
+            (1., rgba(46, 40, 49, 0.)),
         ],
     )?;
     unsafe {

@@ -61,6 +61,7 @@ use yysls_storage::{
 };
 
 use crate::package_jobs::{self, Choice, Input, package_key};
+use crate::site_logo::SiteLogo;
 use crate::collector_engine::resolve_capture_root;
 
 const WM_WORKER_READY: u32 = WM_APP + 102;
@@ -240,6 +241,7 @@ impl PackageChecks {
 }
 
 struct UploaderState {
+    site_logo: SiteLogo,
     host: Host,
     _instance: Option<UploaderMutex>,
     bundle: Arc<AppConfigBundle>,
@@ -1083,26 +1085,15 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
     }
     draw_hline(hdc, 0, cli.right, sx(56), COL_BORDER_DIVIDER);
 
-    draw_round_box(
-        hdc,
-        RECT {
-            left: sx(18),
-            top: sx(14),
-            right: sx(22),
-            bottom: sx(42),
-        },
-        sx(2),
-        COL_GOLD,
-        COL_GOLD,
-    );
+    app.site_logo.paint(hdc, app.dpi_scale);
     draw_text_line(
         hdc,
         app.gdi.font_title,
         COL_TEXT_PRIMARY,
         RECT {
-            left: sx(32),
+            left: sx(60),
             top: sx(12),
-            right: sx(150),
+            right: sx(210),
             bottom: sx(36),
         },
         "燕云 LOGS",
@@ -1113,9 +1104,9 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
         app.gdi.font_small,
         COL_TEXT_MUTED,
         RECT {
-            left: sx(32),
+            left: sx(60),
             top: sx(34),
-            right: sx(620),
+            right: sx(648),
             bottom: sx(50),
         },
         "记录工作台 · 场次自选 · 本地预解析 · 分片断点续传 · 纯原生 Rust 零依赖",
@@ -2013,9 +2004,11 @@ fn rescale_controls(hwnd: HWND, scale: f32) {
     let gdi = DarkGdiResources::new(scale);
     let body = gdi.font_body.0 as usize;
     let small = gdi.font_small.0 as usize;
+    let site_logo = SiteLogo::load(scale);
     let Some((controls, old_gdi)) = UP_APP.with(|cell| {
         let mut guard = cell.try_borrow_mut().ok()?;
         let app = guard.as_mut().filter(|a| a.hwnd_main == hwnd)?;
+        if let Ok(icon) = site_logo { app.site_logo = icon; }
         app.dpi_scale = scale;
         Some((app.controls.clone(), std::mem::replace(&mut app.gdi, gdi)))
     }) else { return };
@@ -2780,6 +2773,14 @@ fn create_uploader_hwnd(
             }
         };
 
+        let site_logo = match SiteLogo::load(dpi_scale) {
+            Ok(icon) => icon,
+            Err(error) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(error);
+            }
+        };
+        SiteLogo::set_uploader_icon(hwnd);
         let gdi = DarkGdiResources::new(dpi_scale);
         let font_body_ptr = gdi.font_body.0 as usize;
         let font_small_ptr = gdi.font_small.0 as usize;
@@ -2985,6 +2986,7 @@ fn create_uploader_hwnd(
         let account_text = account.as_ref().map(account_label)
             .unwrap_or_else(|| "燕云 LOGS 账号 · 未登录".into());
         let st = UploaderState {
+            site_logo,
             host,
             _instance: instance,
             bundle,
