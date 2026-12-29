@@ -570,9 +570,7 @@ impl CombatModel {
                 )
             });
 
-        let total_damage: f64 = c.actors.values().map(|a| a.damage).sum();
         let dur_valid = seconds.filter(|&s| s.is_finite() && s > 0.0);
-        let total_dps = dur_valid.map(|s| total_damage / s);
 
         // Validate & bind rDPS estimate if matching this exact encounter & snapshot
         let valid_est = estimate.filter(|e| dur_valid.is_some() && e.matches(c));
@@ -589,7 +587,8 @@ impl CombatModel {
             }
         }
 
-        let mut rows: Vec<OverlayActorRow> = Vec::new();
+        let player_count = c.actors.len();
+        let mut rows = Vec::with_capacity(player_count + valid_est.map_or(0, |e| e.mechanics.len()));
         for a in c.actors.values() {
             let display_name = identities
                 .get(&a.id_hash)
@@ -622,11 +621,7 @@ impl CombatModel {
                 is_mechanic: false,
                 damage: a.damage,
                 dps: dur_valid.map(|s| a.damage / s),
-                damage_percent: if total_damage > 0.0 {
-                    Some(a.damage / total_damage * 100.0)
-                } else {
-                    None
-                },
+                damage_percent: None,
                 heal: a.heal,
                 absorb_dmg: a.absorb_dmg,
                 rdps,
@@ -685,6 +680,18 @@ impl CombatModel {
         rows.sort_by(|a, b| a.is_mechanic.cmp(&b.is_mechanic)
             .then_with(|| b.damage.total_cmp(&a.damage)).then_with(|| a.id.cmp(&b.id)));
 
+        // Reuse the display order. Summing small values first avoids a random
+        // HashMap order changing the last bit of totals, rates and percentages.
+        // Mechanic rows follow the players and keep their own zero share.
+        let players = &mut rows[..player_count];
+        let total_damage: f64 = players.iter().rev().map(|a| a.damage).sum();
+        let total_dps = dur_valid.map(|s| total_damage / s);
+        if total_damage > 0.0 {
+            for row in players {
+                row.damage_percent = Some(row.damage / total_damage * 100.0);
+            }
+        }
+
         let diff: DifficultyBadge = valid_est
             .and_then(|e| e.difficulty.cloned())
             .or_else(|| identity.as_ref().and_then(|i| i.difficulty.clone()))
@@ -705,7 +712,10 @@ impl CombatModel {
         let qi_damage = if c.qi_values.is_empty() {
             None
         } else {
-            Some(c.qi_values.values().sum::<f64>())
+            // The validated qi counter can have different contributors.
+            let mut values: Vec<_> = c.qi_values.values().copied().collect();
+            values.sort_unstable_by(f64::total_cmp);
+            Some(values.into_iter().sum::<f64>())
         };
 
         Some(OverlayEncounterView {
@@ -761,6 +771,55 @@ mod tests {
             &[CumulativeCounterActor {id_hash: "actor".into(), damage: value, heal: 0.0, absorb_dmg: 0.0}],
             &HashMap::new(), Some(c), None,
         )
+    }
+
+    #[test]
+    fn overlay_totals_do_not_depend_on_actor_hash_order() {
+        let root = crate::tests::resolve_test_resources().expect("offline resources");
+        let cfg = yysls_config::AppConfigBundle::load(&root).unwrap();
+        let render = |model: &mut CombatModel| {
+            model.build_overlay_view(
+                0.0, false, &HashMap::new(), &SchoolDisplayTracker::default(), None,
+                &cfg.rdps_legacy, &cfg.scoped_catalog, &cfg.encounter_display_names, &cfg.schema_profiles,
+            ).unwrap()
+        };
+        // Each small term carries half a unit in the last place of the largest.
+        // Adding the largest first loses both fractions. Choose its hash slot
+        // explicitly, so the regression never relies on the random map seed.
+        let big = 67_108_864.0;
+        let small = 1.0 + 1.0 / 134_217_728.0;
+        let exact = big + (small + small);
+        for first in 0..3 {
+            let mut model = CombatModel::new();
+            let players = ["b", "c", "a"].map(|id| CumulativeCounterActor {
+                id_hash: id.to_string(), damage: small, heal: 0.0, absorb_dmg: 0.0,
+            });
+            assert!(model.ingest_statistic("s", "live", "2020-01-01T00:00:02Z", 1, 2.0,
+                &players, &HashMap::new(), Some(&clock("2020-01-01T00:00:00Z")), None));
+            let encounter = model.current.as_mut().unwrap();
+            encounter.actors.values_mut().nth(first).unwrap().damage = big;
+            let view = render(&mut model);
+            assert_eq!(view.total_damage, exact);
+            assert_eq!(view.total_dps, Some(exact / 2.0));
+            assert_eq!(view.qi_damage, None);
+            assert_eq!(view.actors[0].damage, big);
+            assert!(view.actors[1].id < view.actors[2].id);
+            for row in &view.actors {
+                assert_eq!(row.damage_percent, Some(row.damage / exact * 100.0));
+            }
+            let encounter = model.current.as_mut().unwrap();
+            encounter.qi_values = ["b", "a", "c"].map(|key| (key.to_string(), small)).into();
+            *encounter.qi_values.values_mut().nth(first).unwrap() = big;
+            let view = render(&mut model);
+            assert_eq!(view.qi_damage, Some(exact));
+            assert_eq!(view.qi_dps, Some(exact / 2.0));
+            for a in model.current.as_mut().unwrap().actors.values_mut() {
+                a.damage = 0.0;
+            }
+            let zero = render(&mut model);
+            assert_eq!(zero.total_damage, 0.0);
+            assert!(zero.actors.iter().all(|a| a.damage_percent.is_none()));
+        }
     }
 
     #[test]
