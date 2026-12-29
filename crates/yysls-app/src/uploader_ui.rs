@@ -126,7 +126,7 @@ enum WorkerMsg {
     SessionsLoaded { request: u64, result: Result<SessionListing, String> },
     FightsLoaded { request: u64, key: String, result: Result<(Vec<BattleSummary>, Option<String>), String> },
     StatusLog(String),
-    PackageGenerated { path: PathBuf, source: Option<PathBuf> },
+    PackageGenerated { path: PathBuf, source: Option<PathBuf>, owner: Option<String> },
     GenerateFinished(String),
     LoginResult(Result<UploadUser, String>),
     LogoutDone,
@@ -196,6 +196,49 @@ impl WorkerMailbox {
     }
 }
 
+// One in-memory check per queued file. A file checked offline is adopted on
+// the next successful login. Files stay in the list when their owner signs out.
+#[derive(Default)]
+struct PackageChecks {
+    owner: Option<String>,
+    marks: HashMap<PathBuf, Option<String>>,
+}
+
+impl PackageChecks {
+    fn switch(&mut self, owner: Option<String>) {
+        if let Some(id) = &owner {
+            for mark in self.marks.values_mut().filter(|v| v.is_none()) {
+                *mark = Some(id.clone());
+            }
+        }
+        self.owner = owner;
+    }
+
+    fn checked(&self, path: &Path) -> bool {
+        self.marks.get(path) == Some(&self.owner)
+    }
+
+    fn select(&mut self, path: PathBuf) {
+        self.marks.insert(path, self.owner.clone());
+    }
+
+    fn sync(&mut self, picked: Vec<PathBuf>) {
+        self.marks.retain(|_, owner| *owner != self.owner);
+        for path in picked { self.select(path); }
+    }
+
+    fn generated(&mut self, path: PathBuf, source: Option<PathBuf>, started_by: Option<String>) {
+        // A login may have changed while the worker was still preparing the file.
+        let owner = started_by.or_else(|| self.owner.clone());
+        if let Some(source) = source {
+            if self.marks.get(&source) == Some(&owner) {
+                self.marks.remove(&source);
+            }
+        }
+        self.marks.insert(path, owner);
+    }
+}
+
 struct UploaderState {
     host: Host,
     _instance: Option<UploaderMutex>,
@@ -210,7 +253,7 @@ struct UploaderState {
     sessions: Vec<ScannedSession>,
     focused_package: Option<PathBuf>,
     fingerprints: HashMap<String, String>,
-    unchecked_packages: HashSet<PathBuf>,
+    checks: PackageChecks,
     scan_request: u64,
     scanning: bool,
     load_request: u64,
@@ -340,15 +383,20 @@ impl UploaderState {
             .map(|(index, root)| (index + 1, root.as_path()))
     }
 
+    fn add_package(&mut self, path: PathBuf) {
+        if !self.packages.contains(&path) {
+            self.checks.select(path.clone());
+            self.packages.push(path);
+        }
+    }
+
     fn finish_packages(&mut self, completed: Vec<(PathBuf, bool)>) -> bool {
         let mut clear_focus = false;
         for (path, retained) in completed {
-            if retained {
-                self.unchecked_packages.insert(path);
-            } else {
+            self.checks.marks.remove(&path);
+            if !retained {
                 clear_focus |= self.focused_package.as_ref() == Some(&path);
                 self.packages.retain(|f| f != &path);
-                self.unchecked_packages.remove(&path);
                 let key = package_key(&path);
                 self.selected_fight_paths.remove(&key);
                 self.fingerprints.remove(&key);
@@ -374,6 +422,47 @@ impl UploaderState {
 
 fn update_allowed(a: &UploaderState) -> bool {
     a.host == Host::Standalone && !a.close_pending && !a.busy()
+}
+
+fn persist_settings(dir: &Path, next: &mut UploaderSettings) -> Result<()> {
+    let path = dir.join("uploader-settings.json");
+    if !path.try_exists()? {
+        return next.save(dir);
+    }
+    // The loader can fall back to defaults. Never replace a damaged or newer
+    // settings document with those defaults, or drop keys from another client.
+    let mut document = yysls_storage::read_json_value(&path)?;
+    let previous: UploaderSettings = serde_json::from_value(document.clone())?;
+    anyhow::ensure!(previous.schema_version == 1, "无法识别现有上传设置版本，原文件已保留");
+    let fields = document.as_object_mut().ok_or_else(|| anyhow!("原上传设置格式无效"))?;
+    let serde_json::Value::Object(changes) = serde_json::to_value(next)? else {
+        return Err(anyhow!("上传设置格式无效"));
+    };
+    fields.extend(changes);
+    yysls_storage::atomic_write_json(&path, &document, true)
+}
+
+fn change_setting(current: &mut UploaderSettings, dir: &Path, id: i32) -> Result<()> {
+    let mut next = current.clone();
+    match id {
+        ID_CHK_LOCAL_PREPARSE => next.local_preparse = !next.local_preparse,
+        ID_CHK_UPLOAD_PREPARSE => next.upload_preparse = !next.upload_preparse,
+        ID_CHK_CLEAN_PKG => next.auto_clean_packages = !next.auto_clean_packages,
+        ID_CHK_CLEAN_SESS if next.auto_clean_packages => next.auto_clean_sessions = !next.auto_clean_sessions,
+        _ => return Ok(()),
+    }
+    if !next.auto_clean_packages { next.auto_clean_sessions = false; }
+    if let Err(error) = persist_settings(dir, &mut next) {
+        if (current.auto_clean_packages && !next.auto_clean_packages)
+            || (current.auto_clean_sessions && !next.auto_clean_sessions)
+        {
+            *current = next;
+            return Err(anyhow!("本次关闭清理的操作仅在当前窗口生效。下次打开请先检查清理设置。\n{error:#}"));
+        }
+        return Err(anyhow!("此次更改未生效，原设置已保留。\n{error:#}"));
+    }
+    *current = next;
+    Ok(())
 }
 
 fn prompt_ready_update() {
@@ -407,7 +496,7 @@ fn ui_sync_button_states() {
             logged_in && !a.busy_upload && !a.busy_account,
             a.hwnd_upload_btn,
             logged_in && !a.busy_upload && !a.busy_account && !a.busy_generate && !a.loading_fights
-                && a.packages.iter().any(|p| !a.unchecked_packages.contains(p)),
+                && a.packages.iter().any(|p| a.checks.checked(p)),
             a.hwnd_stop_btn,
             a.busy_upload,
             a.hwnd_chk_clean_sess,
@@ -679,7 +768,7 @@ fn ui_refresh_packages_list() {
                     .unwrap_or_else(|| p.to_string_lossy().into_owned())
             })
             .collect();
-        let flags: Vec<_> = a.packages.iter().map(|p| !a.unchecked_packages.contains(p)).collect();
+        let flags: Vec<_> = a.packages.iter().map(|p| a.checks.checked(p)).collect();
         Some((a.hwnd_packages, names, flags))
     });
     if let Some((hp, names, flags)) = snap {
@@ -784,10 +873,10 @@ fn ui_start_generate() {
         };
         a.busy_generate = true;
         Some(Ok((a.hwnd_status_log, inputs, a.settings.local_preparse, a.output_dir.clone(),
-            Arc::clone(&a.bundle), a.tx.clone(), a.user_data_dir.clone())))
+            Arc::clone(&a.bundle), a.tx.clone(), a.user_data_dir.clone(), a.checks.owner.clone())))
     });
     let Some(result) = prep else { return };
-    let (log, inputs, parsed, output_dir, bundle, tx, user_data_dir) = match result {
+    let (log, inputs, parsed, output_dir, bundle, tx, user_data_dir, owner) = match result {
         Ok(v) => v,
         Err((hwnd,message)) => { msg_warn(hwnd, "生成上传包", &message); return; }
     };
@@ -833,7 +922,7 @@ fn ui_start_generate() {
                 let summary = format!("生成完成{note}：{}（{}，原始 {}，共 {} 个文件）",
                     built.path.display(), format_size(built.bytes), format_size(built.raw_bytes), built.files);
                 let source = if let Input::Package(path) = &input { Some(path.clone()) } else { None };
-                let _ = tx.send(WorkerMsg::PackageGenerated {path: built.path, source});
+                let _ = tx.send(WorkerMsg::PackageGenerated {path: built.path, source, owner: owner.clone()});
                 Ok(summary)
             })();
             messages.push(result.unwrap_or_else(|e| format!("{stem} 生成失败：{e}")));
@@ -849,7 +938,10 @@ fn ui_start_upload() {
         let mut g = cell.try_borrow_mut().ok()?;
         let a = g.as_mut()?;
         if a.busy_upload || a.busy_generate || a.busy_account || a.loading_fights { return None; }
-        if a.client.current_user().is_none() { return None; }
+        let user = a.client.current_user()?;
+        if a.checks.owner.as_ref() != Some(&user.id_key()) || selected.iter().any(|p| !a.checks.checked(p)) {
+            return Some(Err((a.hwnd_main, "上传账号或已选文件发生变化，请重新勾选。".into())));
+        }
         if selected.is_empty() {
             return Some(Err((a.hwnd_main,"请先选择至少一个 .yylogs 文件。".to_string())));
         }
@@ -1342,7 +1434,11 @@ fn paint_uploader_window(hwnd: HWND, hdc: HDC, app: &UploaderState) {
             right: rr - sx(88),
             bottom: sx(147),
         },
-        "yylogs.dreemurr.net · 密码不保存在本机",
+        if app.checks.owner.is_some() {
+            "浏览器需单独登录，登录后请重新打开报告。"
+        } else {
+            "yylogs.dreemurr.net · 密码不保存在本机"
+        },
         0,
     );
 
@@ -2139,7 +2235,7 @@ unsafe extern "system" fn uploader_wndproc(
                                 }
                                 Err(err) => {
                                     if let Some(pkg) = app.focused_package.take() {
-                                        app.unchecked_packages.insert(pkg);
+                                        app.checks.marks.remove(&pkg);
                                     } else {
                                         app.selected_fight_paths.insert(key.clone(), HashSet::new());
                                         app.session_battles.remove(&key);
@@ -2164,16 +2260,11 @@ unsafe extern "system" fn uploader_wndproc(
                         }
                     }
                     WorkerMsg::StatusLog(s) => set_text(h_log, &s),
-                    WorkerMsg::PackageGenerated { path, source } => {
+                    WorkerMsg::PackageGenerated { path, source, owner } => {
                         UP_APP.with(|cell| {
                             if let Ok(mut g) = cell.try_borrow_mut() {
                                 if let Some(a) = g.as_mut() {
-                                    // A freshly generated subset replaces the original in
-                                    // the checked queue. Keep the original available.
-                                    if let Some(source) = source {
-                                        a.unchecked_packages.insert(source);
-                                    }
-                                    a.unchecked_packages.remove(&path);
+                                    a.checks.generated(path.clone(), source, owner);
                                     if !a.packages.contains(&path) {
                                         a.packages.push(path);
                                     }
@@ -2204,9 +2295,12 @@ unsafe extern "system" fn uploader_wndproc(
                                 UP_APP.with(|cell| {
                                     if let Some(a) = cell.borrow_mut().as_mut() {
                                         a.account_text = label;
+                                        a.checks.switch(Some(u.id_key()));
                                     }
                                 });
                                 set_text(h_pass, "");
+                                set_text(h_up_status, "已登录。请核对勾选的文件后上传。");
+                                ui_refresh_packages_list();
                                 ui_load_tasks(None);
                             }
                             Err(e) if !closing => msg_error(h_main, "登录失败", &e),
@@ -2220,12 +2314,14 @@ unsafe extern "system" fn uploader_wndproc(
                         UP_APP.with(|cell| {
                             if let Some(a) = cell.borrow_mut().as_mut() {
                                 a.account_text = "燕云 LOGS 账号 · 未登录".into();
+                                a.checks.switch(None);
                                 a.busy_account = false;
                                 a.tasks.clear();
                                 a.last_report_url = None;
                             }
                         });
-                        set_text(h_up_status, "已退出账号");
+                        set_text(h_up_status, "已退出账号。原账号的勾选会在重新登录时恢复。");
+                        ui_refresh_packages_list();
                         ui_refresh_tasks_list();
                         ui_repaint();
                         ui_sync_button_states();
@@ -2317,7 +2413,7 @@ unsafe extern "system" fn uploader_wndproc(
                 UP_APP.with(|cell| {
                     if let Ok(mut g) = cell.try_borrow_mut() {
                         if let Some(a) = g.as_mut() {
-                            a.unchecked_packages = a.packages.iter().filter(|p| !picked.contains(p)).cloned().collect();
+                            a.checks.sync(picked);
                         }
                     }
                 });
@@ -2410,34 +2506,20 @@ unsafe extern "system" fn uploader_wndproc(
                 | ID_CHK_UPLOAD_PREPARSE
                 | ID_CHK_CLEAN_PKG
                 | ID_CHK_CLEAN_SESS => {
+                    let snapshot = UP_APP.with(|cell| {
+                        let guard = cell.try_borrow().ok()?;
+                        let a = guard.as_ref()?;
+                        Some((a.settings.clone(), a.user_data_dir.clone()))
+                    });
+                    let Some((mut settings, dir)) = snapshot else { return LRESULT(0) };
+                    let result = change_setting(&mut settings, &dir, id);
                     UP_APP.with(|cell| {
-                        if let Ok(mut g) = cell.try_borrow_mut() {
-                            if let Some(a) = g.as_mut() {
-                                match id {
-                                    ID_CHK_LOCAL_PREPARSE => {
-                                        a.settings.local_preparse = !a.settings.local_preparse;
-                                    }
-                                    ID_CHK_UPLOAD_PREPARSE => {
-                                        a.settings.upload_preparse = !a.settings.upload_preparse;
-                                    }
-                                    ID_CHK_CLEAN_PKG => {
-                                        a.settings.auto_clean_packages = !a.settings.auto_clean_packages;
-                                        if !a.settings.auto_clean_packages {
-                                            a.settings.auto_clean_sessions = false;
-                                        }
-                                    }
-                                    ID_CHK_CLEAN_SESS => {
-                                        if a.settings.auto_clean_packages {
-                                            a.settings.auto_clean_sessions = !a.settings.auto_clean_sessions;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                let _ = a.settings.save(&a.user_data_dir);
-                            }
-                        }
+                        if let Some(a) = cell.borrow_mut().as_mut() { a.settings = settings; }
                     });
                     ui_sync_button_states();
+                    if let Err(error) = result {
+                        msg_warn(hwnd, "上传设置未保存", &error.to_string());
+                    }
                 }
                 ID_GENERATE => ui_start_generate(),
                 ID_LOGIN => {
@@ -2488,11 +2570,7 @@ unsafe extern "system" fn uploader_wndproc(
                         UP_APP.with(|cell| {
                             if let Ok(mut g) = cell.try_borrow_mut() {
                                 if let Some(a) = g.as_mut() {
-                                    for p in picked {
-                                        if !a.packages.contains(&p) {
-                                            a.packages.push(p);
-                                        }
-                                    }
+                                    for p in picked { a.add_package(p); }
                                 }
                             }
                         });
@@ -2517,8 +2595,8 @@ unsafe extern "system" fn uploader_wndproc(
                         UP_APP.with(|cell| {
                             if let Ok(mut g) = cell.try_borrow_mut() {
                                 if let Some(a) = g.as_mut() {
-                                    a.unchecked_packages.retain(|p| keep.contains(p));
                                     for removed in a.packages.iter().filter(|p| !keep.contains(p)) {
+                                        a.checks.marks.remove(removed);
                                         let key = package_key(removed);
                                         a.selected_fight_paths.remove(&key);
                                         a.fingerprints.remove(&key);
@@ -2903,7 +2981,8 @@ fn create_uploader_hwnd(
             child.apply_font(font_body_ptr, font_small_ptr, dpi_scale);
         }
 
-        let account_text = client.current_user().as_ref().map(account_label)
+        let account = client.current_user();
+        let account_text = account.as_ref().map(account_label)
             .unwrap_or_else(|| "燕云 LOGS 账号 · 未登录".into());
         let st = UploaderState {
             host,
@@ -2919,7 +2998,7 @@ fn create_uploader_hwnd(
             sessions: Vec::new(),
             focused_package: None,
             fingerprints: HashMap::new(),
-            unchecked_packages: HashSet::new(),
+            checks: PackageChecks { owner: account.as_ref().map(UploadUser::id_key), ..Default::default() },
             scan_request: 0,
             scanning: false,
             load_request: 0,
@@ -3235,10 +3314,29 @@ fn verify_preview_selection(hwnd: HWND) -> Result<()> {
     ui_refresh_packages_list();
     anyhow::ensure!(ui_current_packages().is_empty(), "refresh reselected unchecked package");
     let derived = original.with_file_name("selected.yylogs");
-    tx.send(WorkerMsg::PackageGenerated {path: derived.clone(), source: Some(original)})
+    tx.send(WorkerMsg::PackageGenerated {path: derived.clone(), source: Some(original), owner: None})
         .map_err(|_| anyhow!("preview worker channel closed"))?;
     dispatch_preview_worker(hwnd)?;
-    anyhow::ensure!(ui_current_packages() == [derived], "only the derived package should be selected");
+    anyhow::ensure!(ui_current_packages() == [derived.clone()], "only the derived package should be selected");
+    // Only the preview UI is switched. Its task loader never contacts the website.
+    let signed_in = |id: &str| WorkerMsg::LoginResult(Ok(UploadUser {
+        id: serde_json::json!(id), username: None, role: Some("user".into()), display_name: None,
+    }));
+    tx.send(signed_in("a"))?;
+    dispatch_preview_worker(hwnd)?;
+    anyhow::ensure!(ui_current_packages() == [derived.clone()], "offline selection was lost");
+    let late = derived.with_file_name("delayed.yylogs");
+    tx.send(WorkerMsg::LogoutDone)?;
+    tx.send(signed_in("b"))?;
+    tx.send(WorkerMsg::PackageGenerated {
+        path: late.clone(), source: Some(derived), owner: Some("a".into()),
+    })?;
+    dispatch_preview_worker(hwnd)?;
+    anyhow::ensure!(ui_current_packages().is_empty(), "previous account's package was checked");
+    tx.send(WorkerMsg::LogoutDone)?;
+    tx.send(signed_in("a"))?;
+    dispatch_preview_worker(hwnd)?;
+    anyhow::ensure!(ui_current_packages() == [late], "returning account lost its pending subset");
     command(ID_REMOVE_PACKAGE);
     tx.send(WorkerMsg::SessionsLoaded {request: 2, result: Ok(SessionListing {roots: Vec::new(), sessions: Vec::new()})})
         .map_err(|_| anyhow!("preview worker channel closed"))?;
@@ -3355,7 +3453,7 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
             sid.clone(),
             ["battles/001.json".to_string()].into_iter().collect(),
         );
-        st.packages.push(PathBuf::from(r"D:\yylogs123\exports\2026-12-28T19-30-00.parsed.yylogs"));
+        st.add_package(PathBuf::from(r"D:\yylogs123\exports\2026-12-28T19-30-00.parsed.yylogs"));
         (st.hwnd_sessions, sid)
     });
     ui_sync_sessions_listbox();
@@ -3394,6 +3492,86 @@ pub fn render_uploader_preview_png(resources_root: &Path, out_path: &Path) -> Re
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+
+    #[test]
+    fn queue_keeps_offline_work_and_restores_checks_only_for_their_owner() {
+        let first = PathBuf::from("before-login.yylogs");
+        let failed = PathBuf::from("retry.yylogs");
+        let other = PathBuf::from("other.yylogs");
+        let mut checks = PackageChecks::default();
+        checks.select(first.clone());
+        assert!(checks.checked(&first));
+        checks.switch(Some("a".into()));
+        assert!(checks.checked(&first));
+        checks.select(failed.clone());
+        checks.sync(vec![failed.clone()]);
+        checks.switch(None);
+        assert!(!checks.checked(&failed));
+        checks.select(other.clone());
+        checks.switch(Some("b".into()));
+        assert!(checks.checked(&other) && !checks.checked(&failed));
+        checks.sync(vec![other.clone()]);
+        checks.switch(None);
+        checks.switch(Some("a".into()));
+        assert!(checks.checked(&failed) && !checks.checked(&first) && !checks.checked(&other));
+        checks.switch(None);
+        checks.switch(Some("a".into()));
+        assert!(checks.checked(&failed));
+    }
+
+    #[test]
+    fn delayed_generation_cannot_check_a_package_for_the_next_account() {
+        let source = PathBuf::from("original.yylogs");
+        let subset = PathBuf::from("subset.yylogs");
+        let offline = PathBuf::from("offline.yylogs");
+        let mut checks = PackageChecks::default();
+        checks.switch(Some("a".into()));
+        checks.select(source.clone());
+        let owner = checks.owner.clone();
+        checks.switch(None);
+        checks.switch(Some("b".into()));
+        checks.generated(subset.clone(), Some(source.clone()), owner);
+        assert!(!checks.checked(&subset) && !checks.checked(&source));
+        checks.generated(offline.clone(), None, None);
+        assert!(checks.checked(&offline));
+        checks.switch(Some("a".into()));
+        assert!(checks.checked(&subset) && !checks.checked(&source) && !checks.checked(&offline));
+    }
+
+    #[test]
+    fn settings_survive_failed_saves_and_preserve_unknown_fields() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "yylogs-settings-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        let path = dir.join("uploader-settings.json");
+        let mut settings = UploaderSettings::default();
+        change_setting(&mut settings, &dir, ID_CHK_CLEAN_PKG)?;
+        change_setting(&mut settings, &dir, ID_CHK_CLEAN_SESS)?;
+        assert!(UploaderSettings::load(&dir).auto_clean_sessions);
+        let mut doc = yysls_storage::read_json_value(&path)?;
+        doc["otherClient"] = serde_json::json!({"enabled":true});
+        yysls_storage::atomic_write_json(&path, &doc, false)?;
+        change_setting(&mut settings, &dir, ID_CHK_UPLOAD_PREPARSE)?;
+        let updated = yysls_storage::read_json_value(&path)?;
+        assert_eq!(updated["otherClient"], doc["otherClient"]);
+        assert_eq!(updated["uploadPreparse"], true);
+
+        // A regular file in place of the settings directory simulates a write failure.
+        assert!(change_setting(&mut settings, &path, ID_CHK_CLEAN_PKG).is_err());
+        assert!(!settings.auto_clean_packages && !settings.auto_clean_sessions);
+        assert_eq!(yysls_storage::read_json_value(&path)?, updated);
+        for original in ["invalid", r#"{"schemaVersion":2}"#] {
+            fs::write(&path, original)?;
+            assert!(change_setting(&mut settings, &dir, ID_CHK_CLEAN_PKG).is_err());
+            assert!(!settings.auto_clean_packages);
+            assert_eq!(fs::read_to_string(&path)?, original);
+        }
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn workbench_keeps_the_full_canvas_when_space_permits() {
@@ -3482,13 +3660,13 @@ mod scan_tests {
             assert_eq!(latest.key(), package_key(&dir.join("100.yylogs")));
             assert!(a.finish_inspection(number, &latest.key()) && !a.busy());
             let removed = a.focused_package.clone().unwrap();
-            a.packages.push(removed.clone());
+            a.add_package(removed.clone());
             assert!(!a.finish_packages(vec![(removed.clone(),true)]));
-            assert!(a.unchecked_packages.contains(&removed));
+            assert!(!a.checks.checked(&removed));
             assert!(a.finish_packages(vec![(removed.clone(),false)]));
-            assert!(a.packages.is_empty() && !a.unchecked_packages.contains(&removed));
+            assert!(a.packages.is_empty() && a.checks.marks.is_empty());
             a.focused_package = None;
-            a.packages.push(selected.clone());
+            a.add_package(selected.clone());
             a.busy_upload = true;
             (a.tx.clone(), Arc::clone(&a.batch_stop))
         });

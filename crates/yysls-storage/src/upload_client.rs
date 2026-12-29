@@ -348,12 +348,9 @@ impl UploadClient {
     }
 
     pub fn login(&self, username: &str, password: &str) -> Result<UploadUser> {
-        if self.active.load(Ordering::Relaxed) {
-            bail!("请先停止上传");
-        }
-        if self.user.lock().unwrap().is_some() {
-            let _ = self.logout();
-        }
+        // WinHTTP can return session headers before the body is complete.
+        // A previous attempt may have cookies even without a decoded user.
+        self.logout()?;
         self.cancel.store(false, Ordering::Relaxed);
         let (_, val) = self.api_json(
             "/api/auth/login",
@@ -371,6 +368,9 @@ impl UploadClient {
                 .cloned()
                 .ok_or_else(|| anyhow!("登录响应缺少用户信息"))?,
         )?;
+        if !user.id.is_number() && !user.id.as_str().is_some_and(|id| !id.trim().is_empty()) {
+            bail!("登录响应缺少用户标识");
+        }
         *self.csrf.lock().unwrap() = csrf;
         *self.user.lock().unwrap() = Some(user.clone());
         Ok(user)

@@ -49,6 +49,7 @@ struct Script {
     replies: Mutex<VecDeque<Reply>>,
     bytes: Mutex<Vec<u8>>,
     cancel_report: AtomicBool,
+    login_cookie: AtomicBool,
 }
 
 impl UploadHttp for Script {
@@ -67,6 +68,8 @@ impl UploadHttp for Script {
         let path = if route.starts_with("/api/") { route.to_owned() } else { format!("/api/imports{route}") };
         assert_eq!(url, format!("https://offline.invalid{path}"));
         if route == "/api/auth/login" {
+            assert!(!self.login_cookie.swap(true, Ordering::Relaxed), "leftover login cookie");
+            if status == 0 { bail!("登录响应在收到会话头之后中断"); }
             assert!(!headers.iter().any(|(key, _)| *key == "x-csrf-token"));
         } else {
             assert!(headers.contains(&("x-csrf-token", "test")));
@@ -101,7 +104,7 @@ impl UploadHttp for Script {
         })
     }
 
-    fn clear_cookies(&self) {}
+    fn clear_cookies(&self) { self.login_cookie.store(false, Ordering::Relaxed); }
 }
 
 fn client(dir: &Sandbox, replies: Vec<Reply>) -> (UploadClient, Arc<Script>) {
@@ -112,6 +115,7 @@ fn scripted_client(state_file: PathBuf, replies: Vec<Reply>) -> (UploadClient, A
     let script = Arc::new(Script {
         replies: Mutex::new(replies.into()),
         bytes: Mutex::new(Vec::new()),
+        login_cookie: AtomicBool::new(false),
         cancel_report: AtomicBool::new(false),
     });
     let mut c = UploadClient::new(
@@ -131,6 +135,29 @@ fn scripted_client(state_file: PathBuf, replies: Vec<Reply>) -> (UploadClient, A
 
 fn create_job() -> Reply {
     ("POST", "", 201, json!({"id":"abc","chunkBytes":24,"chunks":[],"files":1}))
+}
+
+#[test]
+fn login_recovers_from_partial_sessions_and_rejects_missing_account_ids() {
+    let route = "/api/auth/login";
+    let (c, script) = scripted_client(PathBuf::new(), vec![
+        ("POST", route, 0, Value::Null),
+        ("POST", route, 200, json!({"user":{"id":8}})),
+        ("POST", route, 200, json!({"user":{"id":null},"csrf":"test"})),
+        ("POST", route, 200, json!({"user":{"id":" "},"csrf":"test"})),
+        ("POST", route, 200, json!({"user":{"id":8},"csrf":"test"})),
+        ("POST", "/api/auth/logout", 200, json!({})),
+    ]);
+    *c.user.lock().unwrap() = None;
+    for _ in 0..4 {
+        assert!(c.login("offline-user", "fixture").is_err());
+        assert!(c.current_user().is_none() && c.csrf.lock().unwrap().is_empty());
+    }
+    assert_eq!(c.login("offline-user", "fixture").unwrap().id_key(), "8");
+    assert!(script.login_cookie.load(Ordering::Relaxed));
+    c.logout().unwrap();
+    assert!(!script.login_cookie.load(Ordering::Relaxed));
+    assert!(script.replies.lock().unwrap().is_empty());
 }
 
 #[test]
